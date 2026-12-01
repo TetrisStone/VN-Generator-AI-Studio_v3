@@ -92,6 +92,7 @@ export interface Character {
   id: string;
   name: string;
   defaultDescription: string;
+  aiInstructions?: string; // Roleplay / behavioral instructions for the AI
   lore?: string;
   aiImagePrompt?: string; // Fallback field for ComfyUI generation
   imagePrompts?: CharacterImagePrompts; // Structured prompt parts

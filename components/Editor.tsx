@@ -919,6 +919,21 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 <textarea className="w-full bg-gray-800 border border-gray-700 rounded p-2 h-24 text-white" value={character.defaultDescription} onChange={e => onChange({ defaultDescription: e.target.value })} />
             </div>
 
+            <div className="bg-gray-950/70 p-3.5 rounded-lg border border-emerald-900/40 space-y-1.5">
+                <label className="text-xs font-bold text-emerald-400 uppercase flex items-center gap-1.5">
+                    <Terminal size={13} /> KI-Spielanweisungen (AI Instructions)
+                </label>
+                <textarea
+                    className="w-full bg-gray-900 border border-gray-700 rounded p-2 h-24 text-xs text-emerald-200 font-mono focus:border-emerald-500 outline-none"
+                    placeholder="Anweisungen an die KI, wie dieser Charakter gespielt werden soll (z.B. Sprachstil, Ticks, Geheimnisse, Grenzen, typische Reaktionen)..."
+                    value={character.aiInstructions || ''}
+                    onChange={e => onChange({ aiInstructions: e.target.value })}
+                />
+                <p className="text-[11px] text-gray-400">
+                    Wird dem KI-Spielleiter als verbindliche Spielanweisung für diesen Charakter übergeben (für Spieler unsichtbar).
+                </p>
+            </div>
+
             {/* STRUCTURED IMAGE PROMPTS (COMFYUI / LORA) */}
             <div className="bg-gray-800/90 p-4 rounded-lg border border-purple-900/40 space-y-3 shadow-inner">
                 <div className="flex justify-between items-center">

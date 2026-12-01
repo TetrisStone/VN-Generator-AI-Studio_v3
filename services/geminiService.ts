@@ -562,7 +562,7 @@ export const generateAutoScene = async (
     customPrompt?: string,
     assets?: AssetItem[]
 ): Promise<Partial<Scene> & { suggestedBackgroundSrc?: string }> => {
-    const charList = allCharacters.map(c => `ID: ${c.id} | Name: ${c.name} | Role: ${c.defaultDescription}`).join('\n');
+    const charList = allCharacters.map(c => `ID: ${c.id} | Name: ${c.name} | Role: ${c.defaultDescription}${c.aiInstructions?.trim() ? ` | AI Instructions: ${c.aiInstructions.trim()}` : ''}`).join('\n');
     
     const recentEvents = storyLog.slice(-5).map(e => `[${e.sceneName}] ${e.summary}`).join('\n');
 
@@ -957,6 +957,7 @@ export const generateGameTurn = async (
       name: baseChar.name,
       id: baseChar.id,
       basePersona: baseChar.defaultDescription,
+      aiInstructions: baseChar.aiInstructions?.trim() || '',
       lore: baseChar.lore || '',
       relContext: relContext,
       sceneRole: sc.roleInScene
@@ -1199,7 +1200,7 @@ export const generateGameTurn = async (
     
     ACTIVE CHARACTERS IN SCENE:
     ${activeChars.map(c => `- ID: ${c?.id}, Name: ${c?.name}
-       Persona/Behavior: ${c?.basePersona}
+       Persona/Behavior: ${c?.basePersona}${c?.aiInstructions ? `\n       CHARACTER PLAYING INSTRUCTIONS (Must Follow when portraying ${c.name}):\n       ${c.aiInstructions}` : ''}
        Lore/History: ${c?.lore}
        RELATIONSHIP CONTEXT:
        ${c?.relContext}
