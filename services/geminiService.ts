@@ -4,9 +4,155 @@ import { Scene, Character, ChatMessage, AIResponse, WorldInfo, Chapter, StoryLog
 
 export const EMOTION_ENUM = ['idle', 'happy', 'angry', 'thoughtful', 'shy', 'sad', 'shocked', 'worried', 'lustful'] as const;
 
+const RESERVED_CHARACTER_ALIASES = new Set(['narrator', 'system', 'player', 'user']);
+
+export interface CharacterAliasMap {
+  idToAlias: Map<string, string>;
+  aliasToId: Map<string, string>;
+  resolveToRealId: (rawId: string) => string | null;
+}
+
+/**
+ * Maps internal character IDs (typically UUIDs) to short, readable, unique
+ * prompt aliases (e.g. "anna", "dr_karl", "wache_2") so the LLM never has to
+ * disambiguate random 36-char UUIDs when selecting a speaker.
+ */
+export function createCharacterAliasMap(
+  chars: ReadonlyArray<{ id: string; name: string }>
+): CharacterAliasMap {
+  const idToAlias = new Map<string, string>();
+  const aliasToId = new Map<string, string>();
+  const aliasLowerToId = new Map<string, string>();
+  const nameLowerCounts = new Map<string, number>();
+  const nameLowerToId = new Map<string, string>();
+  const validRealIds = new Set<string>();
+
+  for (const c of chars) {
+    validRealIds.add(c.id);
+    const normName = (c.name || '').trim().toLowerCase();
+    if (normName) {
+      nameLowerCounts.set(normName, (nameLowerCounts.get(normName) || 0) + 1);
+      nameLowerToId.set(normName, c.id);
+    }
+  }
+
+  for (const c of chars) {
+    let base = (c.name || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 24)
+      .replace(/_+$/g, '');
+
+    if (!base) base = 'char';
+    if (RESERVED_CHARACTER_ALIASES.has(base)) base = `char_${base}`;
+
+    let alias = base;
+    let suffix = 2;
+    while (aliasToId.has(alias) || RESERVED_CHARACTER_ALIASES.has(alias)) {
+      alias = `${base}_${suffix++}`;
+    }
+
+    idToAlias.set(c.id, alias);
+    aliasToId.set(alias, c.id);
+    aliasLowerToId.set(alias.toLowerCase(), c.id);
+  }
+
+  const resolveToRealId = (rawId: string): string | null => {
+    if (typeof rawId !== 'string') return null;
+    const trimmed = rawId.trim();
+    if (!trimmed) return null;
+
+    const lower = trimmed.toLowerCase();
+    if (lower === 'narrator') return 'narrator';
+    if (lower === 'system') return 'system';
+
+    const byAlias = aliasToId.get(trimmed) ?? aliasLowerToId.get(lower);
+    if (byAlias) return byAlias;
+
+    if (validRealIds.has(trimmed)) return trimmed;
+
+    // Fallback: unambiguous exact character name match
+    if (nameLowerCounts.get(lower) === 1) {
+      return nameLowerToId.get(lower) ?? null;
+    }
+
+    return null;
+  };
+
+  return { idToAlias, aliasToId, resolveToRealId };
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function indentBlock(text: string, spaces: number = 4): string {
+  const pad = ' '.repeat(spaces);
+  return text
+    .trim()
+    .split(/\r?\n/)
+    .map(line => (line.trim().length > 0 ? `${pad}${line.trimEnd()}` : ''))
+    .join('\n');
+}
+
+export interface PromptCharacterEntry {
+  id: string;
+  alias: string;
+  name: string;
+  basePersona: string;
+  aiInstructions: string;
+  lore: string;
+  relContext: string;
+  sceneRole: string;
+}
+
+export function formatActiveCharactersPrompt(chars: ReadonlyArray<PromptCharacterEntry>): string {
+  if (chars.length === 0) {
+    return '<active_characters>\n  (No characters present in this scene.)\n</active_characters>';
+  }
+
+  const blocks = chars.map(c => {
+    const safeId = escapeXmlAttr(c.alias);
+    const safeName = escapeXmlAttr(c.name);
+    const sections: string[] = [];
+
+    if (c.basePersona && c.basePersona.trim()) {
+      sections.push(`  <persona>\n${indentBlock(c.basePersona, 4)}\n  </persona>`);
+    }
+    if (c.aiInstructions && c.aiInstructions.trim()) {
+      sections.push(
+        `  <playing_instructions for="${safeName}" scope="ONLY_${safeId}">\n${indentBlock(c.aiInstructions, 4)}\n  </playing_instructions>`
+      );
+    }
+    if (c.lore && c.lore.trim()) {
+      sections.push(`  <lore>\n${indentBlock(c.lore, 4)}\n  </lore>`);
+    }
+    if (c.sceneRole && c.sceneRole.trim()) {
+      sections.push(`  <scene_role>\n${indentBlock(c.sceneRole, 4)}\n  </scene_role>`);
+    }
+    if (c.relContext && c.relContext.trim()) {
+      sections.push(`  <relationship for="${safeName}">\n${indentBlock(c.relContext, 4)}\n  </relationship>`);
+    }
+
+    return `<character id="${safeId}" name="${safeName}">\n${sections.join('\n')}\n</character>`;
+  });
+
+  return `<active_characters>\n${blocks.join('\n\n')}\n</active_characters>`;
+}
+
 function buildResponseSchema(activeCharacterIds: string[]): Schema {
   // 'narrator' and 'system' always allowed for narration and system messages
   const allowedCharacterIds = Array.from(new Set([...activeCharacterIds, 'narrator', 'system']));
+  const relationshipCharacterIds = activeCharacterIds.length > 0
+    ? Array.from(new Set(activeCharacterIds))
+    : allowedCharacterIds;
   
   return {
     type: Type.OBJECT,
@@ -19,7 +165,7 @@ function buildResponseSchema(activeCharacterIds: string[]): Schema {
             characterId: {
               type: Type.STRING,
               enum: allowedCharacterIds,
-              description: "ID of the speaking character. Must be one of the active characters in the scene, or 'narrator' for descriptive narration.",
+              description: "Exact 'id' attribute of the speaking <character> block, or 'narrator' for descriptive narration.",
             },
             emotion: {
               type: Type.STRING,
@@ -39,8 +185,8 @@ function buildResponseSchema(activeCharacterIds: string[]): Schema {
           properties: {
             characterId: {
               type: Type.STRING,
-              enum: allowedCharacterIds,
-              description: "ID of the character whose relationship changed.",
+              enum: relationshipCharacterIds,
+              description: "Exact 'id' attribute of the <character> whose relationship changed.",
             },
             change: { type: Type.NUMBER, description: "Numeric change (e.g., +5, -10)." },
             reason: { type: Type.STRING, description: "Short reason for the change (e.g., 'Player was rude')." }
@@ -226,21 +372,33 @@ function toOllamaJsonSchema(schema: any): any {
   return result;
 }
 
-function validateAndSanitizeGameTurnResponse(
+export function validateAndSanitizeGameTurnResponse(
   rawJson: any,
-  activeCharacterIds: string[]
+  activeCharacterIds: string[],
+  aliasMap?: CharacterAliasMap
 ): AIResponse | null {
   if (!rawJson || typeof rawJson !== 'object') return null;
   if (!Array.isArray(rawJson.characterResponses)) return null;
 
+  const activeRealIdSet = new Set(activeCharacterIds);
   const allowedSet = new Set([...activeCharacterIds, 'narrator', 'system']);
   const validEmotions = new Set<string>(EMOTION_ENUM as readonly string[]);
+
+  const resolveSpeakerId = (rawId: unknown): string | null => {
+    if (typeof rawId !== 'string') return null;
+    if (aliasMap) {
+      const resolved = aliasMap.resolveToRealId(rawId);
+      return resolved && allowedSet.has(resolved) ? resolved : null;
+    }
+    return allowedSet.has(rawId) ? rawId : null;
+  };
 
   const validResponses: any[] = [];
 
   for (const item of rawJson.characterResponses) {
     if (!item || typeof item !== 'object') continue;
-    if (typeof item.characterId !== 'string' || !allowedSet.has(item.characterId)) continue;
+    const resolvedId = resolveSpeakerId(item.characterId);
+    if (!resolvedId) continue;
     if (typeof item.text !== 'string' || !item.text.trim()) continue;
 
     const emotion = (typeof item.emotion === 'string' && validEmotions.has(item.emotion))
@@ -249,11 +407,28 @@ function validateAndSanitizeGameTurnResponse(
 
     validResponses.push({
       ...item,
+      characterId: resolvedId,
       emotion
     });
   }
 
   if (validResponses.length === 0) return null;
+
+  const validRelationshipUpdates = Array.isArray(rawJson.relationshipUpdates)
+    ? rawJson.relationshipUpdates
+        .map((upd: any) => {
+          if (!upd || typeof upd !== 'object') return null;
+          const resolvedId = resolveSpeakerId(upd.characterId);
+          if (!resolvedId || !activeRealIdSet.has(resolvedId)) return null;
+          if (typeof upd.change !== 'number' || !Number.isFinite(upd.change)) return null;
+          return {
+            ...upd,
+            characterId: resolvedId,
+            reason: typeof upd.reason === 'string' ? upd.reason : '',
+          };
+        })
+        .filter(Boolean)
+    : undefined;
 
   const rawGoalReached = rawJson.sceneGoalReached ?? rawJson.goalReached ?? rawJson.isGoalReached ?? rawJson.sceneGoalAchieved;
   const isGoalReached = rawGoalReached === true || rawGoalReached === 'true' || rawGoalReached === 1 || rawGoalReached === '1';
@@ -261,6 +436,7 @@ function validateAndSanitizeGameTurnResponse(
   return {
     ...rawJson,
     characterResponses: validResponses,
+    ...(validRelationshipUpdates ? { relationshipUpdates: validRelationshipUpdates } : {}),
     sceneGoalReached: isGoalReached,
     sceneTransitionReason: typeof rawJson.sceneTransitionReason === 'string' ? rawJson.sceneTransitionReason : (typeof rawJson.goalReason === 'string' ? rawJson.goalReason : undefined)
   };
@@ -1179,6 +1355,23 @@ export const generateGameTurn = async (
        ${scene.environmentDetails}`
     : '';
 
+  const aliasMap = createCharacterAliasMap(
+    activeChars.map(c => ({ id: c!.id, name: c!.name }))
+  );
+
+  const promptCharacters: PromptCharacterEntry[] = activeChars.map(c => ({
+    id: c!.id,
+    alias: aliasMap.idToAlias.get(c!.id) || c!.id,
+    name: c!.name,
+    basePersona: c!.basePersona || '',
+    aiInstructions: c!.aiInstructions || '',
+    lore: c!.lore || '',
+    relContext: c!.relContext || '',
+    sceneRole: c!.sceneRole || '',
+  }));
+
+  const activeCharactersBlock = formatActiveCharactersPrompt(promptCharacters);
+
   const systemPrompt = `
     You are the Game Master and Engine for a Visual Novel.
     
@@ -1199,31 +1392,33 @@ export const generateGameTurn = async (
     ${goalInstruction}
     
     ACTIVE CHARACTERS IN SCENE:
-    ${activeChars.map(c => `- ID: ${c?.id}, Name: ${c?.name}
-       Persona/Behavior: ${c?.basePersona}${c?.aiInstructions ? `\n       CHARACTER PLAYING INSTRUCTIONS (Must Follow when portraying ${c.name}):\n       ${c.aiInstructions}` : ''}
-       Lore/History: ${c?.lore}
-       RELATIONSHIP CONTEXT:
-       ${c?.relContext}
-       CURRENT SCENE ROLE: ${c?.sceneRole}`).join('\n')}
+    ${activeCharactersBlock}
     
     INSTRUCTIONS:
-    1. Respond strictly in valid JSON format matching the schema.
-    2. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's action against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
-    3. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
-    4. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
-    5. Present characters should get a turn to speak or react when appropriate; do not silently ignore present characters for multiple turns.
-    6. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes.
+    1. Respond strictly in valid JSON format matching the schema. Use each character's exact 'id' attribute from their <character id="..."> block as "characterId".
+    2. STRICT CHARACTER ISOLATION: Each <character> block applies ONLY to that specific character. NEVER apply one character's <playing_instructions>, personality, speech style, or secrets to another character. Before writing each response line, verify that "characterId" matches the exact character who is speaking.
+    3. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's action against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
+    4. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
+    5. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
+    6. Present characters should get a turn to speak or react when appropriate; do not silently ignore present characters for multiple turns.
+    7. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes.
   `;
 
   // 2. Format History for Gemini
-  const recentHistory = history.slice(-10).map(msg => 
-    `${msg.sender === 'user' ? 'Player' : (allCharacters.find(c => c.id === msg.characterId)?.name || 'Narrator')}: ${msg.text}`
-  ).join('\n');
+  const recentHistory = history.slice(-10).map(msg => {
+    if (msg.sender === 'user') return `Player: ${msg.text}`;
+    const speaker = allCharacters.find(c => c.id === msg.characterId);
+    if (!speaker) return `Narrator: ${msg.text}`;
+    const alias = aliasMap.idToAlias.get(speaker.id);
+    return alias ? `${speaker.name} [id="${alias}"]: ${msg.text}` : `${speaker.name}: ${msg.text}`;
+  }).join('\n');
 
   const locationSummary = scene.description 
     ? (scene.description.length > 300 ? scene.description.substring(0, 300) + '...' : scene.description)
     : 'No description provided';
-  const charactersPresentText = activeChars.map(c => `${c?.name} (${c?.sceneRole || 'Participant'})`).join(', ');
+  const charactersPresentText = promptCharacters
+    .map(c => `${c.name} [id="${c.alias}"] (${c.sceneRole || 'Participant'})`)
+    .join(', ');
   const sceneGoalText = (scene.goal && scene.goal.trim().length > 0) ? scene.goal : 'Open roleplay, no fixed goal';
 
   const currentSituationBlock = `CURRENT SITUATION (most important – always respect this):
@@ -1246,19 +1441,20 @@ export const generateGameTurn = async (
   console.log("[generateGameTurn] Prompt:", fullPrompt);
 
   try {
-    const activeCharacterIds = activeChars.map(c => c!.id);
-    const responseSchema = buildResponseSchema(activeCharacterIds);
+    const activeCharacterIds = promptCharacters.map(c => c.id);
+    const activeAliasIds = promptCharacters.map(c => c.alias);
+    const responseSchema = buildResponseSchema(activeAliasIds);
 
     const { json, tokenStats } = await callLLM(worldInfo, fullPrompt, responseSchema, "gemini-3.6-flash", false);
     
-    let validated = validateAndSanitizeGameTurnResponse(json, activeCharacterIds);
+    let validated = validateAndSanitizeGameTurnResponse(json, activeCharacterIds, aliasMap);
 
     if (!validated) {
       console.warn("generateGameTurn: Empty or hallucinated characterResponses. Executing 1 re-prompt...");
       const rePromptText = `${fullPrompt}\n\nYour previous response contained no visible dialogue. Respond with at least one characterResponse with non-empty text.`;
       
       const retryResult = await callLLM(worldInfo, rePromptText, responseSchema, "gemini-3.6-flash", false);
-      validated = validateAndSanitizeGameTurnResponse(retryResult.json, activeCharacterIds);
+      validated = validateAndSanitizeGameTurnResponse(retryResult.json, activeCharacterIds, aliasMap);
 
       if (validated) {
         const combinedStats = {
