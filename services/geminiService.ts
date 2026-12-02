@@ -102,6 +102,82 @@ function indentBlock(text: string, spaces: number = 4): string {
     .join('\n');
 }
 
+export const OLLAMA_TIMEOUT_MS = 90_000;
+export const CLOUD_TIMEOUT_MS = 65_000;
+
+/**
+ * Wraps fetch with an AbortController timeout so local Ollama or remote API
+ * calls never leave the UI hanging indefinitely.
+ */
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  fetchImpl: typeof fetch = fetch
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      const secs = Math.max(1, Math.round(timeoutMs / 1000));
+      throw new Error(`Zeitüberschreitung: Das Modell hat innerhalb von ${secs}s nicht geantwortet.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Returns only the StoryLogEntry records that a specific NPC actually witnessed.
+ * - New entries: exact match via `presentCharacterIds`.
+ * - Legacy saves without `presentCharacterIds`: fallback via `referencedCharacterIds`
+ *   or case-insensitive name match in `charactersInvolved`.
+ * Never leaks scenes where the character was absent.
+ */
+export function getCharacterKnownMemories(
+  character: Pick<Character, 'id' | 'name'>,
+  storyLog: ReadonlyArray<StoryLogEntry>,
+  maxEntries: number = 6
+): StoryLogEntry[] {
+  if (!storyLog || storyLog.length === 0) return [];
+  const normName = (character.name || '').trim().toLowerCase();
+
+  const witnessed = storyLog.filter(entry => {
+    if (Array.isArray(entry.presentCharacterIds)) {
+      return entry.presentCharacterIds.includes(character.id);
+    }
+    if (entry.referencedCharacterIds?.includes(character.id)) {
+      return true;
+    }
+    if (normName && Array.isArray(entry.charactersInvolved)) {
+      return entry.charactersInvolved.some(n => (n || '').trim().toLowerCase() === normName);
+    }
+    return false;
+  });
+
+  if (witnessed.length <= maxEntries) return witnessed;
+
+  // Keep critical memories + most recent memories up to maxEntries, then restore chronological order
+  const critical = witnessed.filter(e => e.importance === 'critical');
+  const nonCritical = witnessed.filter(e => e.importance !== 'critical');
+  const selected = new Set<StoryLogEntry>();
+
+  for (const e of critical.slice(-maxEntries)) {
+    selected.add(e);
+  }
+  const remainingSlots = maxEntries - selected.size;
+  if (remainingSlots > 0) {
+    for (const e of nonCritical.slice(-remainingSlots)) {
+      selected.add(e);
+    }
+  }
+
+  return witnessed.filter(e => selected.has(e));
+}
+
 export interface PromptCharacterEntry {
   id: string;
   alias: string;
@@ -111,12 +187,18 @@ export interface PromptCharacterEntry {
   lore: string;
   relContext: string;
   sceneRole: string;
+  knownMemories?: StoryLogEntry[];
 }
 
-export function formatActiveCharactersPrompt(chars: ReadonlyArray<PromptCharacterEntry>): string {
+export function formatActiveCharactersPrompt(
+  chars: ReadonlyArray<PromptCharacterEntry>,
+  options?: { hasStoryLog?: boolean }
+): string {
   if (chars.length === 0) {
     return '<active_characters>\n  (No characters present in this scene.)\n</active_characters>';
   }
+
+  const hasStoryLog = !!options?.hasStoryLog;
 
   const blocks = chars.map(c => {
     const safeId = escapeXmlAttr(c.alias);
@@ -136,6 +218,18 @@ export function formatActiveCharactersPrompt(chars: ReadonlyArray<PromptCharacte
     }
     if (c.sceneRole && c.sceneRole.trim()) {
       sections.push(`  <scene_role>\n${indentBlock(c.sceneRole, 4)}\n  </scene_role>`);
+    }
+    if (c.knownMemories && c.knownMemories.length > 0) {
+      const memoryLines = c.knownMemories
+        .map(m => `- [${m.sceneName} @ ${m.locationName}] ${m.summary}`)
+        .join('\n');
+      sections.push(
+        `  <known_memories for="${safeName}">\n${indentBlock(memoryLines, 4)}\n  </known_memories>`
+      );
+    } else if (hasStoryLog) {
+      sections.push(
+        `  <known_memories for="${safeName}">\n    None yet (was not present in any previously logged scene).\n  </known_memories>`
+      );
     }
     if (c.relContext && c.relContext.trim()) {
       sections.push(`  <relationship for="${safeName}">\n${indentBlock(c.relContext, 4)}\n  </relationship>`);
@@ -485,7 +579,7 @@ async function callLLM(
 
             const promptWithSchema = currentPrompt + '\n\nCRITICAL: You must output strictly valid JSON matching this schema:\n' + JSON.stringify(schema, null, 2);
 
-            const res = await fetch(`${baseUrl}/chat/completions`, {
+            const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -500,7 +594,7 @@ async function callLLM(
                     response_format: { type: 'json_object' },
                     temperature: 0.8
                 })
-            });
+            }, CLOUD_TIMEOUT_MS);
 
             if (!res.ok) {
                 const errData = await res.json().catch(() => ({}));
@@ -548,7 +642,7 @@ async function callLLM(
                 num_ctx: worldInfo?.ollamaNumCtx || 16384
             };
 
-            const res = await fetch(`${url}/api/generate`, {
+            const res = await fetchWithTimeout(`${url}/api/generate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -559,7 +653,7 @@ async function callLLM(
                     format: ollamaFormat,
                     options
                 })
-            });
+            }, OLLAMA_TIMEOUT_MS);
 
             if (!res.ok) {
                 const errorText = await res.text().catch(() => '');
@@ -592,11 +686,11 @@ async function callLLM(
 
             return { rawText, tokenStats };
         } else {
-            const response = await fetch("/api/gemini/generate", {
+            const response = await fetchWithTimeout("/api/gemini/generate", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ prompt: currentPrompt, schema, defaultGeminiModel, worldInfo })
-            });
+            }, CLOUD_TIMEOUT_MS);
             
             if (!response.ok) {
                 const errData = await response.json().catch(() => ({}));
@@ -1052,7 +1146,7 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
         const model = worldInfo?.openaiModel?.trim() || 'nous-hermes/llama-3.1-70b';
         if (!apiKey) return "";
 
-        const res = await fetch(`${baseUrl}/chat/completions`, {
+        const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -1065,7 +1159,7 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
                 ],
                 temperature: 0.8
             })
-        });
+        }, CLOUD_TIMEOUT_MS);
         if (!res.ok) throw new Error("OpenAI API Error");
         const data = await res.json();
         return (data.choices?.[0]?.message?.content || "").trim();
@@ -1073,7 +1167,7 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
         const url = (worldInfo?.ollamaUrl || 'http://localhost:11434').replace(/\/$/, '');
         const model = worldInfo?.llmModel || 'llama3';
         
-        const res = await fetch(`${url}/api/generate`, {
+        const res = await fetchWithTimeout(`${url}/api/generate`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1087,16 +1181,16 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
                     repeat_penalty: worldInfo?.ollamaRepeatPenalty ?? 1.05
                 }
             })
-        });
+        }, OLLAMA_TIMEOUT_MS);
         if (!res.ok) throw new Error("Ollama Error");
         const data = await res.json();
         return (typeof data.response === 'string' ? data.response : '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     } else {
-        const response = await fetch("/api/gemini/generateText", {
+        const response = await fetchWithTimeout("/api/gemini/generateText", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ prompt, defaultGeminiModel: "gemini-3.6-flash", worldInfo })
-        });
+        }, CLOUD_TIMEOUT_MS);
         if (!response.ok) throw new Error("Gemini API Error");
         const data = await response.json();
         return data.text.trim();
@@ -1107,6 +1201,8 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
   }
 };
 
+export type GameTurnMode = 'player_input' | 'continue';
+
 export const generateGameTurn = async (
   currentInput: string,
   history: ChatMessage[],
@@ -1115,7 +1211,8 @@ export const generateGameTurn = async (
   worldInfo?: WorldInfo,
   chapter?: Chapter,
   storyLog: StoryLogEntry[] = [], // New Parameter
-  prefetchedLoreIds?: string[]
+  prefetchedLoreIds?: string[],
+  turnMode: GameTurnMode = 'player_input'
 ): Promise<AIResponse> => {
   // 1. Construct the Context
   const playerChar = allCharacters.find(c => c.isPlayer) || null;
@@ -1295,81 +1392,11 @@ export const generateGameTurn = async (
        CHAPTER CONTEXT: ${chapter.description}`
     : '';
 
-  // --- STORY HISTORY CONTEXT ---
-  let historyContext = '';
-  if (storyLog && storyLog.length > 0) {
-      const recentLog = storyLog.slice(-3);
-      const remainingLog = storyLog.slice(0, -3);
-
-      const activeCharacterIds = scene.characters.map(c => c.characterId);
-      const sceneLocationLower = (scene.locationName || '').toLowerCase();
-      
-      const sceneTextMatch = `${scene.goal || ''} ${scene.description || ''}`.toLowerCase();
-      const tagMapping: Record<string, string[]> = {
-        'conflict': ['conflict', 'konflikt', 'streit', 'kampf'],
-        'romance': ['romance', 'romantik', 'liebe', 'flirt'],
-        'discovery': ['discovery', 'entdeckung', 'geheimnis', 'fund'],
-        'danger': ['danger', 'gefahr', 'bedrohung', 'falle'],
-        'important': ['important', 'wichtig', 'entscheidend'],
-        'choice': ['choice', 'entscheidung', 'wahl']
-      };
-
-      const isTagMatch = (tags: string[]) => {
-        if (!tags) return false;
-        for (const tag of tags) {
-           const t = tag.toLowerCase();
-           const synonyms = tagMapping[t] || [t];
-           for (const syn of synonyms) {
-               if (sceneTextMatch.includes(syn)) return true;
-           }
-        }
-        return false;
-      };
-
-      let relevantOlderLogs = remainingLog.filter(entry => {
-         const imp = entry.importance || 'major';
-         if (imp === 'critical') return true;
-         if (imp === 'minor') return false;
-         
-         if (entry.referencedCharacterIds?.some(id => activeCharacterIds.includes(id))) return true;
-         const entryLoc = (entry.locationName || '').toLowerCase();
-         if (entryLoc && sceneLocationLower && (entryLoc.includes(sceneLocationLower) || sceneLocationLower.includes(entryLoc))) return true;
-         if (isTagMatch(entry.tags || [])) return true;
-
-         return false;
-      });
-
-      if (relevantOlderLogs.length < 2 && storyLog.length > 5) {
-          const needed = 2 - relevantOlderLogs.length;
-          const fallbackCandidates = remainingLog
-              .filter(entry => !relevantOlderLogs.includes(entry) && (entry.importance === 'critical' || entry.importance === 'major' || !entry.importance))
-              .reverse();
-          
-          const fallbacks = fallbackCandidates.slice(0, needed);
-          relevantOlderLogs.push(...fallbacks);
-      }
-
-      if (relevantOlderLogs.length > 8) {
-          const criticals = relevantOlderLogs.filter(e => e.importance === 'critical').reverse();
-          const majors = relevantOlderLogs.filter(e => e.importance !== 'critical').reverse();
-          relevantOlderLogs = [...criticals, ...majors].slice(0, 8);
-      }
-
-      relevantOlderLogs.sort((a, b) => storyLog.indexOf(a) - storyLog.indexOf(b));
-
-      console.log(`[Story Budget] Log Count: ${storyLog.length} -> Sent: Recent(${recentLog.length}) + Relevant(${relevantOlderLogs.length}) | Fallback used: ${relevantOlderLogs.length < 2 && storyLog.length > 5 ? 'Yes' : 'No'}`);
-
-      historyContext = `PREVIOUS STORY EVENTS:\n\n`;
-      if (relevantOlderLogs.length > 0) {
-        historyContext += `RELEVANT PAST EVENTS (filtered for this scene):\n`;
-        historyContext += relevantOlderLogs.map(entry => `- [${entry.sceneName} @ ${entry.locationName}] ${entry.summary}`).join('\n') + `\n\n`;
-      }
-      
-      historyContext += `RECENT EVENTS (always included):\n`;
-      historyContext += recentLog.map(entry => `- [${entry.sceneName} @ ${entry.locationName}] ${entry.summary}`).join('\n') + `\n\n`;
-
-      historyContext += `INSTRUCTION: Use this history to maintain consistency. Refer to past events if relevant.\n\n`;
-  }
+  // --- PER-CHARACTER STORY MEMORIES (Strict Witness Isolation) ---
+  // Only memories that an active NPC actually witnessed are passed into that NPC's own
+  // <known_memories> block. Scenes with no present witness are omitted completely so
+  // NPCs can never leak events they were not present for.
+  const hasStoryLog = !!(storyLog && storyLog.length > 0);
 
   const aiHiddenInstructions = scene.aiInstructions 
     ? `HIDDEN GAME MASTER INSTRUCTIONS (Do not reveal to player): 
@@ -1399,9 +1426,17 @@ export const generateGameTurn = async (
     lore: c!.lore || '',
     relContext: c!.relContext || '',
     sceneRole: c!.sceneRole || '',
+    knownMemories: hasStoryLog ? getCharacterKnownMemories({ id: c!.id, name: c!.name }, storyLog) : [],
   }));
 
-  const activeCharactersBlock = formatActiveCharactersPrompt(promptCharacters);
+  if (hasStoryLog) {
+    const memorySummary = promptCharacters
+      .map(c => `${c.name}:${c.knownMemories?.length || 0}`)
+      .join(', ');
+    console.log(`[Character Memory] StoryLog total: ${storyLog.length} -> Per-NPC memories: ${memorySummary}`);
+  }
+
+  const activeCharactersBlock = formatActiveCharactersPrompt(promptCharacters, { hasStoryLog });
   const playerContextBlock = formatPlayerPrompt(playerChar);
   const playerDisplayLabel = playerChar?.name?.trim() ? `${playerChar.name.trim()} (Player)` : 'Player';
 
@@ -1411,7 +1446,6 @@ export const generateGameTurn = async (
     ${systemDirectivesBlock}
     ${worldContext}
     ${chapterContext}
-    ${historyContext}
 
     CURRENT SCENARIO CONFIGURATION:
     - Scene Name: ${scene.name}
@@ -1431,11 +1465,13 @@ export const generateGameTurn = async (
     INSTRUCTIONS:
     1. Respond strictly in valid JSON format matching the schema. Use each character's exact 'id' attribute from their <character id="..."> block as "characterId".
     2. STRICT CHARACTER ISOLATION: Each <character> block applies ONLY to that specific character. NEVER apply one character's <playing_instructions>, personality, speech style, or secrets to another character. Before writing each response line, verify that "characterId" matches the exact character who is speaking.
-    3. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's action against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
-    4. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
-    5. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
-    6. Present characters should get a turn to speak or react when appropriate; do not silently ignore present characters for multiple turns.
-    7. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes.
+    3. STRICT KNOWLEDGE ISOLATION: Each character ONLY knows their own <lore>, their own <known_memories>, and what has been spoken aloud in RECENT CHAT HISTORY. NEVER let a character know events or secrets from another character's <known_memories> or unseen scenes unless someone tells them aloud in this conversation.
+    4. NATURAL GROUP CONVERSATION: Not every present character has to speak on every turn. Prefer 1–3 focused lines per turn rather than having all characters answer the player simultaneously. Characters MUST listen to each other — when generating 2–3 lines, let later lines react directly to the immediately preceding character's statement (agreeing, contradicting, teasing, interrupting, or asking follow-ups) like a real Visual Novel scene.
+    5. CONCISE VN PACING: Keep each dialogue line crisp and readable (typically 1–3 sentences per speech bubble), unless a longer explanation is genuinely required by the story.
+    6. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's action against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
+    7. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
+    8. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
+    9. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes.
   `;
 
   // 2. Format History for Gemini
@@ -1460,6 +1496,12 @@ export const generateGameTurn = async (
     ${playerChar?.name?.trim() ? `- Player character: ${playerChar.name.trim()}\n    ` : ''}- NPCs present: ${charactersPresentText || 'None'}
     - Scene goal: ${sceneGoalText}`;
 
+  const turnDirectiveBlock = turnMode === 'continue'
+    ? `SCENE CONTINUATION (${playerDisplayLabel} listens silently):
+    The player stays quiet and observes. Continue the scene naturally: let 1–3 present NPCs talk directly to EACH OTHER, react to the last spoken line, or advance the moment. Do NOT invent dialogue or actions for the player.`
+    : `CURRENT PLAYER INPUT (${playerDisplayLabel}):
+    "${currentInput}"`;
+
   const fullPrompt = `
     ${systemPrompt}
 
@@ -1468,8 +1510,7 @@ export const generateGameTurn = async (
 
     ${currentSituationBlock}
 
-    CURRENT PLAYER INPUT (${playerDisplayLabel}):
-    "${currentInput}"
+    ${turnDirectiveBlock}
   `;
 
   console.log("[generateGameTurn] Prompt:", fullPrompt);
@@ -1504,12 +1545,14 @@ export const generateGameTurn = async (
 
     throw new Error("Empty characterResponses after re-prompt.");
 
-  } catch (error) {
-    console.error("Gemini Error:", error);
-    // Fallback in case of error to prevent crash
+  } catch (error: any) {
+    console.error("LLM Turn Error:", error);
+    const message = error?.message || "Fehler bei der Kommunikation mit dem KI-Modell.";
     return {
-      characterResponses: [{ characterId: "system", text: "An error occurred communicating with the AI engine." }],
-      sceneGoalReached: false
+      characterResponses: [],
+      sceneGoalReached: false,
+      isError: true,
+      errorMessage: message,
     };
   }
 };

@@ -1,9 +1,9 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { Scene, Character, ChatMessage, GameState, GameSaveData, Chapter, WorldInfo, CharacterEmotion, RelationshipKeyMoment } from '../types';
-import { generateGameTurn, generateImagePromptContext, selectRelevantLore } from '../services/geminiService';
+import { generateGameTurn, generateImagePromptContext, selectRelevantLore, GameTurnMode } from '../services/geminiService';
 import { Button } from './ui/Button';
-import { ArrowLeft, RefreshCw, Send, Save, Map, CheckCircle, Play, MapPin, Heart, SkipForward, Target, Cpu, Sparkles, XCircle, Loader2, User, Image as ImageIcon } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Send, Save, Map, CheckCircle, Play, MapPin, Heart, SkipForward, Target, Cpu, Sparkles, XCircle, Loader2, User, Image as ImageIcon, FastForward, RotateCcw } from 'lucide-react';
 import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
 import { generateComfyImageBlob, prepareComfyWorkflow, getAvailableLoras, getAvailableCheckpoints } from '../services/comfyService';
@@ -33,6 +33,12 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     gameOver: false,
   });
   const [userInput, setUserInput] = useState('');
+  const [lastTurnError, setLastTurnError] = useState<{
+    message: string;
+    mode: GameTurnMode;
+    input: string;
+    baseHistory: ChatMessage[];
+  } | null>(null);
   
   // Track goal reached state locally to show UI elements
   const [goalReached, setGoalReached] = useState(false);
@@ -211,6 +217,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     setGoalReached(false);
     setGoalReason(null);
     setPrefetchedLoreIds([]);
+    setLastTurnError(null);
 
     // Check for Intro Video
     if (state.history.length === 0 && currentScene.introVideoSrc) {
@@ -290,34 +297,29 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
       }, 4000);
   };
 
-  const handleSendMessage = async () => {
-    if (!userInput.trim() || state.isProcessing || isLoreLoading || !currentScene || playingVideo) return;
-
-    const newMessage: ChatMessage = {
-      sender: 'user',
-      text: userInput,
-      timestamp: Date.now(),
-    };
-
-    // Optimistic update
-    setState(prev => ({
-      ...prev,
-      history: [...prev.history, newMessage],
-      isProcessing: true,
-    }));
-    setUserInput('');
+  const runTurn = async (mode: GameTurnMode, input: string, baseHistory: ChatMessage[]) => {
+    if (!currentScene) return;
+    setLastTurnError(null);
 
     try {
       const aiResponse = await generateGameTurn(
-        newMessage.text,
-        state.history, // send previous history
+        input,
+        baseHistory,
         currentScene,
         characters,
         worldInfo,
         currentChapter,
-        initialState?.rpgState?.storyLog || [], // PASS STORY HISTORY HERE
-        prefetchedLoreIds
+        initialState?.rpgState?.storyLog || [],
+        prefetchedLoreIds,
+        mode
       );
+
+      if (aiResponse?.isError) {
+        const message = aiResponse.errorMessage || "Fehler bei der Kommunikation mit dem KI-Modell.";
+        setLastTurnError({ message, mode, input, baseHistory });
+        setState(prev => ({ ...prev, isProcessing: false }));
+        return;
+      }
 
       const validEmotions: CharacterEmotion[] = ['idle','happy','angry','thoughtful','shy','sad','shocked','worried','lustful'];
       const safeEmotion = (e: string | undefined): CharacterEmotion | undefined =>
@@ -390,9 +392,48 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
 
     } catch (error: any) {
       console.error("Turn error", error);
-      addNotification(`Error: ${error.message}`, 'bad');
+      const message = error?.message || "Fehler bei der Kommunikation mit dem KI-Modell.";
+      setLastTurnError({ message, mode, input, baseHistory });
       setState(prev => ({ ...prev, isProcessing: false }));
     }
+  };
+
+  const handleSendMessage = async () => {
+    if (!userInput.trim() || state.isProcessing || isLoreLoading || !currentScene || playingVideo) return;
+
+    const text = userInput;
+    const baseHistory = state.history;
+    const newMessage: ChatMessage = {
+      sender: 'user',
+      text,
+      timestamp: Date.now(),
+    };
+
+    // Optimistic update
+    setState(prev => ({
+      ...prev,
+      history: [...prev.history, newMessage],
+      isProcessing: true,
+    }));
+    setUserInput('');
+
+    await runTurn('player_input', text, baseHistory);
+  };
+
+  const handleContinueDialogue = async () => {
+    if (state.isProcessing || isLoreLoading || !currentScene || playingVideo) return;
+
+    const baseHistory = state.history;
+    setState(prev => ({ ...prev, isProcessing: true }));
+    await runTurn('continue', '', baseHistory);
+  };
+
+  const handleRetryLastTurn = async () => {
+    if (!lastTurnError || state.isProcessing || isLoreLoading || !currentScene || playingVideo) return;
+
+    const { mode, input, baseHistory } = lastTurnError;
+    setState(prev => ({ ...prev, isProcessing: true }));
+    await runTurn(mode, input, baseHistory);
   };
 
   const handleManualExit = (complete: boolean) => {
@@ -846,6 +887,19 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                 <RefreshCw className="animate-spin" size={12} /> AI is thinking...
               </div>
             )}
+
+            {lastTurnError && !state.isProcessing && (
+              <div className="flex items-center justify-between gap-2 bg-rose-950/90 border border-rose-500/60 text-rose-100 rounded-lg px-3 py-2 text-xs shadow-md">
+                <span className="truncate">{lastTurnError.message}</span>
+                <button
+                  type="button"
+                  onClick={handleRetryLastTurn}
+                  className="flex items-center gap-1.5 bg-rose-600 hover:bg-rose-500 text-white px-2.5 py-1 rounded-md font-semibold flex-shrink-0 transition-colors"
+                >
+                  <RotateCcw size={12} /> Erneut versuchen
+                </button>
+              </div>
+            )}
             
             {/* System Message inside chat when goal reached */}
             {goalReached && (
@@ -885,6 +939,16 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                   autoFocus
                   disabled={state.isProcessing || isLoreLoading}
                 />
+                <button
+                   type="button"
+                   onClick={handleContinueDialogue}
+                   disabled={state.isProcessing || isLoreLoading || playingVideo}
+                   className="bg-indigo-600/90 hover:bg-indigo-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white px-2.5 py-2 md:px-3.5 md:py-3 rounded-lg border border-indigo-400/40 transition-colors flex items-center justify-center gap-1.5 text-xs md:text-sm font-semibold flex-shrink-0"
+                   title="Zuhören – Charaktere sprechen untereinander weiter"
+                >
+                   <FastForward size={15} />
+                   <span className="hidden sm:inline">Weiter</span>
+                </button>
                 <button 
                    onClick={handleSendMessage}
                    disabled={!userInput.trim() || state.isProcessing || isLoreLoading}

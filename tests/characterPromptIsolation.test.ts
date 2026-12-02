@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import type { StoryLogEntry } from '../types';
 import {
   createCharacterAliasMap,
+  fetchWithTimeout,
   formatActiveCharactersPrompt,
   formatPlayerPrompt,
+  getCharacterKnownMemories,
   validateAndSanitizeGameTurnResponse,
 } from '../services/geminiService';
 
@@ -123,5 +126,128 @@ describe('Character alias mapping and prompt isolation', () => {
     expect(block).toContain('<description>\n    Ein geheimnisvoller Wanderer.\n  </description>');
     expect(block).toContain('<lore>\n    Trägt ein blaues Amulett.\n  </lore>');
     expect(block).toContain('NEVER generate dialogue, thoughts, or characterResponses on behalf of "Spark"');
+  });
+
+  it('isolates storyLog memories strictly to witnesses (presentCharacterIds + legacy fallback)', () => {
+    const log: StoryLogEntry[] = [
+      {
+        id: 'e1',
+        sceneName: 'Geheimes Treffen',
+        locationName: 'Keller',
+        charactersInvolved: ['Anna'],
+        presentCharacterIds: ['id-anna'],
+        summary: 'Anna verriet Spark das Passwort.',
+        importance: 'critical',
+        timestamp: 1,
+      },
+      {
+        id: 'e2',
+        sceneName: 'Marktplatz',
+        locationName: 'Zentrum',
+        charactersInvolved: ['Ben'],
+        presentCharacterIds: ['id-ben'],
+        summary: 'Ben kaufte eine Karte.',
+        importance: 'major',
+        timestamp: 2,
+      },
+      {
+        id: 'e3',
+        sceneName: 'Alte Taverne (Legacy Save)',
+        locationName: 'Hafen',
+        charactersInvolved: ['Anna', 'Clara'],
+        summary: 'Legacy-Szene ohne presentCharacterIds.',
+        importance: 'major',
+        timestamp: 3,
+      },
+    ];
+
+    const annaMemories = getCharacterKnownMemories({ id: 'id-anna', name: 'Anna (Umbenannt)' }, log);
+    // e1 matched via presentCharacterIds even though name changed; e2 excluded; e3 excluded because renamed & no refId
+    expect(annaMemories.map(m => m.id)).toEqual(['e1']);
+
+    const claraMemories = getCharacterKnownMemories({ id: 'id-clara', name: 'Clara' }, log);
+    // Legacy fallback via charactersInvolved name match
+    expect(claraMemories.map(m => m.id)).toEqual(['e3']);
+
+    const benMemories = getCharacterKnownMemories({ id: 'id-ben', name: 'Ben' }, log);
+    expect(benMemories.map(m => m.id)).toEqual(['e2']);
+    expect(benMemories.some(m => m.id === 'e1')).toBe(false);
+  });
+
+  it('prioritizes critical memories and preserves chronological order when capped', () => {
+    const log: StoryLogEntry[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `e${idx + 1}`,
+      sceneName: `Szene ${idx + 1}`,
+      locationName: 'Ort',
+      charactersInvolved: ['Anna'],
+      presentCharacterIds: ['id-anna'],
+      summary: `Event ${idx + 1}`,
+      importance: idx === 0 || idx === 2 ? 'critical' : 'major',
+      timestamp: idx + 1,
+    }));
+
+    const memories = getCharacterKnownMemories({ id: 'id-anna', name: 'Anna' }, log, 4);
+    expect(memories.map(m => m.id)).toEqual(['e1', 'e3', 'e7', 'e8']);
+  });
+
+  it('renders per-character <known_memories> blocks and explicit empty marker when storyLog exists', () => {
+    const output = formatActiveCharactersPrompt(
+      [
+        {
+          id: 'id-anna',
+          alias: 'anna',
+          name: 'Anna',
+          basePersona: 'Aufmerksam.',
+          aiInstructions: '',
+          lore: '',
+          relContext: '',
+          sceneRole: '',
+          knownMemories: [
+            {
+              id: 'e1',
+              sceneName: 'Keller',
+              locationName: 'Burg',
+              charactersInvolved: ['Anna'],
+              presentCharacterIds: ['id-anna'],
+              summary: 'Anna fand den Schlüssel.',
+              timestamp: 1,
+            },
+          ],
+        },
+        {
+          id: 'id-ben',
+          alias: 'ben',
+          name: 'Ben',
+          basePersona: 'Skeptisch.',
+          aiInstructions: '',
+          lore: '',
+          relContext: '',
+          sceneRole: '',
+          knownMemories: [],
+        },
+      ],
+      { hasStoryLog: true }
+    );
+
+    expect(output).toContain('<known_memories for="Anna">\n    - [Keller @ Burg] Anna fand den Schlüssel.\n  </known_memories>');
+    expect(output).toContain('<known_memories for="Ben">\n    None yet (was not present in any previously logged scene).\n  </known_memories>');
+  });
+
+  it('aborts slow requests in fetchWithTimeout with a clear timeout error', async () => {
+    const hangingFetch: typeof fetch = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted.');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+
+    await expect(fetchWithTimeout('http://localhost:11434/api/generate', { method: 'POST' }, 25, hangingFetch))
+      .rejects.toThrow(/Zeitüberschreitung/);
+
+    const okFetch: typeof fetch = async () => new Response('{"ok":true}', { status: 200 });
+    const res = await fetchWithTimeout('http://localhost:11434/api/generate', { method: 'POST' }, 1000, okFetch);
+    expect(res.ok).toBe(true);
   });
 });

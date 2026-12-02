@@ -201,6 +201,9 @@ export interface AIResponse {
   sceneGoalReached: boolean;
   sceneTransitionReason?: string;
   tokenStats?: TokenStats;
+  /** True when the turn failed (timeout, network, or parse error) so the UI can offer retry */
+  isError?: boolean;
+  errorMessage?: string;
 }
 
 export interface Faction {
@@ -283,6 +286,8 @@ export interface StoryLogEntry {
     sceneName: string;
     locationName: string;
     charactersInvolved: string[]; // Names
+    /** IDs of all NPC characters present in the scene (exact witness list for memory isolation) */
+    presentCharacterIds?: string[];
     summary: string;
     timestamp: number;
     importance?: 'critical' | 'major' | 'minor';

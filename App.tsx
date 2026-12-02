@@ -924,11 +924,16 @@ const App: React.FC = () => {
           // Let's generate every time for now to keep a log of repeat visits.
           const summaryRes = await generateSceneSummary(activeScene, characters, history, worldInfo);
           
+          const presentNpcs = activeScene.characters
+              .map(sc => characters.find(c => c.id === sc.characterId && !c.isPlayer))
+              .filter((c): c is Character => !!c);
+
           const newEntry: StoryLogEntry = {
               id: crypto.randomUUID(),
               sceneName: activeScene.name,
               locationName: activeScene.locationName || 'Unknown',
-              charactersInvolved: activeScene.characters.map(sc => characters.find(c => c.id === sc.characterId)?.name || '?'),
+              charactersInvolved: presentNpcs.map(c => c.name),
+              presentCharacterIds: presentNpcs.map(c => c.id),
               summary: summaryRes.summary || "Summary generation failed.",
               importance: summaryRes.importance || 'major',
               tags: summaryRes.tags || [],
