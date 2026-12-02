@@ -1,11 +1,11 @@
-// Ability library — abilities are data, not code (section 8.3)
+// Ability library — abilities are data, not code (Battle System v2)
 
-export type AbilityTarget = 'enemy' | 'all_enemies_front_row' | 'all_enemies' | 'ally' | 'self' | 'all_allies';
+export type AbilityTarget = 'enemy' | 'all_enemies_front_row' | 'all_enemies' | 'ally' | 'ally_any_living' | 'self' | 'all_allies';
 
 export type AbilityEffect =
   | { type: 'damage'; multiplier: number }
   | { type: 'heal'; percentMaxHp: number } // active allies only
-  | { type: 'guard'; factor: number } // like block, on an ally
+  | { type: 'intercept_guard' } // active Shieldwall: intercepts next attack on chosen ally (block dmg to tank)
   | { type: 'kraft_drain'; amount: number }
   | { type: 'atk_buff'; percent: number }; // until end of turn
 
@@ -42,11 +42,11 @@ export const ABILITIES: AbilityDef[] = [
   {
     id: 'shieldwall',
     name: 'Schildwall',
-    description: 'Ein Verbündeter blockt (eingehender Schaden ×0,5).',
+    description: 'Schützt einen gewählten Verbündeten vor dem nächsten Treffer (inkl. Finisher). Tank kassiert Block-Schaden; Abfangchance je nach Abstand.',
     apCost: 2,
-    target: 'ally',
-    effects: [{ type: 'guard', factor: 0.5 }],
-    animation: 'cast',
+    target: 'ally_any_living',
+    effects: [{ type: 'intercept_guard' }],
+    animation: 'block',
   },
   {
     id: 'exhaust',

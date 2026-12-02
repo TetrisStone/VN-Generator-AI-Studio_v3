@@ -46,18 +46,49 @@ export interface RelationshipConfig {
     keyMoments?: RelationshipKeyMoment[];
 }
 
+export type AttackRange = 'melee' | 'ranged';
+export type HeroCombatClass = 'tank' | 'fighter' | 'scout' | 'mage' | 'strategist';
+export type EnemyArchetype = 'scout' | 'brawler' | 'guard' | 'ranged' | 'elite' | 'boss';
+
+export interface FormationSlotPos {
+  row: number;  // 0 = Front (Reihe 1), 1 = Mitte (Reihe 2), 2 = Hinten (Reihe 3)
+  lane: number; // 0 = Links, 1 = Mitte, 2 = Rechts
+}
+
 /**
- * Battle values of the new turn-based battle system (stage 1).
- * Missing values fall back to the defaults in battle/config.ts.
+ * Battle values of the turn-based 3x3 battle system (v2).
+ * Missing values fall back to the defaults in battle/config.ts or battle/classes.ts.
  */
 export interface BattleStats {
   maxHp: number;
   atk: number;
   def: number;
   ini: number;          // sight range in sub-tiles
+  combatClass?: HeroCombatClass;
+  attackRange?: AttackRange;
+  critChance?: number;  // 0..1
   maxKraft?: number;    // enemies only
-  kraftResist?: number; // 0..1, enemies only (e.g. bosses 0.5)
+  kraftResist?: number; // 0..1, enemies only (e.g. bosses 0.4)
   abilityId?: string;
+}
+
+/** Dedicated enemy template managed in the Editor's Bestiary / Enemies tab */
+export interface EnemyTemplate {
+  id: string;
+  name: string;
+  description?: string;
+  archetype: EnemyArchetype;
+  tier: number; // 1..5
+  portraitSrc?: string | null;
+  battleStats: BattleStats;
+  model3dSrc?: string | null;
+  model3dScale?: number;
+  model3dOffsetY?: number;
+  model3dRotationY?: number;
+  model3dClips?: Partial<Record<BattleClipKey, string>>;
+  model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
+  model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  updatedAt?: number;
 }
 
 export type BattleClipKey =
@@ -241,7 +272,7 @@ export interface ProjectMeta {
   lastEdited?: number;
 }
 
-export type EditorTab = 'home' | 'settings' | 'world' | 'chapters' | 'chars' | 'scenes' | 'maps' | 'dungeons' | 'assets';
+export type EditorTab = 'home' | 'settings' | 'world' | 'chapters' | 'chars' | 'enemies' | 'scenes' | 'maps' | 'dungeons' | 'assets';
 
 export interface WorldInfo {
   projectMeta?: ProjectMeta;
@@ -326,6 +357,10 @@ export interface RPGState {
     companions?: Record<string, CompanionStateEntry>;
     /** Ordered default party member IDs (max 4; slot 0 is the 3D dungeon leader) */
     defaultPartyIds?: string[];
+    /** Custom 3x3 battle formation per character id (row 0..2, lane 0..2) */
+    partyFormation?: Record<string, FormationSlotPos>;
+    /** Preferred leader id when two frontmost party members share the same row (left vs right) */
+    formationLeaderTieBreak?: string;
 }
 
 export interface GameState {
@@ -437,6 +472,8 @@ export interface DungeonNpcPlacement {
   sectionId?: string;
   /** Phase 2: project character bound to this figure (GLB + stats) */
   characterId?: string;
+  /** Bestiary v2: dedicated enemy template bound to this figure (GLB + stats) */
+  enemyTemplateId?: string;
   /** Phase 3: scene id opened when interacting with a neutral figure */
   sceneId?: string;
   /** Battle: enemies sharing a groupId fight together */

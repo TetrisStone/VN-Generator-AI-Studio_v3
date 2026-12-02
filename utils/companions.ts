@@ -2,6 +2,7 @@ import type {
   Character,
   CompanionStateEntry,
   DungeonProject,
+  FormationSlotPos,
   PlayerFieldRole,
   RPGState,
   SceneEffect,
@@ -275,3 +276,131 @@ export function movePartySlot(partyIds: ReadonlyArray<string>, index: number, de
   [next[index], next[target]] = [next[target], next[index]];
   return next;
 }
+
+// ---------------------------------------------------------------------------
+// 3x3 Battle Formation Grid & Derived Marching Order
+// ---------------------------------------------------------------------------
+
+const ACTIVE_DEFAULT_TILES: ReadonlyArray<FormationSlotPos> = [
+  { row: 0, lane: 1 }, // Reihe 1 Mitte (Vorhut)
+  { row: 0, lane: 0 }, // Reihe 1 Links
+  { row: 1, lane: 2 }, // Reihe 2 Rechts
+  { row: 1, lane: 1 }, // Reihe 2 Mitte
+  { row: 0, lane: 2 }, // Reihe 1 Rechts
+  { row: 1, lane: 0 }, // Reihe 2 Links
+  { row: 2, lane: 1 }, // Reihe 3 Mitte
+  { row: 2, lane: 0 }, // Reihe 3 Links
+  { row: 2, lane: 2 }, // Reihe 3 Rechts
+];
+
+const PASSIVE_DEFAULT_TILES: ReadonlyArray<FormationSlotPos> = [
+  { row: 2, lane: 1 }, // Reihe 3 Mitte (sicher ganz hinten)
+  { row: 2, lane: 0 },
+  { row: 2, lane: 2 },
+  { row: 1, lane: 1 },
+  { row: 1, lane: 0 },
+  { row: 1, lane: 2 },
+  { row: 0, lane: 1 },
+  { row: 0, lane: 0 },
+  { row: 0, lane: 2 },
+];
+
+const posKey = (p: FormationSlotPos) => `${p.row}:${p.lane}`;
+const isValidPos = (p?: FormationSlotPos | null): p is FormationSlotPos =>
+  !!p && Number.isInteger(p.row) && Number.isInteger(p.lane) && p.row >= 0 && p.row <= 2 && p.lane >= 0 && p.lane <= 2;
+
+/**
+ * Ensures every member of `partyIds` occupies a unique valid tile on the 3x3 formation grid.
+ * Preserves existing saved coordinates and places newcomers on sensible defaults (Spark in row 3).
+ */
+export function ensurePartyFormation(
+  partyIds: ReadonlyArray<string>,
+  characters: ReadonlyArray<Character>,
+  currentFormation?: Record<string, FormationSlotPos>
+): Record<string, FormationSlotPos> {
+  const charMap = new Map(characters.map(c => [c.id, c]));
+  const result: Record<string, FormationSlotPos> = {};
+  const used = new Set<string>();
+
+  for (const id of partyIds) {
+    const existing = currentFormation?.[id];
+    if (isValidPos(existing) && !used.has(posKey(existing))) {
+      result[id] = { row: existing.row, lane: existing.lane };
+      used.add(posKey(existing));
+    }
+  }
+
+  for (const id of partyIds) {
+    if (result[id]) continue;
+    const c = charMap.get(id);
+    const passive = c ? isPassivePartyMember(c) : false;
+    const prefs = passive ? PASSIVE_DEFAULT_TILES : ACTIVE_DEFAULT_TILES;
+    const free = prefs.find(p => !used.has(posKey(p))) ?? { row: 0, lane: 0 };
+    result[id] = { row: free.row, lane: free.lane };
+    used.add(posKey(free));
+  }
+
+  return result;
+}
+
+/**
+ * Moves `charId` to `targetPos` on the 3x3 formation grid.
+ * If another party member already stands on `targetPos`, both swap tiles.
+ */
+export function placeInFormation(
+  formation: Record<string, FormationSlotPos>,
+  partyIds: ReadonlyArray<string>,
+  charId: string,
+  targetPos: FormationSlotPos
+): Record<string, FormationSlotPos> {
+  if (!isValidPos(targetPos) || !partyIds.includes(charId)) return { ...formation };
+  const next: Record<string, FormationSlotPos> = { ...formation };
+  const prevPos = next[charId];
+  const occupantId = partyIds.find(
+    id => id !== charId && next[id]?.row === targetPos.row && next[id]?.lane === targetPos.lane
+  );
+  next[charId] = { row: targetPos.row, lane: targetPos.lane };
+  if (occupantId && prevPos) {
+    next[occupantId] = { row: prevPos.row, lane: prevPos.lane };
+  }
+  return next;
+}
+
+/**
+ * Derives the 3D dungeon marching order (Slot 0 = scouting leader) directly from the 3x3 formation:
+ * 1) Smallest row first (Row 1 front -> Row 2 mid -> Row 3 back)
+ * 2) Center lane (lane 1) ahead of side lanes (lane 0 / 2)
+ * 3) If two characters share the same row on Left & Right, `leaderTieBreak` breaks the tie.
+ * Also reports `tiedFrontIds` when the frontmost row has both Left & Right occupied (and Center empty).
+ */
+export function deriveMarchingOrderFromFormation(
+  partyIds: ReadonlyArray<string>,
+  formation: Record<string, FormationSlotPos>,
+  leaderTieBreak?: string | null
+): { orderedIds: string[]; tiedFrontIds: string[] } {
+  if (partyIds.length === 0) return { orderedIds: [], tiedFrontIds: [] };
+
+  const rankOf = (id: string): [number, number, number, number] => {
+    const pos = formation[id] ?? { row: 2, lane: 2 };
+    const laneTier = pos.lane === 1 ? 0 : 1; // Center (1) before sides (0 / 2)
+    const tieRank = laneTier === 1 && leaderTieBreak === id ? 0 : 1;
+    return [pos.row, laneTier, tieRank, pos.lane];
+  };
+
+  const orderedIds = [...partyIds].sort((a, b) => {
+    const ra = rankOf(a);
+    const rb = rankOf(b);
+    for (let i = 0; i < ra.length; i++) {
+      if (ra[i] !== rb[i]) return ra[i] - rb[i];
+    }
+    return 0;
+  });
+
+  const frontRow = Math.min(...orderedIds.map(id => formation[id]?.row ?? 2));
+  const frontMembers = orderedIds.filter(id => (formation[id]?.row ?? 2) === frontRow);
+  const hasCenter = frontMembers.some(id => formation[id]?.lane === 1);
+  const tiedFrontIds = !hasCenter && frontMembers.length >= 2 ? frontMembers : [];
+
+  return { orderedIds, tiedFrontIds };
+}
+

@@ -1,15 +1,97 @@
-// Battle engine — pure, no React, no Three.js.
+// Battle engine v2 — pure, no React, no Three.js.
 // Every mutating entry point takes a state and returns { state, events }.
 // The input state is never modified (structuredClone).
 import {
-  ACTION_AP, AP_PER_TURN, BLOCK_FACTOR, DEF_CONSTANT, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_PULSES,
-  HEAVY_MULT, NORMAL_MULT, SPARK_DRAIN, VARIANCE, DEFAULT_ENEMY_COOLDOWN,
+  ACTION_AP, AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, CRIT_MULT, DEF_CONSTANT,
+  DEFAULT_ENEMY_COOLDOWN, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET, HARD_HIT_DIZZY_RATIO,
+  HEAVY_MULT, MAX_AP_WITH_CARRYOVER, MELEE_FALLOFF_PER_TILE, MELEE_MIN_FACTOR, NORMAL_MULT,
+  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_HEAL_ACTIVE_MAX, SPARK_HEAL_ACTIVE_MIN,
+  SPARK_HEAL_DIZZY_MAX, SPARK_HEAL_DIZZY_MIN, STRATEGIST_MAX_CARRYOVER, VARIANCE,
+  WIPE_MIN_KRAFT_FLAT, WIPE_MIN_KRAFT_RATIO,
 } from './config';
 import { getAbility, type AbilityDef } from './abilities';
 import { Rng } from './rng';
 import type {
-  ActionId, ActionResult, BattleAction, BattleEvent, BattleState, Combatant, CombatantInit, Outcome, Side,
+  ActionId, ActionResult, BattleAction, BattleEvent, BattleState, Combatant, CombatantInit,
+  DizzyReason, GridPos, Outcome, Side, SparkDrainShape,
 } from './types';
+
+// ---------------------------------------------------------------------------
+// Grid Distance, Cover & Shieldwall Geometry
+// ---------------------------------------------------------------------------
+
+/**
+ * Manhattan tile distance between attacker (Side A) and target (Side B) across both 3x3 grids.
+ * Row 0 = front (adjacent to enemy front), Row 2 = back.
+ * Example: Row 3 outside (row=2, lane=0) -> Enemy Row 2 opposite outside (row=1, lane=2) = 2 + 1 + 2 = 5.
+ */
+export function crossGridDistance(a: GridPos, b: GridPos): number {
+  return Math.max(0, a.row) + Math.max(0, b.row) + Math.abs(a.lane - b.lane);
+}
+
+/** Manhattan tile distance on the same 3x3 grid (1..4 for distinct tiles). */
+export function sameGridDistance(a: GridPos, b: GridPos): number {
+  return Math.abs(a.row - b.row) + Math.abs(a.lane - b.lane);
+}
+
+/** Damage multiplier from tile distance: melee drops -15 %/tile (min 25 %), ranged has no falloff. */
+export function distanceDamageFactor(attacker: Pick<Combatant, 'pos' | 'stats'>, target: Pick<Combatant, 'pos'>): number {
+  if (attacker.stats.attackRange === 'ranged') return 1;
+  const dist = crossGridDistance(attacker.pos, target.pos);
+  return Math.max(MELEE_MIN_FACTOR, 1 - dist * MELEE_FALLOFF_PER_TILE);
+}
+
+/**
+ * Symmetric Body Blocking (cover): true when any active teammate stands strictly in front
+ * of `target` on the same lane (smaller row). Reduces normal damage by 25 %, never blocks finishers.
+ */
+export function hasCover(s: BattleState, target: Combatant): boolean {
+  if (target.pos.row <= 0) return false;
+  return s.combatants.some(
+    c =>
+      c.id !== target.id &&
+      c.side === target.side &&
+      c.status === 'active' &&
+      c.pos.lane === target.pos.lane &&
+      c.pos.row < target.pos.row
+  );
+}
+
+/** Active Shieldwall intercept probability based on Manhattan distance on the own 3x3 grid. */
+export function shieldwallInterceptChance(tankPos: GridPos, allyPos: GridPos): number {
+  const d = Math.max(1, Math.min(4, sameGridDistance(tankPos, allyPos)));
+  return SHIELDWALL_CHANCE_BY_DIST[d] ?? 0.45;
+}
+
+/** Resolves all active enemy targets covered by Spark's kraft drain tile shape. */
+export function resolveSparkDrainTargets(s: BattleState, primaryTarget: Combatant): Combatant[] {
+  const activeEnemies = enemiesOf(s).filter(e => e.status === 'active');
+  const byPos = (row: number, lane: number) =>
+    activeEnemies.find(e => e.pos.row === row && e.pos.lane === lane);
+
+  const shape: SparkDrainShape = s.sparkDrainShape ?? 'single';
+  const picked: Combatant[] = [];
+  const add = (c?: Combatant) => {
+    if (c && !picked.some(x => x.id === c.id)) picked.push(c);
+  };
+
+  add(primaryTarget.status === 'active' ? primaryTarget : undefined);
+  if (shape === 'single') return picked;
+
+  const { row, lane } = primaryTarget.pos;
+  if (shape === 'row2') {
+    // Primary + adjacent tile in the same row (right, else left)
+    add(byPos(row, lane < 2 ? lane + 1 : lane - 1));
+  } else if (shape === 'row3') {
+    for (let l = 0; l <= 2; l++) add(byPos(row, l));
+  } else if (shape === 'cross') {
+    add(byPos(row - 1, lane));
+    add(byPos(row + 1, lane));
+    add(byPos(row, lane - 1));
+    add(byPos(row, lane + 1));
+  }
+  return picked;
+}
 
 // ---------------------------------------------------------------------------
 // Creation
@@ -27,10 +109,10 @@ export function createCombatant(init: CombatantInit): Combatant {
     stats: { ...init.stats, maxKraft },
     hp: init.stats.maxHp,
     kraft,
-    // An enemy that enters with 0 Kraft (kept from a lost fight) is already dizzy
     status: init.side === 'enemy' && maxKraft > 0 && kraft <= 0 ? 'dizzy' : 'active',
     pos: { ...init.pos },
     damageFactor: 1,
+    guardingTargetId: null,
     atkBuff: 0,
     dizzySince: null,
     recovery: 0,
@@ -38,19 +120,27 @@ export function createCombatant(init: CombatantInit): Combatant {
     abilityCooldown: 0,
     placementId: init.placementId,
     characterId: init.characterId,
+    enemyTemplateId: init.enemyTemplateId,
   };
 }
 
 /** Creates a battle. The first turn is NOT started yet — call startTurn(). */
-export function createBattle(inits: CombatantInit[], initiative: Side, seed: number): BattleState {
+export function createBattle(
+  inits: CombatantInit[],
+  initiative: Side,
+  seed: number,
+  options?: { sparkDrainShape?: SparkDrainShape }
+): BattleState {
   return {
     round: 1,
     turn: initiative,
     initiative,
     ap: 0,
+    carryoverAp: 0,
+    sparkActionUsed: false,
+    sparkDrainShape: options?.sparkDrainShape ?? 'single',
     combatants: inits.map(createCombatant),
     outcome: 'ongoing',
-    sparkMode: null,
     rngState: seed >>> 0,
     dizzyCounter: 0,
   };
@@ -70,24 +160,21 @@ export function actionApCost(actor: Combatant, actionId: ActionId): number {
   return ACTION_AP[actionId];
 }
 
-export function canAct(c: Combatant): boolean {
-  return c.status === 'active' && !c.isSpark;
+export function canAct(c: Combatant, state?: BattleState): boolean {
+  if (c.status !== 'active') return false;
+  if (c.isSpark) {
+    return state ? state.turn === 'hero' && !state.sparkActionUsed : true;
+  }
+  return true;
 }
 
 /**
- * Section 9.3 — who may be attacked (offensive single target).
- * Players: every enemy that is not defeated (dizzy -> coup de grâce).
- * Enemies: active heroes; dizzy heroes and Spark only when no hero is active.
+ * Every non-defeated enemy of `attackerSide` may be targeted — including dizzy targets (coup de grâce)
+ * and Spark (governed by positional probability for AI, never unconditionally shielded).
  */
 export function attackableTargets(s: BattleState, attackerSide: Side): Combatant[] {
-  if (attackerSide === 'hero') return enemiesOf(s).filter(e => e.status !== 'defeated');
-  const heroes = heroesOf(s);
-  const active = heroes.filter(h => h.status === 'active');
-  if (active.length > 0) return active;
-  const out = heroes.filter(h => h.status === 'dizzy');
-  const spark = sparkOf(s);
-  if (spark && spark.hp > 0) out.push(spark);
-  return out;
+  const foeSide: Side = attackerSide === 'hero' ? 'enemy' : 'hero';
+  return s.combatants.filter(c => c.side === foeSide && c.status !== 'defeated');
 }
 
 function frontRowOf(list: Combatant[]): Combatant[] {
@@ -96,16 +183,51 @@ function frontRowOf(list: Combatant[]): Combatant[] {
   return list.filter(c => c.pos.row === minRow);
 }
 
+/** Orthogonally adjacent tiles on the actor's own 3x3 grid (empty or occupied by a living teammate for swap). */
+export function validMoveTiles(s: BattleState, actorId: string): GridPos[] {
+  const actor = getCombatant(s, actorId);
+  if (!actor || actor.status !== 'active' || actor.isSpark) return [];
+  const dirs: GridPos[] = [
+    { row: -1, lane: 0 },
+    { row: 1, lane: 0 },
+    { row: 0, lane: -1 },
+    { row: 0, lane: 1 },
+  ];
+  const out: GridPos[] = [];
+  for (const d of dirs) {
+    const r = actor.pos.row + d.row;
+    const l = actor.pos.lane + d.lane;
+    if (r >= 0 && r <= 2 && l >= 0 && l <= 2) {
+      out.push({ row: r, lane: l });
+    }
+  }
+  return out;
+}
+
 /** Targets an action resolves to. `targetId` selects the single target. */
 export function resolveTargets(s: BattleState, actor: Combatant, actionId: ActionId, targetId?: string): Combatant[] | null {
-  const foeSide: Side = actor.side === 'hero' ? 'enemy' : 'hero';
-  const allies = s.combatants.filter(c => c.side === actor.side && c.status === 'active');
+  const activeAllies = s.combatants.filter(c => c.side === actor.side && c.status === 'active');
+  const livingAllies = s.combatants.filter(c => c.side === actor.side && c.status !== 'defeated');
   const pickOne = (pool: Combatant[]) => {
     const t = pool.find(c => c.id === targetId);
     return t ? [t] : null;
   };
+
   if (actionId === 'normal_hit' || actionId === 'heavy_hit') return pickOne(attackableTargets(s, actor.side));
   if (actionId === 'block') return [actor];
+  if (actionId === 'move') return [actor];
+  if (actionId === 'spark_heal') {
+    const pool = livingAllies.filter(c => !c.isSpark);
+    return pickOne(pool);
+  }
+  if (actionId === 'spark_drain') {
+    const activeEnemies = enemiesOf(s).filter(e => e.status === 'active' && e.stats.maxKraft > 0);
+    const primary = activeEnemies.find(e => e.id === targetId);
+    if (!primary) return null;
+    const targets = resolveSparkDrainTargets(s, primary);
+    return targets.length > 0 ? targets : null;
+  }
+
   const ab = getAbility(actor.stats.abilityId);
   if (!ab) return null;
   switch (ab.target) {
@@ -120,36 +242,41 @@ export function resolveTargets(s: BattleState, actor: Combatant, actionId: Actio
       return r.length ? r : null;
     }
     case 'ally':
-      return pickOne(allies);
+      return pickOne(activeAllies);
+    case 'ally_any_living':
+      // Shieldwall must protect another living ally (not self)
+      return pickOne(livingAllies.filter(c => c.id !== actor.id));
     case 'self':
       return [actor];
     case 'all_allies': {
-      const r = allies.filter(c => !c.isSpark);
+      const r = activeAllies.filter(c => !c.isSpark);
       return r.length ? r : null;
     }
   }
-  void foeSide;
   return null;
 }
 
-/** Whether the action needs the player to click a single target */
+/** Whether the action needs the player to click a single combatant target */
 export function needsSingleTarget(actor: Combatant, actionId: ActionId): boolean {
-  if (actionId === 'normal_hit' || actionId === 'heavy_hit') return true;
-  if (actionId === 'block') return false;
+  if (actionId === 'normal_hit' || actionId === 'heavy_hit' || actionId === 'spark_heal' || actionId === 'spark_drain') return true;
+  if (actionId === 'block' || actionId === 'move') return false;
   const ab = getAbility(actor.stats.abilityId);
-  return !!ab && (ab.target === 'enemy' || ab.target === 'ally');
+  return !!ab && (ab.target === 'enemy' || ab.target === 'ally' || ab.target === 'ally_any_living');
 }
 
-/** Candidate targets for the UI / AI (single-target actions: clickable ids) */
+/** Candidate combatant targets for the UI / AI */
 export function validTargets(s: BattleState, actorId: string, actionId: ActionId): Combatant[] {
   const actor = getCombatant(s, actorId);
   if (!actor) return [];
   if (actionId === 'normal_hit' || actionId === 'heavy_hit') return attackableTargets(s, actor.side);
-  if (actionId === 'block') return [actor];
+  if (actionId === 'block' || actionId === 'move') return [actor];
+  if (actionId === 'spark_heal') return s.combatants.filter(c => c.side === actor.side && !c.isSpark && c.status !== 'defeated');
+  if (actionId === 'spark_drain') return enemiesOf(s).filter(e => e.status === 'active' && e.stats.maxKraft > 0);
   const ab = getAbility(actor.stats.abilityId);
   if (!ab) return [];
   if (ab.target === 'enemy') return attackableTargets(s, actor.side);
   if (ab.target === 'ally') return s.combatants.filter(c => c.side === actor.side && c.status === 'active');
+  if (ab.target === 'ally_any_living') return s.combatants.filter(c => c.side === actor.side && c.status !== 'defeated' && c.id !== actor.id);
   return resolveTargets(s, actor, actionId) ?? [];
 }
 
@@ -158,43 +285,80 @@ export function validateAction(s: BattleState, action: BattleAction): string | n
   if (s.outcome !== 'ongoing') return 'Der Kampf ist vorbei.';
   const actor = getCombatant(s, action.actorId);
   if (!actor) return 'Unbekannte Figur.';
-  if (actor.isSpark) return 'Spark kann keine Aktionen ausführen.';
   if (actor.side !== s.turn) return 'Diese Seite ist nicht am Zug.';
   if (actor.status !== 'active') return 'Wankende oder besiegte Figuren können nicht handeln.';
+
+  const isSparkAction = action.actionId === 'spark_heal' || action.actionId === 'spark_drain';
+  if (actor.isSpark) {
+    if (!isSparkAction) return 'Spark kann nur Heilen oder Kraft entziehen.';
+    if (s.sparkActionUsed) return 'Spark hat in diesem Zug bereits gehandelt.';
+    if (!resolveTargets(s, actor, action.actionId, action.targetId)) return 'Ungültiges Ziel.';
+    return null;
+  }
+
+  if (isSparkAction) return 'Nur Spark kann diese Aktion ausführen.';
   if (actor.usedActions.includes(action.actionId)) return 'Diese Aktion wurde in diesem Zug schon eingesetzt.';
   if (actor.side === 'enemy' && actor.usedActions.length > 0) return 'Gegner führen nur eine Aktion pro Zug aus.';
   if (action.actionId === 'ability' && !getAbility(actor.stats.abilityId)) return 'Keine Fähigkeit vorhanden.';
   if (actor.side === 'hero' && actionApCost(actor, action.actionId) > s.ap) return 'Nicht genug AP.';
+
+  if (action.actionId === 'move') {
+    if (!action.targetPos) return 'Zielkachel für Bewegung fehlt.';
+    const legal = validMoveTiles(s, actor.id);
+    if (!legal.some(t => t.row === action.targetPos!.row && t.lane === action.targetPos!.lane)) {
+      return 'Ungültige Zielkachel (nur 1 Feld orthogonal).';
+    }
+    return null;
+  }
+
   if (!resolveTargets(s, actor, action.actionId, action.targetId)) return 'Ungültiges Ziel.';
   return null;
 }
 
-export const ALL_ACTION_IDS: ActionId[] = ['normal_hit', 'heavy_hit', 'block', 'ability'];
+export const ALL_HERO_ACTION_IDS: ActionId[] = ['normal_hit', 'heavy_hit', 'block', 'move', 'ability'];
+export const ALL_SPARK_ACTION_IDS: ActionId[] = ['spark_heal', 'spark_drain'];
+export const ALL_ACTION_IDS: ActionId[] = [...ALL_HERO_ACTION_IDS];
 
 /** null = the action can be chosen now (some valid target exists); otherwise the reason */
 export function actionUnavailableReason(s: BattleState, actorId: string, actionId: ActionId): string | null {
   const actor = getCombatant(s, actorId);
   if (!actor) return 'Unbekannte Figur.';
   if (s.outcome !== 'ongoing') return 'Der Kampf ist vorbei.';
-  if (actor.isSpark) return 'Spark kann keine Aktionen ausführen.';
   if (actor.side !== s.turn) return 'Nicht am Zug.';
   if (actor.status !== 'active') return actor.status === 'dizzy' ? 'Wankt.' : 'Besiegt.';
+
+  const isSparkAction = actionId === 'spark_heal' || actionId === 'spark_drain';
+  if (actor.isSpark) {
+    if (!isSparkAction) return 'Nur für Kämpfer.';
+    if (s.sparkActionUsed) return 'Spark-Aktion in diesem Zug bereits genutzt.';
+    const pool = validTargets(s, actor.id, actionId);
+    if (pool.length === 0) return 'Kein gültiges Ziel.';
+    return null;
+  }
+
+  if (isSparkAction) return 'Nur für Spark.';
   if (actionId === 'ability' && !getAbility(actor.stats.abilityId)) return 'Keine Fähigkeit.';
   if (actor.usedActions.includes(actionId)) return 'In diesem Zug schon eingesetzt.';
   if (actor.side === 'hero' && actionApCost(actor, actionId) > s.ap) return 'Nicht genug AP.';
+  if (actionId === 'move') {
+    return validMoveTiles(s, actor.id).length > 0 ? null : 'Keine freie Bewegung möglich.';
+  }
   const pool = needsSingleTarget(actor, actionId) ? validTargets(s, actor.id, actionId) : resolveTargets(s, actor, actionId) ?? [];
   if (pool.length === 0) return 'Kein gültiges Ziel.';
   return null;
 }
 
 export function actorHasOptions(s: BattleState, actorId: string): boolean {
-  return ALL_ACTION_IDS.some(a => actionUnavailableReason(s, actorId, a) === null);
+  const actor = getCombatant(s, actorId);
+  if (!actor) return false;
+  const ids = actor.isSpark ? ALL_SPARK_ACTION_IDS : ALL_HERO_ACTION_IDS;
+  return ids.some(a => actionUnavailableReason(s, actorId, a) === null);
 }
 
-/** Whether the current player turn still has any valid action */
+/** Whether the current player turn still has any valid action (including Spark's free action) */
 export function hasAnyValidAction(s: BattleState): boolean {
   if (s.outcome !== 'ongoing' || s.turn !== 'hero') return false;
-  return heroesOf(s).some(c => canAct(c) && actorHasOptions(s, c.id));
+  return s.combatants.some(c => c.side === 'hero' && canAct(c, s) && actorHasOptions(s, c.id));
 }
 
 // ---------------------------------------------------------------------------
@@ -206,29 +370,47 @@ export function baseDamage(attacker: Combatant, target: Combatant, multiplier: n
   return (atk * multiplier * DEF_CONSTANT) / (DEF_CONSTANT + target.stats.def);
 }
 
-/** Pure damage formula (section 7) — exported for tests */
-export function computeDamage(atk: number, def: number, multiplier: number, roll: number, blockFactor = 1): number {
+/** Pure damage formula — exported for tests */
+export function computeDamage(
+  atk: number,
+  def: number,
+  multiplier: number,
+  roll: number,
+  blockFactor = 1,
+  distFactor = 1,
+  coverFactor = 1,
+  critFactor = 1
+): number {
   const base = (atk * multiplier * DEF_CONSTANT) / (DEF_CONSTANT + def);
-  return Math.max(1, Math.round(base * roll * blockFactor));
+  return Math.max(1, Math.round(base * distFactor * coverFactor * critFactor * roll * blockFactor));
 }
 
 export interface DamagePreview {
   min: number;
   max: number;
   coupDeGrace: boolean;
+  distance: number;
+  distFactor: number;
+  covered: boolean;
+  hardHitRisk: boolean;
 }
 
 export function previewDamage(s: BattleState, attackerId: string, targetId: string, multiplier: number): DamagePreview | null {
   const a = getCombatant(s, attackerId);
   const t = getCombatant(s, targetId);
   if (!a || !t) return null;
-  if (t.status === 'dizzy') return { min: 0, max: 0, coupDeGrace: true };
-  const base = baseDamage(a, t, multiplier) * t.damageFactor;
-  return {
-    min: Math.max(1, Math.round(base * (1 - VARIANCE))),
-    max: Math.max(1, Math.round(base * (1 + VARIANCE))),
-    coupDeGrace: false,
-  };
+  const distance = crossGridDistance(a.pos, t.pos);
+  const distFactor = distanceDamageFactor(a, t);
+  const covered = hasCover(s, t);
+  if (t.status === 'dizzy') {
+    return { min: 0, max: 0, coupDeGrace: true, distance, distFactor, covered, hardHitRisk: false };
+  }
+  const coverFactor = covered ? COVER_FACTOR : 1;
+  const base = baseDamage(a, t, multiplier) * distFactor * coverFactor * t.damageFactor;
+  const min = Math.max(1, Math.round(base * (1 - VARIANCE)));
+  const max = Math.max(1, Math.round(base * (1 + VARIANCE)));
+  const hardHitRisk = !t.isSpark && max >= t.stats.maxHp * HARD_HIT_DIZZY_RATIO;
+  return { min, max, coupDeGrace: false, distance, distFactor, covered, hardHitRisk };
 }
 
 /** Damage multiplier of an action (null = no damage) */
@@ -246,40 +428,102 @@ export function actionMultiplier(actor: Combatant, actionId: ActionId): number |
 // Internal mutators (operate on a cloned state)
 // ---------------------------------------------------------------------------
 
-function setDizzy(s: BattleState, c: Combatant, ev: BattleEvent[]) {
+function setDizzy(s: BattleState, c: Combatant, reason: DizzyReason, ev: BattleEvent[]) {
   if (c.isSpark || c.status !== 'active') return;
   c.status = 'dizzy';
   c.dizzySince = s.dizzyCounter++;
   c.recovery = 0;
   c.damageFactor = 1;
-  ev.push({ type: 'dizzy', id: c.id });
+  c.guardingTargetId = null;
+  ev.push({ type: 'dizzy', id: c.id, reason });
 }
 
 function setDefeated(c: Combatant, ev: BattleEvent[]) {
   c.status = 'defeated';
   c.hp = 0;
   c.damageFactor = 1;
+  c.guardingTargetId = null;
   c.atkBuff = 0;
   c.dizzySince = null;
   c.recovery = 0;
   ev.push({ type: 'defeated', id: c.id });
 }
 
-function dealDamage(s: BattleState, rng: Rng, src: Combatant, t: Combatant, mult: number, ev: BattleEvent[]) {
-  if (t.status === 'defeated') return;
-  if (t.status === 'dizzy') {
-    ev.push({ type: 'coup_de_grace', targetId: t.id, sourceId: src.id });
-    setDefeated(t, ev);
+/**
+ * Resolves an offensive strike against `intendedTarget`, checking active Shieldwall intercept,
+ * coup de grâce on dizzy, Manhattan distance falloff, symmetric body blocking, crit, and hard-hit dizzy.
+ */
+function dealDamage(s: BattleState, rng: Rng, src: Combatant, intendedTarget: Combatant, mult: number, ev: BattleEvent[]) {
+  if (intendedTarget.status === 'defeated') return;
+
+  let target = intendedTarget;
+  let intercepted = false;
+
+  // 1. Check active Shieldwall guarding `intendedTarget`
+  const guardian = s.combatants.find(
+    c =>
+      c.side === intendedTarget.side &&
+      c.status === 'active' &&
+      c.guardingTargetId === intendedTarget.id
+  );
+  if (guardian) {
+    const chance = shieldwallInterceptChance(guardian.pos, intendedTarget.pos);
+    guardian.guardingTargetId = null; // Consumed on the first attack toward the protected ally
+    const success = rng.chance(chance);
+    ev.push({
+      type: 'intercept',
+      guardianId: guardian.id,
+      protectedId: intendedTarget.id,
+      attackerId: src.id,
+      success,
+      chance,
+    });
+    if (success) {
+      target = guardian;
+      intercepted = true;
+    }
+  }
+
+  // 2. Dizzy target -> immediate Finisher (body blocking does NOT save from a finisher)
+  if (target.status === 'dizzy') {
+    ev.push({ type: 'coup_de_grace', targetId: target.id, sourceId: src.id });
+    setDefeated(target, ev);
     return;
   }
+
+  // 3. Normal / Crit damage with Manhattan distance & symmetric cover
+  const distance = crossGridDistance(src.pos, target.pos);
+  const distFactor = distanceDamageFactor(src, target);
+  const covered = !intercepted && hasCover(s, target);
+  const coverFactor = covered ? COVER_FACTOR : 1;
+  const crit = src.stats.critChance > 0 && rng.chance(src.stats.critChance);
+  const critFactor = crit ? CRIT_MULT : 1;
   const roll = rng.range(1 - VARIANCE, 1 + VARIANCE);
-  const blocked = t.damageFactor < 1;
-  const amount = Math.max(1, Math.round(baseDamage(src, t, mult) * roll * t.damageFactor));
-  t.hp = Math.max(0, t.hp - amount);
-  ev.push({ type: 'damage', targetId: t.id, sourceId: src.id, amount, hp: t.hp, blocked });
-  if (t.hp <= 0) {
-    if (t.isSpark) return; // Spark never wankt — defeat is detected by checkOutcome
-    setDizzy(s, t, ev);
+  const effectiveBlockFactor = intercepted ? Math.min(target.damageFactor, BLOCK_FACTOR) : target.damageFactor;
+  const blocked = effectiveBlockFactor < 1;
+
+  const amount = Math.max(
+    1,
+    Math.round(baseDamage(src, target, mult) * distFactor * coverFactor * critFactor * roll * effectiveBlockFactor)
+  );
+  target.hp = Math.max(0, target.hp - amount);
+  ev.push({
+    type: 'damage',
+    targetId: target.id,
+    sourceId: src.id,
+    amount,
+    hp: target.hp,
+    blocked,
+    crit,
+    covered,
+    distance,
+  });
+
+  if (target.hp <= 0) {
+    if (target.isSpark) return; // Spark never wankt — defeat is detected by checkOutcome
+    setDizzy(s, target, 'hp', ev);
+  } else if (!target.isSpark && amount >= target.stats.maxHp * HARD_HIT_DIZZY_RATIO) {
+    setDizzy(s, target, 'hard_hit', ev);
   }
 }
 
@@ -288,7 +532,7 @@ function drainKraft(s: BattleState, t: Combatant, amount: number, ev: BattleEven
   const real = Math.max(0, Math.round(amount * (1 - t.stats.kraftResist)));
   t.kraft = Math.max(0, t.kraft - real);
   ev.push({ type: 'kraft', targetId: t.id, amount: real, kraft: t.kraft });
-  if (t.kraft <= 0) setDizzy(s, t, ev);
+  if (t.kraft <= 0) setDizzy(s, t, 'kraft', ev);
 }
 
 function applyAbility(s: BattleState, rng: Rng, actor: Combatant, ab: AbilityDef, targets: Combatant[], ev: BattleEvent[]) {
@@ -305,10 +549,11 @@ function applyAbility(s: BattleState, rng: Rng, actor: Combatant, ab: AbilityDef
             ev.push({ type: 'heal', targetId: t.id, amount: t.hp - before, hp: t.hp });
           }
           break;
-        case 'guard':
-          if (t.status === 'active') {
-            t.damageFactor = Math.min(t.damageFactor, eff.factor);
-            ev.push({ type: 'block', targetId: t.id, factor: t.damageFactor });
+        case 'intercept_guard':
+          if (t.status !== 'defeated' && t.id !== actor.id) {
+            actor.guardingTargetId = t.id;
+            const chance = shieldwallInterceptChance(actor.pos, t.pos);
+            ev.push({ type: 'guard_set', guardianId: actor.id, targetId: t.id, chance });
           }
           break;
         case 'kraft_drain':
@@ -338,7 +583,7 @@ function finish(s: BattleState, ev: BattleEvent[]): ActionResult {
 // Public API
 // ---------------------------------------------------------------------------
 
-/** Section 12: victory = all enemies defeated; defeat = Spark at 0 HP or all heroes defeated */
+/** Victory = all enemies defeated; Defeat = Spark at 0 HP or all heroes defeated */
 export function checkOutcome(s: BattleState): Outcome {
   const spark = sparkOf(s);
   if (spark && spark.hp <= 0) return 'defeat';
@@ -349,60 +594,25 @@ export function checkOutcome(s: BattleState): Outcome {
   return 'ongoing';
 }
 
-/**
- * Section 10. Heal mode if any hero is dizzy (defeated heroes don't count),
- * otherwise drain mode. No Spark (or Spark at 0 HP) -> no phase.
- */
-export function runSparkPhase(input: BattleState): ActionResult {
-  const s = structuredClone(input);
-  const ev: BattleEvent[] = [];
-  const spark = sparkOf(s);
-  if (!spark || spark.hp <= 0 || s.outcome !== 'ongoing') {
-    s.sparkMode = null;
-    return { state: s, events: ev };
-  }
-  const dizzy = heroesOf(s).filter(h => h.status === 'dizzy');
-  if (dizzy.length > 0) {
-    s.sparkMode = 'heal';
-    ev.push({ type: 'spark_phase', mode: 'heal' });
-    const t = [...dizzy].sort((a, b) => (a.dizzySince ?? 0) - (b.dizzySince ?? 0))[0];
-    t.recovery += 1;
-    ev.push({ type: 'spark_heal', targetId: t.id, recovery: t.recovery });
-    if (t.recovery >= DIZZY_RECOVERY_PULSES) {
-      t.status = 'active';
-      t.hp = Math.max(1, Math.round(t.stats.maxHp * DIZZY_RECOVERY_HP));
-      t.recovery = 0;
-      t.dizzySince = null;
-      ev.push({ type: 'revive', id: t.id, hp: t.hp });
-    }
-  } else {
-    s.sparkMode = 'drain';
-    ev.push({ type: 'spark_phase', mode: 'drain' });
-    for (const e of enemiesOf(s)) {
-      if (e.status === 'active') drainKraft(s, e, SPARK_DRAIN, ev);
-    }
-  }
-  return finish(s, ev);
-}
-
-/** Starts the turn of `state.turn` (section 9.1) */
+/** Starts the turn of `state.turn` (no automatic Spark phase — Spark acts freely in player turn) */
 export function startTurn(input: BattleState): ActionResult {
-  let s = structuredClone(input);
+  const s = structuredClone(input);
   const ev: BattleEvent[] = [{ type: 'turn_start', side: s.turn, round: s.round }];
   if (s.outcome !== 'ongoing') return { state: s, events: ev };
+
   if (s.turn === 'hero') {
-    const sp = runSparkPhase(s);
-    s = sp.state;
-    ev.push(...sp.events);
-    if (s.outcome !== 'ongoing') return { state: s, events: ev };
-    s.ap = AP_PER_TURN;
+    s.sparkActionUsed = false;
+    s.ap = Math.min(MAX_AP_WITH_CARRYOVER, AP_PER_TURN + s.carryoverAp);
+    s.carryoverAp = 0;
     ev.push({ type: 'ap', ap: s.ap });
   } else {
     s.ap = 0;
   }
+
   for (const c of s.combatants) {
     if (c.side !== s.turn) continue;
     c.damageFactor = 1;
+    c.guardingTargetId = null;
     c.usedActions = [];
     if (c.side === 'enemy' && c.abilityCooldown > 0) c.abilityCooldown -= 1;
   }
@@ -410,13 +620,23 @@ export function startTurn(input: BattleState): ActionResult {
 }
 
 /**
- * Ends the current turn: unused AP expire, ATK buffs end, the other side
- * starts (a new round begins when the initiative side is up again).
+ * Ends the current turn: ATK buffs end; unused AP expire UNLESS an active Strategist is present
+ * (carries over up to STRATEGIST_MAX_CARRYOVER AP to the next player turn).
  */
 export function endTurn(input: BattleState): ActionResult {
   const s = structuredClone(input);
   const ev: BattleEvent[] = [{ type: 'turn_end', side: s.turn }];
   for (const c of s.combatants) if (c.side === s.turn) c.atkBuff = 0;
+
+  if (s.turn === 'hero' && s.outcome === 'ongoing') {
+    const hasStrategist = heroesOf(s).some(h => h.status === 'active' && h.stats.strategist);
+    if (hasStrategist && s.ap > 0) {
+      s.carryoverAp = Math.min(STRATEGIST_MAX_CARRYOVER, s.ap);
+      ev.push({ type: 'ap_carryover', amount: s.carryoverAp });
+    } else {
+      s.carryoverAp = 0;
+    }
+  }
   s.ap = 0;
   if (s.outcome !== 'ongoing') return { state: s, events: ev };
   s.turn = s.turn === 'hero' ? 'enemy' : 'hero';
@@ -425,7 +645,7 @@ export function endTurn(input: BattleState): ActionResult {
   return { state: st.state, events: [...ev, ...st.events] };
 }
 
-/** Executes one action immediately (section 8). Throws on invalid actions. */
+/** Executes one action immediately. Throws on invalid actions. */
 export function applyAction(input: BattleState, action: BattleAction): ActionResult {
   const err = validateAction(input, action);
   if (err) throw new Error(err);
@@ -433,9 +653,78 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
   const rng = new Rng(s.rngState);
   const ev: BattleEvent[] = [];
   const actor = getCombatant(s, action.actorId)!;
+
+  // --- Grid Move / Ally Swap (1 AP) ---
+  if (action.actionId === 'move') {
+    const dest = action.targetPos!;
+    const from = { ...actor.pos };
+    const occupant = s.combatants.find(
+      c => c.id !== actor.id && c.side === actor.side && c.status !== 'defeated' && c.pos.row === dest.row && c.pos.lane === dest.lane
+    );
+    if (actor.side === 'hero') s.ap -= actionApCost(actor, 'move');
+    actor.usedActions.push('move');
+    actor.pos = { ...dest };
+    if (occupant) {
+      occupant.pos = from;
+    }
+    ev.push({
+      type: 'action',
+      actorId: actor.id,
+      actionId: 'move',
+      targetIds: occupant ? [occupant.id] : [actor.id],
+      animation: 'run',
+    });
+    ev.push({ type: 'move', actorId: actor.id, from, to: dest, swappedId: occupant?.id });
+    s.rngState = rng.state;
+    if (actor.side === 'hero') ev.push({ type: 'ap', ap: s.ap });
+    return finish(s, ev);
+  }
+
   const targets = resolveTargets(s, actor, action.actionId, action.targetId)!;
   const ab = action.actionId === 'ability' ? getAbility(actor.stats.abilityId) : undefined;
 
+  // --- Spark 0-AP active actions (1 per player turn) ---
+  if (action.actionId === 'spark_heal' || action.actionId === 'spark_drain') {
+    s.sparkActionUsed = true;
+    actor.usedActions.push(action.actionId);
+    ev.push({
+      type: 'action',
+      actorId: actor.id,
+      actionId: action.actionId,
+      targetIds: targets.map(t => t.id),
+      animation: 'cast',
+    });
+
+    if (action.actionId === 'spark_heal') {
+      const t = targets[0];
+      if (t.status === 'dizzy') {
+        const delta = Math.round(rng.range(SPARK_HEAL_DIZZY_MIN, SPARK_HEAL_DIZZY_MAX));
+        t.recovery = Math.min(DIZZY_RECOVERY_TARGET, t.recovery + delta);
+        ev.push({ type: 'spark_heal', targetId: t.id, recovery: t.recovery, delta, maxRecovery: DIZZY_RECOVERY_TARGET });
+        if (t.recovery >= DIZZY_RECOVERY_TARGET) {
+          t.status = 'active';
+          t.hp = Math.max(1, Math.round(t.stats.maxHp * DIZZY_RECOVERY_HP));
+          t.recovery = 0;
+          t.dizzySince = null;
+          ev.push({ type: 'revive', id: t.id, hp: t.hp });
+        }
+      } else if (t.status === 'active') {
+        const ratio = rng.range(SPARK_HEAL_ACTIVE_MIN, SPARK_HEAL_ACTIVE_MAX);
+        const before = t.hp;
+        t.hp = Math.min(t.stats.maxHp, t.hp + Math.max(1, Math.round(t.stats.maxHp * ratio)));
+        ev.push({ type: 'heal', targetId: t.id, amount: t.hp - before, hp: t.hp });
+      }
+    } else {
+      for (const e of targets) {
+        drainKraft(s, e, SPARK_DRAIN, ev);
+      }
+    }
+
+    s.rngState = rng.state;
+    return finish(s, ev);
+  }
+
+  // --- Standard Hero / Enemy actions ---
   if (actor.side === 'hero') {
     s.ap -= actionApCost(actor, action.actionId);
   }
@@ -464,7 +753,7 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
   return finish(s, ev);
 }
 
-/** Enemy turn order: front row first, lane 0 -> 2 (section 9.1) */
+/** Enemy turn order: front row first, lane 0 -> 2 */
 export function enemyTurnOrder(s: BattleState): string[] {
   return enemiesOf(s)
     .filter(e => e.status === 'active')
@@ -472,12 +761,28 @@ export function enemyTurnOrder(s: BattleState): string[] {
     .map(e => e.id);
 }
 
-/** Per-placement persistence after a fight (section 12) */
-export function enemyPersistence(s: BattleState): Record<string, { kraft: number; defeated: boolean }> {
+/**
+ * Per-placement persistence after a fight:
+ * - Defeated enemies remain defeated even after a party wipe.
+ * - Surviving enemies keep their reduced Kraft, EXCEPT enemies left at 0 Kraft (dizzy, not finished)
+ *   recover a small residual Kraft (`max(15, 15% maxKraft)`) so they must be actively broken again.
+ */
+export function enemyPersistence(
+  s: BattleState,
+  outcome: Outcome = s.outcome
+): Record<string, { kraft: number; defeated: boolean }> {
   const out: Record<string, { kraft: number; defeated: boolean }> = {};
   for (const e of enemiesOf(s)) {
     if (!e.placementId) continue;
-    out[e.placementId] = { kraft: e.kraft, defeated: e.status === 'defeated' };
+    const defeated = outcome === 'victory' || e.status === 'defeated';
+    let kraft = e.kraft;
+    if (!defeated && e.stats.maxKraft > 0 && kraft <= 0) {
+      kraft = Math.min(
+        e.stats.maxKraft,
+        Math.max(WIPE_MIN_KRAFT_FLAT, Math.round(e.stats.maxKraft * WIPE_MIN_KRAFT_RATIO))
+      );
+    }
+    out[e.placementId] = { kraft, defeated };
   }
   return out;
 }

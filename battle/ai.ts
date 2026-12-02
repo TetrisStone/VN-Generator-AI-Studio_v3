@@ -1,19 +1,63 @@
-// Simple enemy AI (section 11). Deterministic for a given BattleState seed.
-import { AI_HEAVY_CHANCE, AI_LOW_HP_BLOCK_CHANCE, AI_LOW_HP_RATIO, AI_WEAKEST_TARGET_CHANCE } from './config';
+// Positional probability enemy AI (Battle System v2).
+// Deterministic for a given BattleState seed; empty tiles have weight 0,
+// and dizzy does NOT alter targeting probabilities (pure positional risk).
+import {
+  AI_HEAVY_CHANCE, AI_LANE_WEIGHTS_CENTER, AI_LANE_WEIGHTS_EDGE,
+  AI_LOW_HP_BLOCK_CHANCE, AI_LOW_HP_RATIO, AI_ROW_WEIGHTS,
+} from './config';
 import { getAbility } from './abilities';
 import { Rng } from './rng';
 import { attackableTargets, getCombatant, needsSingleTarget, resolveTargets, validTargets } from './engine';
 import type { BattleAction, BattleState, Combatant } from './types';
 
-function chooseTarget(rng: Rng, pool: Combatant[]): Combatant | undefined {
-  if (pool.length === 0) return undefined;
-  // Spark preferred over dizzy heroes when both are attackable
-  const spark = pool.find(c => c.isSpark);
-  if (spark && pool.some(c => !c.isSpark && c.status === 'dizzy')) return spark;
-  if (rng.chance(AI_WEAKEST_TARGET_CHANCE)) {
-    return [...pool].sort((a, b) => a.hp - b.hp || a.id.localeCompare(b.id))[0];
+export interface WeightedTarget {
+  target: Combatant;
+  weight: number;
+  probability: number;
+}
+
+/** Lane weight of `targetLane` given `attackerLane` (0=left, 1=center, 2=right). */
+export function laneWeightFor(attackerLane: number, targetLane: number): number {
+  const a = Math.max(0, Math.min(2, attackerLane));
+  const t = Math.max(0, Math.min(2, targetLane));
+  if (a === 1) {
+    return AI_LANE_WEIGHTS_CENTER[t];
   }
-  return rng.pick(pool);
+  // Edge attacker (left=0 or right=2): same lane = 55%, center = 30%, far side = 15%
+  const dist = Math.abs(a - t);
+  return AI_LANE_WEIGHTS_EDGE[dist];
+}
+
+/**
+ * Computes exact normalized targeting probabilities across all living targets in `pool`.
+ * Mathematically identical to re-rolling whenever an empty tile would be picked,
+ * without any retry loop.
+ */
+export function targetWeights(attacker: Pick<Combatant, 'pos'>, pool: ReadonlyArray<Combatant>): WeightedTarget[] {
+  if (pool.length === 0) return [];
+  const raw = pool.map(target => {
+    const rowW = AI_ROW_WEIGHTS[Math.max(0, Math.min(2, target.pos.row))];
+    const laneW = laneWeightFor(attacker.pos.lane, target.pos.lane);
+    return { target, weight: rowW * laneW };
+  });
+  const total = raw.reduce((acc, x) => acc + x.weight, 0);
+  if (total <= 0) {
+    const eq = 1 / raw.length;
+    return raw.map(x => ({ target: x.target, weight: eq, probability: eq }));
+  }
+  return raw.map(x => ({ target: x.target, weight: x.weight, probability: x.weight / total }));
+}
+
+function pickWeightedTarget(rng: Rng, attacker: Combatant, pool: Combatant[]): Combatant | undefined {
+  const weighted = targetWeights(attacker, pool);
+  if (weighted.length === 0) return undefined;
+  const roll = rng.next();
+  let acc = 0;
+  for (const w of weighted) {
+    acc += w.probability;
+    if (roll < acc) return w.target;
+  }
+  return weighted[weighted.length - 1].target;
 }
 
 /**
@@ -26,7 +70,7 @@ export function decideEnemyAction(input: BattleState, enemyId: string): { action
   const rng = new Rng(input.rngState);
   const done = (action: BattleAction | null) => ({ action, state: { ...input, rngState: rng.state } });
 
-  // 1. Low HP, no block active -> 30 % block
+  // 1. Low HP, no block active -> chance to block
   if (me.hp < me.stats.maxHp * AI_LOW_HP_RATIO && me.damageFactor >= 1 && rng.chance(AI_LOW_HP_BLOCK_CHANCE)) {
     return done({ actorId: me.id, actionId: 'block' });
   }
@@ -38,7 +82,7 @@ export function decideEnemyAction(input: BattleState, enemyId: string): { action
       const pool = validTargets(input, me.id, 'ability');
       const offensive = ab.target === 'enemy';
       const t = offensive
-        ? chooseTarget(rng, pool)
+        ? pickWeightedTarget(rng, me, pool)
         : [...pool].sort((a, b) => a.hp / a.stats.maxHp - b.hp / b.stats.maxHp)[0];
       if (t) return done({ actorId: me.id, actionId: 'ability', targetId: t.id });
     } else if (resolveTargets(input, me, 'ability')) {
@@ -46,9 +90,9 @@ export function decideEnemyAction(input: BattleState, enemyId: string): { action
     }
   }
 
-  // 3. Heavy (35 %) or normal hit (65 %)
+  // 3. Heavy (35 %) or normal hit (65 %) with positional probability target selection
   const actionId = rng.chance(AI_HEAVY_CHANCE) ? 'heavy_hit' : 'normal_hit';
-  const t = chooseTarget(rng, attackableTargets(input, 'enemy'));
+  const t = pickWeightedTarget(rng, me, attackableTargets(input, 'enemy'));
   if (!t) return done(null);
   return done({ actorId: me.id, actionId, targetId: t.id });
 }

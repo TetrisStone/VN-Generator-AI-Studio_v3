@@ -3,12 +3,12 @@
 // DungeonTestView only provides a BattleBridge and forwards input / ticks.
 import * as THREE from 'three';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type { AbilityAnimConfig, BattleClipKey, Character } from '../../types';
+import type { AbilityAnimConfig, BattleClipKey, Character, EnemyTemplate, FormationSlotPos } from '../../types';
 import { chooseRespawnTile, detectEncounter, selectEnemyGroup, tileDist, type EnemyCandidate, type Encounter, type Tile } from '../../battle/detection';
 import { gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
 import {
-  actionUnavailableReason, actorHasOptions, applyAction, createBattle, endTurn, enemyTurnOrder, getCombatant,
-  hasAnyValidAction, needsSingleTarget, startTurn, validTargets, enemyPersistence,
+  actionUnavailableReason, actorHasOptions, applyAction, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
+  hasAnyValidAction, needsSingleTarget, startTurn, validMoveTiles, validTargets, enemyPersistence,
 } from '../../battle/engine';
 import { decideEnemyAction } from '../../battle/ai';
 import { resolveEnemyStats } from '../../battle/stats';
@@ -37,6 +37,7 @@ export interface PlacedFigureLike {
   rotationY: number;
   sectionId?: string;
   characterId?: string;
+  enemyTemplateId?: string;
   groupId?: string;
 }
 
@@ -54,9 +55,13 @@ export interface BattleBridge {
   tileToWorld(col: number, row: number): THREE.Vector3;
   /** Walkable sub-tile of the CURRENT section */
   isWalkable(col: number, row: number): boolean;
+  /** Wall/door blocked edges of the CURRENT section for wall-aware line of sight */
+  blockedEdges?: () => ReadonlySet<string>;
   section(): string;
   dungeonId(): string;
   characters(): Character[];
+  enemies?: () => EnemyTemplate[];
+  partyFormation?: () => Record<string, FormationSlotPos> | undefined;
   party(): Party | null;
   npcLibrary(): Array<{
     id: string;
@@ -95,6 +100,7 @@ export interface BattleUi {
   actionId: ActionId | null;
   hoverTargetId: string | null;
   validTargetIds: string[];
+  validMoveTiles: GridPos[];
   floaters: BattleFloater[];
   anchors: Record<string, { x: number; y: number }>;
   message: string | null;
@@ -110,6 +116,7 @@ export const INITIAL_BATTLE_UI: BattleUi = {
   actionId: null,
   hoverTargetId: null,
   validTargetIds: [],
+  validMoveTiles: [],
   floaters: [],
   anchors: {},
   message: null,
@@ -282,6 +289,10 @@ export class BattleDirector {
   }
 
   private enemyStats(n: PlacedFigureLike) {
+    if (n.enemyTemplateId) {
+      const tpl = this.b.enemies?.().find(x => x.id === n.enemyTemplateId);
+      if (tpl) return resolveEnemyStats(tpl.battleStats);
+    }
     const c = n.characterId ? this.b.characters().find(x => x.id === n.characterId) : undefined;
     return resolveEnemyStats(c?.battleStats);
   }
@@ -298,6 +309,7 @@ export class BattleDirector {
       members: party.memberTiles(leader),
       enemies: this.enemyPool(),
       walkable: (c, r) => this.b.isWalkable(c, r),
+      blockedEdges: this.b.blockedEdges?.(),
     });
     if (enc) this.startBattle(enc);
   }
@@ -402,9 +414,41 @@ export class BattleDirector {
     });
     this.arena = arena;
 
-    // --- placement (section 4)
+    // --- placement: honor explicit 3x3 party formation when available, else fallback to placeSide
     const heroOrder = [{ entry: party.roster[0], tile: leaderTile }, ...party.followers.map(f => ({ entry: f.entry, tile: f.tile }))];
-    const heroPos = placeSide(heroOrder.map(h => ({ id: h.entry.id, col: h.tile.col, row: h.tile.row })), 'hero', arena);
+    const fallbackHeroPos = placeSide(heroOrder.map(h => ({ id: h.entry.id, col: h.tile.col, row: h.tile.row })), 'hero', arena);
+    const customFormation = this.b.partyFormation?.();
+    const heroPos = new Map<string, GridPos>();
+    const usedHeroTiles = new Set<string>();
+    for (const h of heroOrder) {
+      const fpos = h.entry.characterId ? customFormation?.[h.entry.characterId] : undefined;
+      if (fpos && fpos.row >= 0 && fpos.row <= 2 && fpos.lane >= 0 && fpos.lane <= 2) {
+        const key = `${fpos.row}:${fpos.lane}`;
+        if (!usedHeroTiles.has(key)) {
+          heroPos.set(h.entry.id, { row: fpos.row, lane: fpos.lane });
+          usedHeroTiles.add(key);
+        }
+      }
+    }
+    for (const h of heroOrder) {
+      if (heroPos.has(h.entry.id)) continue;
+      const fb = fallbackHeroPos.get(h.entry.id);
+      if (fb && !usedHeroTiles.has(`${fb.row}:${fb.lane}`)) {
+        heroPos.set(h.entry.id, fb);
+        usedHeroTiles.add(`${fb.row}:${fb.lane}`);
+      } else {
+        outer: for (let r = 0; r <= 2; r++) {
+          for (let l = 0; l <= 2; l++) {
+            if (!usedHeroTiles.has(`${r}:${l}`)) {
+              heroPos.set(h.entry.id, { row: r, lane: l });
+              usedHeroTiles.add(`${r}:${l}`);
+              break outer;
+            }
+          }
+        }
+      }
+    }
+
     const members = party.memberTiles(leaderTile);
     const nearest = (t: Tile) => Math.min(...members.map(m => tileDist(m, t)));
     const enemiesSorted = [...group].sort((a, b) => nearest(a) - nearest(b) || a.id.localeCompare(b.id));
@@ -426,7 +470,7 @@ export class BattleDirector {
       this.involvedEnemyOrigins.push({ col: e.col, row: e.row, ini: stats.ini });
       inits.push({
         id: e.id, name: this.b.figureName(e.fig), side: 'enemy', stats, pos: enemyPos.get(e.id) ?? { row: 2, lane: 1 },
-        kraft: es[`${did}:${e.id}`]?.kraft, placementId: e.id, characterId: e.fig.characterId,
+        kraft: es[`${did}:${e.id}`]?.kraft, placementId: e.id, characterId: e.fig.characterId, enemyTemplateId: e.fig.enemyTemplateId,
       });
     }
     this.state = createBattle(inits, enc.initiative, randomSeed());
@@ -455,6 +499,7 @@ export class BattleDirector {
       });
     }
     const chars = this.b.characters();
+    const enemyTemplates = this.b.enemies?.() ?? [];
     const npcLib = this.b.npcLibrary();
     for (const e of enemiesSorted) {
       let root = this.b.figureHolder(e.id);
@@ -472,17 +517,20 @@ export class BattleDirector {
       const ud = root.userData ?? {};
       const libEntry = npcLib.find(x => x.id === e.fig.libraryId);
       const linkedChar = e.fig.characterId ? chars.find(c => c.id === e.fig.characterId) : undefined;
+      const linkedEnemyTpl = e.fig.enemyTemplateId
+        ? enemyTemplates.find(t => t.id === e.fig.enemyTemplateId)
+        : undefined;
       const mergedClips =
-        libEntry?.model3dClips || linkedChar?.model3dClips
-          ? { ...libEntry?.model3dClips, ...linkedChar?.model3dClips }
+        libEntry?.model3dClips || linkedChar?.model3dClips || linkedEnemyTpl?.model3dClips
+          ? { ...libEntry?.model3dClips, ...linkedChar?.model3dClips, ...linkedEnemyTpl?.model3dClips }
           : undefined;
       const mergedImpacts =
-        libEntry?.model3dImpactTimes || linkedChar?.model3dImpactTimes
-          ? { ...libEntry?.model3dImpactTimes, ...linkedChar?.model3dImpactTimes }
+        libEntry?.model3dImpactTimes || linkedChar?.model3dImpactTimes || linkedEnemyTpl?.model3dImpactTimes
+          ? { ...libEntry?.model3dImpactTimes, ...linkedChar?.model3dImpactTimes, ...linkedEnemyTpl?.model3dImpactTimes }
           : undefined;
       const mergedAbilities =
-        libEntry?.model3dAbilityAnims || linkedChar?.model3dAbilityAnims
-          ? { ...libEntry?.model3dAbilityAnims, ...linkedChar?.model3dAbilityAnims }
+        libEntry?.model3dAbilityAnims || linkedChar?.model3dAbilityAnims || linkedEnemyTpl?.model3dAbilityAnims
+          ? { ...libEntry?.model3dAbilityAnims, ...linkedChar?.model3dAbilityAnims, ...linkedEnemyTpl?.model3dAbilityAnims }
           : undefined;
       const animator = new BattleAnimator(ud.mixer ?? null, ud.clips ?? [], {
         characterName: this.b.figureName(e.fig),
@@ -713,6 +761,11 @@ export class BattleDirector {
     return c ? c.id : null;
   }
 
+  private isValidMoveTile(side: Side, pos: GridPos): boolean {
+    if (side !== 'hero' || this.ui.actionId !== 'move') return false;
+    return this.ui.validMoveTiles.some(m => m.row === pos.row && m.lane === pos.lane);
+  }
+
   private updateGridVisuals() {
     if (!this.grid.length) return;
     const s = this.state;
@@ -725,6 +778,7 @@ export class BattleDirector {
       let state: 'normal' | 'hover' | 'target' | 'selected' | 'invalid' = 'normal';
       if (occC && occC.status === 'dizzy' && occC.side === 'hero') state = 'invalid';
       if (occ && targets.has(occ)) state = 'target';
+      if (this.isValidMoveTile(t.side, t.pos)) state = 'target';
       if (occ && occ === selectedId) state = 'selected';
       if (this.hoverKey === key && this.ui.inputEnabled) state = 'hover';
       const base = t.side === 'hero' ? HERO_GRID : ENEMY_GRID;
@@ -736,7 +790,7 @@ export class BattleDirector {
         case 'hover':
           bMat.color.copy(base).lerp(WHITE, 0.55); fMat.color.copy(bMat.color); bo = 1; fo = 0.16; break;
         case 'target':
-          bMat.color.copy(t.side === 'hero' ? TARGET_HERO : TARGET_ENEMY); fMat.color.copy(bMat.color); bo = 0.95; fo = 0.12; break;
+          bMat.color.copy(t.side === 'hero' ? TARGET_HERO : TARGET_ENEMY); fMat.color.copy(bMat.color); bo = 0.95; fo = 0.14; break;
         case 'selected':
           bMat.color.copy(SELECTED); fMat.color.copy(SELECTED); bo = 1; fo = 0.18; break;
         case 'invalid':
@@ -768,6 +822,7 @@ export class BattleDirector {
     const hoverTarget = occ && this.ui.validTargetIds.includes(occ) ? occ : null;
     if (hoverTarget !== this.ui.hoverTargetId) this.emit({ hoverTargetId: hoverTarget });
     if (!this.ui.inputEnabled) return 'default';
+    if (p && this.isValidMoveTile(p.side, p.pos)) return 'pointer';
     if (hoverTarget) return 'crosshair';
     if (occ && this.isSelectableHero(occ)) return 'pointer';
     return 'default';
@@ -777,6 +832,10 @@ export class BattleDirector {
     if (!this.ui.inputEnabled) return;
     const p = this.pick(ndc);
     if (!p) return;
+    if (this.isValidMoveTile(p.side, p.pos)) {
+      this.chooseMoveTile(p.pos);
+      return;
+    }
     const occ = this.occupantAt(p.side, p.pos);
     if (!occ) return;
     if (this.ui.actionId && this.ui.validTargetIds.includes(occ)) {
@@ -787,13 +846,15 @@ export class BattleDirector {
   }
 
   private isSelectableHero(id: string): boolean {
-    const c = this.state ? getCombatant(this.state, id) : undefined;
-    return !!c && c.side === 'hero' && !c.isSpark && c.status === 'active';
+    const s = this.state;
+    const c = s ? getCombatant(s, id) : undefined;
+    if (!c || c.side !== 'hero' || !s) return false;
+    return canAct(c, s);
   }
 
   selectActor(id: string) {
     if (!this.ui.inputEnabled || !this.isSelectableHero(id)) return;
-    this.emit({ selectedId: id, actionId: null, validTargetIds: [], hoverTargetId: null, message: null });
+    this.emit({ selectedId: id, actionId: null, validTargetIds: [], validMoveTiles: [], hoverTargetId: null, message: null });
   }
 
   selectAction(actionId: ActionId) {
@@ -805,12 +866,27 @@ export class BattleDirector {
       this.emit({ message: reason });
       return;
     }
+    if (actionId === 'move') {
+      this.emit({
+        actionId: 'move',
+        validTargetIds: [],
+        validMoveTiles: validMoveTiles(s, actorId),
+        hoverTargetId: null,
+        message: null,
+      });
+      return;
+    }
     const actor = getCombatant(s, actorId)!;
     if (!needsSingleTarget(actor, actionId)) {
       void this.perform({ actorId, actionId });
       return;
     }
-    this.emit({ actionId, validTargetIds: validTargets(s, actorId, actionId).map(c => c.id), message: null });
+    this.emit({
+      actionId,
+      validTargetIds: validTargets(s, actorId, actionId).map(c => c.id),
+      validMoveTiles: [],
+      message: null,
+    });
   }
 
   hoverTarget(id: string | null) {
@@ -825,8 +901,15 @@ export class BattleDirector {
     void this.perform({ actorId, actionId, targetId: id });
   }
 
+  chooseMoveTile(pos: GridPos) {
+    const actorId = this.ui.selectedId;
+    if (!actorId || this.ui.actionId !== 'move') return;
+    if (!this.isValidMoveTile('hero', pos)) return;
+    void this.perform({ actorId, actionId: 'move', targetPos: pos });
+  }
+
   cancel() {
-    if (this.ui.actionId) this.emit({ actionId: null, validTargetIds: [], hoverTargetId: null });
+    if (this.ui.actionId) this.emit({ actionId: null, validTargetIds: [], validMoveTiles: [], hoverTargetId: null });
   }
 
   endTurnClicked() {
@@ -843,15 +926,18 @@ export class BattleDirector {
 
   private setInput(on: boolean) {
     if (!on) {
-      this.emit({ inputEnabled: false, actionId: null, validTargetIds: [], hoverTargetId: null, state: this.state });
+      this.emit({ inputEnabled: false, actionId: null, validTargetIds: [], validMoveTiles: [], hoverTargetId: null, state: this.state });
       return;
     }
     const s = this.state!;
     let sel = this.ui.selectedId;
     if (!sel || !this.isSelectableHero(sel) || !actorHasOptions(s, sel)) {
-      sel = s.combatants.find(c => c.side === 'hero' && !c.isSpark && c.status === 'active' && actorHasOptions(s, c.id))?.id ?? null;
+      sel =
+        s.combatants.find(c => c.side === 'hero' && !c.isSpark && canAct(c, s) && actorHasOptions(s, c.id))?.id ??
+        s.combatants.find(c => c.side === 'hero' && canAct(c, s) && actorHasOptions(s, c.id))?.id ??
+        null;
     }
-    this.emit({ inputEnabled: true, selectedId: sel, actionId: null, validTargetIds: [], hoverTargetId: null, state: s });
+    this.emit({ inputEnabled: true, selectedId: sel, actionId: null, validTargetIds: [], validMoveTiles: [], hoverTargetId: null, state: s });
   }
 
   private perform(action: BattleAction) {
@@ -935,47 +1021,17 @@ export class BattleDirector {
           void this.wait(0.9).then(() => { if (this.ui.banner && !['Sieg!', 'Niederlage'].includes(this.ui.banner.text)) this.emit({ banner: null }); });
           await this.wait(0.35);
           break;
-        case 'spark_phase': {
+        case 'ap_carryover': {
+          const strat = this.state?.combatants.find(c => c.side === 'hero' && c.status === 'active' && c.stats.strategist);
+          const f = strat ? this.fighters.get(strat.id) : undefined;
+          if (f) this.floater(f, `+${ev.amount} AP übertragen`, 'info');
           this.emit({ state: this.state });
-          const sp = this.sparkFighter();
-          if (sp) this.burst(sp.root.position, ev.mode === 'heal' ? 0x4ade80 : 0xfbbf24, 1.1, 0.5, 1.4);
-          await this.wait(0.3);
-          break;
-        }
-        case 'spark_heal': {
-          const sp = this.sparkFighter();
-          const t = this.fighters.get(ev.targetId);
-          if (sp && t) this.beam(sp.root.position, t.root.position, 0x4ade80, 0.6);
-          if (t) this.floater(t, `Spark ✚ ${ev.recovery}/2`, 'heal');
-          await this.wait(0.45);
-          break;
-        }
-        case 'revive': {
-          const t = this.fighters.get(ev.id);
-          this.emit({ state: this.state });
-          if (t) {
-            this.floater(t, `Steht auf! ${ev.hp} LP`, 'heal');
-            this.burst(t.root.position, 0x4ade80, 1.2, 0.6, 1);
-          }
-          this.syncStatusVisuals();
-          await this.wait(0.4);
-          break;
-        }
-        case 'kraft': {
-          const t = this.fighters.get(ev.targetId);
-          const sp = this.sparkFighter();
-          if (t && sp && this.state?.sparkMode === 'drain' && !events.slice(0, k).some(e => e.type === 'action')) {
-            this.beam(sp.root.position, t.root.position, 0xfbbf24, 0.5);
-          }
-          if (t) this.floater(t, `−${ev.amount} Kraft`, 'kraft');
-          this.emit({ state: this.state });
-          this.syncStatusVisuals();
-          await this.wait(0.12);
+          await this.wait(0.25);
           break;
         }
         case 'action': {
           const effects: BattleEvent[] = [];
-          while (k < events.length && !['action', 'turn_start', 'turn_end', 'spark_phase', 'ap', 'outcome'].includes(events[k].type)) {
+          while (k < events.length && !['action', 'turn_start', 'turn_end', 'ap', 'ap_carryover', 'outcome'].includes(events[k].type)) {
             effects.push(events[k++]);
           }
           await this.choreograph(ev, effects);
@@ -1068,7 +1124,7 @@ export class BattleDirector {
       if (!anim.play('dizzy')) anim.play('idle', { timeScale: 0.5 });
       return;
     }
-    if (c && c.damageFactor < 1) {
+    if (c && (c.damageFactor < 1 || c.guardingTargetId)) {
       if (!anim.play('block') && !anim.play('combat_idle')) anim.play('idle');
       return;
     }
@@ -1115,6 +1171,42 @@ export class BattleDirector {
     }
     const ab = ev.abilityId ? getAbility(ev.abilityId) : undefined;
     const anim = actor.anim();
+
+    // 0. Grid Move / Ally Swap (1 AP)
+    if (ev.actionId === 'move') {
+      const moveEv = effects.find(e => e.type === 'move');
+      if (moveEv && moveEv.type === 'move') {
+        const destWorld = this.gridWorld(actor.side, moveEv.to);
+        actor.home.copy(destWorld);
+        const swapped = moveEv.swappedId ? this.fighters.get(moveEv.swappedId) : undefined;
+        const waits: Promise<void>[] = [this.moveTo(actor, destWorld, 7, 0.4)];
+        if (swapped) {
+          const swapDest = this.gridWorld(swapped.side, moveEv.from);
+          swapped.home.copy(swapDest);
+          waits.push(this.moveTo(swapped, swapDest, 7, 0.4));
+        }
+        await Promise.all(waits);
+        this.faceEnemy(actor);
+        if (swapped) this.faceEnemy(swapped);
+      }
+      this.emit({ state: this.state });
+      return;
+    }
+
+    // 0b. Active Spark 0-AP Actions (Heal or Kraft Drain)
+    if (ev.actionId === 'spark_heal' || ev.actionId === 'spark_drain') {
+      const color = ev.actionId === 'spark_heal' ? 0x4ade80 : 0xfbbf24;
+      this.burst(actor.root.position, color, 1.15, 0.5, 1.35);
+      for (const tid of ev.targetIds) {
+        const tf = this.fighters.get(tid);
+        if (tf) this.beam(actor.root.position, tf.root.position, color, 0.55);
+      }
+      await this.wait(0.28);
+      await this.applyEffects(effects, actor);
+      await this.wait(0.2);
+      this.playRest(actor);
+      return;
+    }
 
     // 1. Block (section 13.3 + 13.5): stay in blocking loop until block ends
     if (ev.actionId === 'block') {
@@ -1163,7 +1255,6 @@ export class BattleDirector {
         if (approach === 'melee') {
           await this.proceduralLunge(actor, 0.45, 0.4, 0.18, onCastImpact);
         } else {
-          // Idle + glow particles fallback (section 13.5)
           await this.wait(0.32);
           await onCastImpact();
           await this.wait(0.3);
@@ -1177,15 +1268,24 @@ export class BattleDirector {
       return;
     }
 
-    // 3. Melee Attack (normal_hit / heavy_hit, section 13.4): run to chunk edge on target's lane
+    // 3. Attack (normal_hit / heavy_hit): ranged shoots from home, melee runs to chunk edge
     const lanes = ev.targetIds.map(id => getCombatant(s, id)?.pos.lane ?? 1);
     const lane = lanes.length === 1 ? lanes[0] : 1;
     const isHeavy = ev.actionId === 'heavy_hit';
+    const isRanged = actorC.stats.attackRange === 'ranged';
 
-    await this.moveTo(actor, this.edgePoint(actor.side, lane), 8, 0.45);
+    if (!isRanged) {
+      await this.moveTo(actor, this.edgePoint(actor.side, lane), 8, 0.45);
+    }
     this.faceTarget(actor, ev.targetIds[0]);
 
     const onAttackImpact = async () => {
+      if (isRanged) {
+        for (const id of ev.targetIds) {
+          const tf = this.fighters.get(id);
+          if (tf) this.beam(actor.root.position, tf.root.position, isHeavy ? 0xfb923c : 0x38bdf8, 0.4);
+        }
+      }
       if (isHeavy) {
         for (const id of ev.targetIds) {
           const tf = this.fighters.get(id);
@@ -1204,16 +1304,24 @@ export class BattleDirector {
       : await anim.playOnceAndWait('attack', { onImpact: onAttackImpact });
 
     if (!res.played) {
-      await this.proceduralLunge(
-        actor,
-        isHeavy ? 0.55 : 0.4,
-        isHeavy ? 0.48 : 0.36,
-        isHeavy ? 0.22 : 0.16,
-        onAttackImpact
-      );
+      if (isRanged) {
+        await this.wait(0.22);
+        await onAttackImpact();
+        await this.wait(0.22);
+      } else {
+        await this.proceduralLunge(
+          actor,
+          isHeavy ? 0.55 : 0.4,
+          isHeavy ? 0.48 : 0.36,
+          isHeavy ? 0.22 : 0.16,
+          onAttackImpact
+        );
+      }
     }
 
-    await this.moveTo(actor, actor.home, 8, 0.45);
+    if (!isRanged) {
+      await this.moveTo(actor, actor.home, 8, 0.45);
+    }
     this.faceEnemy(actor);
     this.playRest(actor);
     void ab;
@@ -1223,10 +1331,40 @@ export class BattleDirector {
     let reacted = false;
     for (const e of effects) {
       switch (e.type) {
+        case 'guard_set': {
+          const g = this.fighters.get(e.guardianId);
+          const t = this.fighters.get(e.targetId);
+          const tc = this.state ? getCombatant(this.state, e.targetId) : undefined;
+          if (g) {
+            this.burst(g.root.position, 0x38bdf8, 1.0, 0.45, 1.1);
+            this.floater(g, `Schildwall → ${tc?.name ?? ''} (${Math.round(e.chance * 100)} %)`, 'block');
+          }
+          if (t && g) {
+            this.beam(g.root.position, t.root.position, 0x38bdf8, 0.45);
+          }
+          break;
+        }
+        case 'intercept': {
+          const g = this.fighters.get(e.guardianId);
+          if (g) {
+            if (e.success) {
+              this.burst(g.root.position, 0x38bdf8, 1.4, 0.5, 1.2);
+              this.floater(g, 'ABGEFANGEN!', 'block');
+            } else {
+              this.floater(g, 'ZU SPÄT!', 'info');
+            }
+          }
+          break;
+        }
         case 'damage': {
           const t = this.fighters.get(e.targetId);
           if (t) {
-            this.floater(t, e.blocked ? `${e.amount} (Block)` : String(e.amount), 'damage');
+            const tags: string[] = [];
+            if (e.crit) tags.push('KRIT');
+            if (e.blocked) tags.push('Block');
+            else if (e.covered) tags.push('Deckung');
+            const label = tags.length ? `${e.amount} (${tags.join(' · ')})` : String(e.amount);
+            this.floater(t, label, 'damage');
             this.hitReaction(t);
             reacted = true;
           }
@@ -1237,6 +1375,29 @@ export class BattleDirector {
           if (t) {
             this.floater(t, 'GNADENSTOSS', 'coup');
             this.burst(t.root.position, 0xf43f5e, 1.5, 0.5, 1);
+          }
+          break;
+        }
+        case 'dizzy': {
+          const t = this.fighters.get(e.id);
+          if (t) {
+            this.floater(t, e.reason === 'hard_hit' ? 'SCHWERER TREFFER! WANKT!' : 'WANKT!', 'coup');
+          }
+          break;
+        }
+        case 'spark_heal': {
+          const t = this.fighters.get(e.targetId);
+          if (t) {
+            this.floater(t, `Spark ✚ +${e.delta}% (${e.recovery}/${e.maxRecovery})`, 'heal');
+            this.burst(t.root.position, 0x4ade80, 1.0, 0.5, 1);
+          }
+          break;
+        }
+        case 'revive': {
+          const t = this.fighters.get(e.id);
+          if (t) {
+            this.floater(t, `Steht auf! ${e.hp} LP`, 'heal');
+            this.burst(t.root.position, 0x4ade80, 1.3, 0.6, 1.1);
           }
           break;
         }
@@ -1310,7 +1471,7 @@ export class BattleDirector {
     for (const c of s.combatants) {
       const f = this.fighters.get(c.id);
       if (!f) continue;
-      f.shield.visible = c.status === 'active' && c.damageFactor < 1;
+      f.shield.visible = c.status === 'active' && (c.damageFactor < 1 || !!c.guardingTargetId);
       f.stars.visible = c.status === 'dizzy';
       if (f.shownStatus === c.status) continue;
       const prev = f.shownStatus;
@@ -1456,7 +1617,7 @@ export class BattleDirector {
       await Promise.all(celebrationWaits);
 
       const patch: EnemyStateMap = {};
-      for (const [pid, v] of Object.entries(enemyPersistence(s))) patch[`${did}:${pid}`] = { kraft: v.kraft, defeated: true };
+      for (const [pid, v] of Object.entries(enemyPersistence(s, 'victory'))) patch[`${did}:${pid}`] = { kraft: v.kraft, defeated: true };
       this.b.persistEnemyState(patch);
       for (const f of this.fighters.values()) if (f.side === 'enemy') f.root.visible = false;
       await this.fadeGrid(0, 0.3);
@@ -1472,9 +1633,9 @@ export class BattleDirector {
     } else {
       this.emit({ banner: null, defeatText: 'Spark verglüht, um euch zu retten … Die Gruppe erwacht an einem sicheren Ort.' });
       await this.wait(1.6);
-      // Kraft is kept, HP are refilled (next fight starts with full HP)
+      // Defeated enemies stay gone; surviving enemies at 0 Kraft recover residual Kraft
       const patch: EnemyStateMap = {};
-      for (const [pid, v] of Object.entries(enemyPersistence(s))) patch[`${did}:${pid}`] = { kraft: v.kraft, defeated: v.defeated || undefined };
+      for (const [pid, v] of Object.entries(enemyPersistence(s, 'defeat'))) patch[`${did}:${pid}`] = { kraft: v.kraft, defeated: v.defeated || undefined };
       this.b.persistEnemyState(patch);
       for (const f of this.fighters.values()) {
         if (f.side !== 'enemy' || !f.origin) continue;
@@ -1514,6 +1675,7 @@ export interface BattleApi {
   selectActor(id: string): void;
   selectAction(id: ActionId): void;
   chooseTarget(id: string): void;
+  chooseMoveTile(pos: GridPos): void;
   hoverTarget(id: string | null): void;
   cancel(): void;
   endTurn(): void;
@@ -1540,6 +1702,7 @@ export function useBattleScene() {
     selectActor: id => directorRef.current?.selectActor(id),
     selectAction: id => directorRef.current?.selectAction(id),
     chooseTarget: id => directorRef.current?.chooseTarget(id),
+    chooseMoveTile: pos => directorRef.current?.chooseMoveTile(pos),
     hoverTarget: id => directorRef.current?.hoverTarget(id),
     cancel: () => directorRef.current?.cancel(),
     endTurn: () => directorRef.current?.endTurnClicked(),

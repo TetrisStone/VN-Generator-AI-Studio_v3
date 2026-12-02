@@ -12,6 +12,9 @@ import {
   buildInitialDungeonParty,
   hasActiveFighter,
   movePartySlot,
+  ensurePartyFormation,
+  placeInFormation,
+  deriveMarchingOrderFromFormation,
 } from '../utils/companions';
 
 function mkChar(overrides: Partial<Character> & { id: string; name: string }): Character {
@@ -191,3 +194,51 @@ describe('dungeon party builder, reordering & fighter check', () => {
     expect(partyIds).toEqual(['elara', 'spark']);
   });
 });
+
+describe('3x3 battle formation grid & derived marching order', () => {
+  const spark = mkChar({ id: 'spark', name: 'Spark', isPlayer: true, playerFieldRole: 'passive' });
+  const elara = mkChar({ id: 'elara', name: 'Elara' });
+  const peripe = mkChar({ id: 'peripe', name: 'Peripè' });
+  const kyra = mkChar({ id: 'kyra', name: 'Kyra' });
+  const chars = [spark, elara, peripe, kyra];
+
+  it('assigns unique valid tiles by default (Spark in back center) and swaps on occupied clicks', () => {
+    const partyIds = ['elara', 'peripe', 'spark'];
+    const form = ensurePartyFormation(partyIds, chars);
+    expect(form.spark).toEqual({ row: 2, lane: 1 });
+    expect(form.elara).toEqual({ row: 0, lane: 1 });
+
+    // Place peripe onto elara's tile -> they swap!
+    const swapped = placeInFormation(form, partyIds, 'peripe', { row: 0, lane: 1 });
+    expect(swapped.peripe).toEqual({ row: 0, lane: 1 });
+    expect(swapped.elara).toEqual(form.peripe);
+  });
+
+  it('derives leader from Row 1 Center first, and exposes Left/Right tie-break when Center is empty', () => {
+    const partyIds = ['elara', 'peripe', 'kyra', 'spark'];
+    const formCenter = {
+      elara: { row: 0, lane: 0 },
+      peripe: { row: 0, lane: 1 }, // Row 1 Center -> Leader!
+      kyra: { row: 1, lane: 1 },
+      spark: { row: 2, lane: 1 },
+    };
+    const res1 = deriveMarchingOrderFromFormation(partyIds, formCenter);
+    expect(res1.orderedIds[0]).toBe('peripe');
+    expect(res1.tiedFrontIds).toEqual([]);
+
+    // Front row has Left + Right occupied, Center empty -> tie-break picks chosen leader
+    const formTie = {
+      elara: { row: 0, lane: 0 },
+      peripe: { row: 0, lane: 2 },
+      kyra: { row: 1, lane: 1 },
+      spark: { row: 2, lane: 1 },
+    };
+    const resDefault = deriveMarchingOrderFromFormation(partyIds, formTie);
+    expect(resDefault.tiedFrontIds).toEqual(['elara', 'peripe']);
+    expect(resDefault.orderedIds[0]).toBe('elara');
+
+    const resChosen = deriveMarchingOrderFromFormation(partyIds, formTie, 'peripe');
+    expect(resChosen.orderedIds[0]).toBe('peripe');
+  });
+});
+

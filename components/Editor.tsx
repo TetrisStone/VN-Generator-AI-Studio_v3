@@ -1,15 +1,17 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { EditorTab, ProjectMeta, Character, CharacterImportance, CharacterAlignment, PlayerFieldRole, CompanionEffectAction, Scene, WorldMap, WorldInfo, BattleStats, Chapter, SceneEffect, MapSpot, WorldLocation, Faction, RelationshipTrigger, RelationshipThreshold, StoryLogEntry, AssetItem, DungeonProject, DungeonSection, DungeonBaseGLB, DungeonChunkLibraryEntry, DungeonChunkPlacement, DungeonNpcLibraryEntry, DungeonNpcPlacement, DungeonChunkType, DungeonNpcKind } from '../types';
+import { EditorTab, ProjectMeta, Character, EnemyTemplate, AttackRange, CharacterImportance, CharacterAlignment, PlayerFieldRole, CompanionEffectAction, Scene, WorldMap, WorldInfo, BattleStats, Chapter, SceneEffect, MapSpot, WorldLocation, Faction, RelationshipTrigger, RelationshipThreshold, StoryLogEntry, AssetItem, DungeonProject, DungeonSection, DungeonBaseGLB, DungeonChunkLibraryEntry, DungeonChunkPlacement, DungeonNpcLibraryEntry, DungeonNpcPlacement, DungeonChunkType, DungeonNpcKind } from '../types';
 import { Button } from './ui/Button';
 import { Sidebar } from './layout/Sidebar';
 import { HomeView, ProjectSummary } from './HomeView';
 import { SettingsView } from './SettingsView';
+import { EnemyEditor } from './EnemyEditor';
 import { PageHeader, EmptyState, OrnateFrame } from './ui/Ornate';
 import { useI18n } from '../utils/i18n';
 import { ABILITIES } from '../battle/abilities';
+import { HERO_CLASSES, getHeroClassDef } from '../battle/classes';
 import { DEFAULT_ENEMY_STATS, DEFAULT_HERO_STATS, DEFAULT_SPARK_STATS } from '../battle/config';
-import { getPlayerFieldRole } from '../utils/companions';
-import { Trash, Sword, Scaling, Plus, Save, Play, Download, Upload, Monitor, Map as MapIcon, Users, Target, Book, Layout, MessageSquare, Unlock, Lock, Waypoints, Image as ImageIcon, XCircle, Terminal, MapPin, Heart, EyeOff, Video, Music, Sparkles, Loader2, ArrowLeft, Cpu, Check, FolderOpen, ChevronUp, ChevronDown, ExternalLink, X, Move, ChevronLeft, ChevronRight, Search, Compass, Boxes, Castle } from 'lucide-react';
+import { getPlayerFieldRole, isPassivePartyMember } from '../utils/companions';
+import { Trash, Sword, Scaling, Plus, Save, Play, Download, Upload, Monitor, Map as MapIcon, Users, Target, Book, Layout, MessageSquare, Unlock, Lock, Waypoints, Image as ImageIcon, XCircle, Terminal, MapPin, Heart, EyeOff, Video, Music, Sparkles, Loader2, ArrowLeft, Cpu, Check, FolderOpen, ChevronUp, ChevronDown, ExternalLink, X, Move, ChevronLeft, ChevronRight, Search, Compass, Boxes, Castle, Skull } from 'lucide-react';
 import { CHARACTER_GROUPS, getCharacterGroupKey, getCharacterGroup, CharacterGroupKey } from '../utils/characterUtils';
 import { generateAutoScene, generateLoreTeaser } from '../services/geminiService';
 import { AsyncImage } from './ui/AsyncImage';
@@ -727,31 +729,46 @@ const ChapterEditor: React.FC<ChapterEditorProps> = ({
 };
 
 // ---------------------------------------------------------------------------
-// Battle stats (new battle system, stage 1): values from section 6, ability
-// dropdown from battle/abilities.ts and the Spark checkbox.
+// Battle stats (Battle System v2): real combat classes with mechanical effects
+// (attackRange, critChance, strategist AP carryover, defaults & ability).
 // ---------------------------------------------------------------------------
-const BATTLE_PRESETS: { label: string; stats: BattleStats }[] = [
-    { label: 'Held', stats: { maxHp: DEFAULT_HERO_STATS.maxHp, atk: DEFAULT_HERO_STATS.atk, def: DEFAULT_HERO_STATS.def, ini: DEFAULT_HERO_STATS.ini } },
-    { label: 'Späher', stats: { maxHp: 80, atk: 22, def: 14, ini: 7 } },
-    { label: 'Tank', stats: { maxHp: 140, atk: 16, def: 30, ini: 3 } },
-    { label: 'Gegner', stats: { maxHp: DEFAULT_ENEMY_STATS.maxHp, atk: DEFAULT_ENEMY_STATS.atk, def: DEFAULT_ENEMY_STATS.def, ini: DEFAULT_ENEMY_STATS.ini, maxKraft: DEFAULT_ENEMY_STATS.maxKraft } },
-    { label: 'Boss', stats: { maxHp: 200, atk: 22, def: 25, ini: 4, maxKraft: 150, kraftResist: 0.5 } },
-];
-
 const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<Character>) => void }> = ({ character, onChange }) => {
     const bs = character.battleStats;
-    const isEnemy = character.alignment === 'boese';
+    const isPassiveSpark = isPassivePartyMember(character);
+    const isStoryEnemy = !character.isPlayer && character.alignment === 'boese';
+    const clsDef = getHeroClassDef(bs?.combatClass);
+
+    const applyHeroClass = (classId: (typeof HERO_CLASSES)[number]['id']) => {
+        const def = getHeroClassDef(classId);
+        if (!def) return;
+        onChange({
+            battleStats: {
+                ...def.baseStats,
+                combatClass: def.id,
+                attackRange: def.attackRange,
+                critChance: def.critChance,
+                abilityId: def.defaultAbilityId,
+            },
+        });
+    };
+
     const setStat = (key: keyof BattleStats, raw: string) => {
-        const base: BattleStats = bs ?? { ...BATTLE_PRESETS[isEnemy ? 3 : 0].stats };
+        const fallbackBase: BattleStats = clsDef
+            ? { ...clsDef.baseStats, combatClass: clsDef.id, attackRange: clsDef.attackRange, critChance: clsDef.critChance }
+            : isStoryEnemy
+                ? { maxHp: DEFAULT_ENEMY_STATS.maxHp, atk: DEFAULT_ENEMY_STATS.atk, def: DEFAULT_ENEMY_STATS.def, ini: DEFAULT_ENEMY_STATS.ini, maxKraft: DEFAULT_ENEMY_STATS.maxKraft }
+                : { maxHp: DEFAULT_HERO_STATS.maxHp, atk: DEFAULT_HERO_STATS.atk, def: DEFAULT_HERO_STATS.def, ini: DEFAULT_HERO_STATS.ini };
+        const base: BattleStats = bs ?? fallbackBase;
         const next: BattleStats = { ...base };
-        if (key === 'abilityId') {
-            next.abilityId = raw || undefined;
+        if (key === 'abilityId' || key === 'attackRange') {
+            (next as any)[key] = raw || undefined;
         } else {
             const v = parseFloat(raw);
             (next as any)[key] = Number.isFinite(v) ? v : undefined;
         }
         onChange({ battleStats: next });
     };
+
     const field = (key: keyof BattleStats, label: string, hint: string, step = 1, placeholder?: number) => (
         <div>
             <label className="text-[10px] font-bold uppercase text-gray-500" title={hint}>{label}</label>
@@ -765,39 +782,131 @@ const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<
             />
         </div>
     );
-    const defaults = character.isSpark ? DEFAULT_SPARK_STATS : isEnemy ? DEFAULT_ENEMY_STATS : DEFAULT_HERO_STATS;
+
+    const defaults = isPassiveSpark
+        ? DEFAULT_SPARK_STATS
+        : isStoryEnemy
+            ? DEFAULT_ENEMY_STATS
+            : clsDef
+                ? clsDef.baseStats
+                : DEFAULT_HERO_STATS;
+
     return (
         <div className="bg-gray-800 p-4 rounded border border-gray-700 space-y-4">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-                <h4 className="font-bold text-emerald-400 flex items-center gap-2"><Sword size={16}/> Kampfwerte</h4>
-                <div className="flex gap-1 flex-wrap">
-                    {BATTLE_PRESETS.map(p => (
-                        <button key={p.label} className="text-[10px] px-2 py-0.5 rounded border border-gray-600 text-gray-300 hover:bg-gray-700" onClick={() => onChange({ battleStats: { ...p.stats, abilityId: bs?.abilityId } })}>{p.label}</button>
-                    ))}
-                </div>
+                <h4 className="font-bold text-emerald-400 flex items-center gap-2">
+                    <Sword size={16}/> {isPassiveSpark ? 'Spark-Werte (Passiver Feld-Spieler)' : 'Kampfklasse & Werte'}
+                </h4>
+                {clsDef && !isPassiveSpark && (
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-950 border border-emerald-600/60 text-emerald-200 font-semibold">
+                        {clsDef.label} · {clsDef.weaponHint}
+                    </span>
+                )}
             </div>
-            <p className="text-[10px] text-gray-500">Leere Felder verwenden die Standardwerte (grau). Gegner erhalten ihre Werte über die Charakter-Verknüpfung der Figur im Dungeon.</p>
+
+            {isPassiveSpark ? (
+                <div className="text-xs text-amber-200/90 bg-amber-950/35 border border-amber-700/50 rounded-lg p-2.5">
+                    <b>The Last Spark:</b> Führt im Spielerzug 1 kostenlose Aktion (0 AP) aus: <b>Heilen</b> (LP oder Dizzy stabilisieren) oder <b>Kraft entziehen</b>. Fällt Spark auf 0 LP, ist der Kampf verloren.
+                </div>
+            ) : !isStoryEnemy ? (
+                <div className="space-y-2">
+                    <div className="text-[10px] font-bold uppercase text-gray-400">
+                        Kampfklasse wählen (steuert Reichweite, Crit, Passiv &amp; Startwerte — Formation bleibt frei im Companion-Menü):
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {HERO_CLASSES.map(c => {
+                            const active = bs?.combatClass === c.id;
+                            return (
+                                <button
+                                    key={c.id}
+                                    type="button"
+                                    onClick={() => applyHeroClass(c.id)}
+                                    className={`text-left p-2 rounded-lg border transition-all cursor-pointer ${
+                                        active
+                                            ? 'bg-emerald-950/80 border-emerald-400 text-white shadow'
+                                            : 'bg-gray-900/75 border-gray-700 text-gray-300 hover:border-gray-500'
+                                    }`}
+                                >
+                                    <div className="flex items-center justify-between gap-1 text-xs font-bold">
+                                        <span>{c.label}</span>
+                                        <span className="text-[9px] font-normal text-emerald-300/90">{c.weaponHint}</span>
+                                    </div>
+                                    <div className="text-[10px] text-gray-400 mt-0.5 leading-snug">{c.description}</div>
+                                </button>
+                            );
+                        })}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <span className="text-[10px] font-bold uppercase text-gray-500">Angriffsart:</span>
+                        {(['melee', 'ranged'] as AttackRange[]).map(rng => {
+                            const currentRange = bs?.attackRange ?? clsDef?.attackRange ?? 'melee';
+                            const active = currentRange === rng;
+                            return (
+                                <button
+                                    key={rng}
+                                    type="button"
+                                    onClick={() => setStat('attackRange', rng)}
+                                    className={`px-2.5 py-1 rounded border text-[11px] font-semibold cursor-pointer ${
+                                        active
+                                            ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200'
+                                            : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-gray-200'
+                                    }`}
+                                >
+                                    {rng === 'melee' ? 'Nahkampf (Distanzabzug)' : 'Fernkampf (kein Abzug)'}
+                                </button>
+                            );
+                        })}
+                    </div>
+                </div>
+            ) : (
+                <div className="text-[11px] text-rose-200/90 bg-rose-950/35 border border-rose-700/50 rounded-lg p-2.5">
+                    Hinweis: Reguläre Dungeon-Gegner werden jetzt übersichtlich im eigenen Tab <b>Gegner (Bestiarium)</b> verwaltet. Hier kannst du optional noch Werte für diesen Story-Boss pflegen.
+                </div>
+            )}
+
             <div className="grid grid-cols-4 gap-2">
                 {field('maxHp', 'Max LP', 'Maximale Lebenspunkte', 1, defaults.maxHp)}
                 {field('atk', 'ATK', 'Angriff', 1, defaults.atk)}
                 {field('def', 'DEF', 'Verteidigung', 1, defaults.def)}
-                {field('ini', 'INI', 'Initiative = Sichtweite in Sub-Tiles', 1, defaults.ini)}
+                {field('ini', 'INI (Sicht)', 'Initiative = Sichtweite in Sub-Tiles', 1, defaults.ini)}
             </div>
-            <div className="grid grid-cols-2 gap-2">
-                {field('maxKraft', 'Max Kraft (nur Gegner)', 'Fällt die Kraft auf 0, wankt der Gegner', 1, DEFAULT_ENEMY_STATS.maxKraft)}
-                {field('kraftResist', 'Kraft-Resistenz 0..1 (nur Gegner)', 'Reduziert Sparks Kraftentzug, z. B. Bosse 0.5', 0.05, 0)}
-            </div>
-            <div>
-                <label className="text-[10px] font-bold uppercase text-gray-500">Fähigkeit</label>
-                <select className="w-full bg-gray-900 border border-gray-600 rounded p-1.5 text-sm text-white" value={bs?.abilityId ?? ''} onChange={e => setStat('abilityId', e.target.value)}>
-                    <option value="">— keine —</option>
-                    {ABILITIES.map(a => <option key={a.id} value={a.id}>{a.name} ({a.apCost} AP) – {a.description}</option>)}
-                </select>
-            </div>
-            <label className="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
-                <input type="checkbox" checked={!!character.isSpark} onChange={e => onChange({ isSpark: e.target.checked })} />
-                <span><b className="text-amber-300">Spark</b> – kann nicht handeln, heilt wankende Helden oder entzieht den Gegnern Kraft. Fällt Spark auf 0 LP, ist der Kampf verloren.</span>
-            </label>
+
+            {!isPassiveSpark && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                        <label className="text-[10px] font-bold uppercase text-gray-500" title="Kritische Trefferchance in % (×1,5 Schaden)">Crit %</label>
+                        <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={1}
+                            className="w-full bg-gray-900 border border-gray-600 rounded p-1 text-center text-white"
+                            placeholder={String(Math.round((clsDef?.critChance ?? 0.1) * 100))}
+                            value={bs?.critChance !== undefined ? Math.round(bs.critChance * 100) : ''}
+                            onChange={e => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                setStat('critChance', String(Math.max(0, Math.min(1, v / 100))));
+                            }}
+                        />
+                    </div>
+                    <div className="sm:col-span-2">
+                        <label className="text-[10px] font-bold uppercase text-gray-500">Fähigkeit</label>
+                        <select className="w-full bg-gray-900 border border-gray-600 rounded p-1.5 text-sm text-white" value={bs?.abilityId ?? ''} onChange={e => setStat('abilityId', e.target.value)}>
+                            <option value="">— keine —</option>
+                            {ABILITIES.map(a => <option key={a.id} value={a.id}>{a.name} ({a.apCost} AP) – {a.description}</option>)}
+                        </select>
+                    </div>
+                </div>
+            )}
+
+            {isStoryEnemy && (
+                <div className="grid grid-cols-2 gap-2">
+                    {field('maxKraft', 'Max Kraft (Story-Boss)', 'Fällt die Kraft auf 0, wankt der Gegner', 1, DEFAULT_ENEMY_STATS.maxKraft)}
+                    {field('kraftResist', 'Kraft-Resistenz 0..1', 'Reduziert Sparks Kraftentzug, z. B. Bosse 0.4', 0.05, 0)}
+                </div>
+            )}
+
             {bs && <Button variant="danger" className="w-full text-xs" onClick={() => onChange({ battleStats: undefined })}>Werte zurücksetzen (Standardwerte)</Button>}
         </div>
     );
@@ -2433,6 +2542,7 @@ interface EditorProps {
   worldInfo: WorldInfo;
   chapters: Chapter[];
   characters: Character[];
+  enemies?: EnemyTemplate[];
   scenes: Scene[];
   maps: WorldMap[];
   dungeonProjects?: DungeonProject[];
@@ -2441,6 +2551,7 @@ interface EditorProps {
   onUpdateWorldInfo: (w: WorldInfo) => void;
   onUpdateChapters: (c: Chapter[]) => void;
   onUpdateCharacters: (c: Character[]) => void;
+  onUpdateEnemies?: (e: EnemyTemplate[]) => void;
   onUpdateScenes: (s: Scene[]) => void;
   onUpdateMaps: (m: WorldMap[]) => void;
   onUpdateDungeonProjects?: (list: DungeonProject[]) => void;
@@ -3314,6 +3425,20 @@ export const Editor: React.FC<EditorProps> = (props) => {
                         </div>
                     </div>
                 )}
+                {tab === 'enemies' && (
+                    <div className="flex-1 overflow-y-auto pr-2 pb-12 space-y-6">
+                        <PageHeader
+                            icon={<Skull size={26} />}
+                            title="Gegner (Bestiarium)"
+                            subtitle="Lege Gegnertypen mit Archetyp, Stufe, 3D-Modell, Kraft-Budget & Sichtweite getrennt von deinen Story-Charakteren an."
+                        />
+                        <EnemyEditor
+                            enemies={props.enemies || []}
+                            onUpdateEnemies={props.onUpdateEnemies || (() => {})}
+                        />
+                    </div>
+                )}
+
                 {tab === 'dungeons' && (
                     <div className="h-full overflow-y-auto pb-8 pr-2 space-y-5">
                         <PageHeader

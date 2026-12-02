@@ -5,14 +5,17 @@ import {
   ArrowLeft, RotateCcw, Upload, Compass, Shield, User, 
   ChevronDown, ChevronUp, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
-  Users, Swords
+  Users, Swords, Eye, Skull
 } from 'lucide-react';
-import { AbilityAnimConfig, BattleClipKey, Character, Scene, DungeonProject, DungeonBaseGLB } from '../types';
+import { AbilityAnimConfig, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB } from '../types';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
 import { Party } from './battle/figures';
 import { Model3dAnimationModal, type AnimationConfigPatch } from './battle/CharacterModel3dAnimations';
 import { BattleAnimator, autoMapClipNames, computeCharacterBounds, ensureUniqueMaterials, setBattleWeaponsVisible, stripRootMotion } from '../battle/animation';
 import { buildPartyRoster, resolveLeaderModel } from '../battle/roster';
+import { resolveEnemyStats } from '../battle/stats';
+import { ENEMY_GROUP_RADIUS } from '../battle/config';
+import { tileDist } from '../battle/detection';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
 import { BattleOverlay } from './battle/BattleOverlay';
 import { saveAsset } from '../utils/assetStore';
@@ -23,6 +26,7 @@ import { buildBlockedEdges, canStepBetween, findDungeonPath } from '../utils/dun
 interface DungeonTestViewProps {
   onExit: () => void;
   characters?: Character[];
+  enemies?: EnemyTemplate[];
   scenes?: Scene[];
   /** Phase 2: when given, the builder loads this project and saves changes back */
   dungeonProject?: DungeonProject;
@@ -31,6 +35,8 @@ interface DungeonTestViewProps {
   playMode?: boolean;
   /** Ordered party character IDs chosen before entering the dungeon (slot 0 = 3D leader) */
   partyCharacterIds?: string[];
+  /** Custom 3x3 battle formation per character id */
+  partyFormation?: Record<string, FormationSlotPos>;
   /** Phase 3: fired when the player talks to a neutral figure bound to a scene */
   onSceneStart?: (sceneId: string) => void;
   /** Battle: persistent enemy state (RPGState.dungeonEnemyState) */
@@ -173,6 +179,8 @@ interface PlacedNpcInstance {
   sectionId?: string; // dungeon section; undefined = root section
   /** Phase 2: bound project character (its GLB is used as the figure) */
   characterId?: string;
+  /** Bestiary v2: bound enemy template (stats + optional GLB) */
+  enemyTemplateId?: string;
   /** Phase 3: scene opened when the player presses E next to this figure */
   sceneId?: string;
   /** Battle: enemies with the same groupId fight together */
@@ -612,7 +620,7 @@ function createStylizedDoorCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
-export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], scenes = [], dungeonProject, onSaveProject, playMode, partyCharacterIds, onSceneStart, enemyState, onEnemyStateChange }) => {
+export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], enemies = [], scenes = [], dungeonProject, onSaveProject, playMode, partyCharacterIds, partyFormation, onSceneStart, enemyState, onEnemyStateChange }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const charFileInputRef = useRef<HTMLInputElement>(null);
   const floorFileInputRef = useRef<HTMLInputElement>(null);
@@ -629,10 +637,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   useEffect(() => {
     charactersRef.current = characters;
   }, [characters]);
+  const enemiesRef = useRef<EnemyTemplate[]>(enemies);
+  useEffect(() => {
+    enemiesRef.current = enemies;
+  }, [enemies]);
   const partyCharacterIdsRef = useRef<string[] | undefined>(partyCharacterIds);
   useEffect(() => {
     partyCharacterIdsRef.current = partyCharacterIds;
   }, [partyCharacterIds]);
+  const partyFormationRef = useRef<Record<string, FormationSlotPos> | undefined>(partyFormation);
+  useEffect(() => {
+    partyFormationRef.current = partyFormation;
+  }, [partyFormation]);
 
   // ---- Battle system (stage 1): party chain + battle director -----------
   const partyRef = useRef<Party | null>(null);
@@ -776,12 +792,19 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   });
 
 
-  // Resolve the GLB of a placed character: sandbox library entry first; when
-  // the figure is bound to a project character, use its model3dSrc (Phase 2)
-  const resolveNpcSourceData = useCallback(async (libraryId: string, characterId?: string): Promise<{ assetRef: string; fileName: string } | null> => {
+  // Resolve the GLB of a placed character: sandbox library entry first; then
+  // Bestiary enemy template (enemyTemplateId / enemy_tpl_), then project character (Phase 2)
+  const resolveNpcSourceData = useCallback(async (libraryId: string, characterId?: string, enemyTemplateId?: string): Promise<{ assetRef: string; fileName: string } | null> => {
     const entry = npcLibraryRef.current.find(e => e.id === libraryId);
     const entryRef = entry?.assetId || entry?.dataBase64;
     if (entry && entryRef) return { assetRef: entryRef, fileName: entry.fileName };
+    const etid = enemyTemplateId ?? (libraryId.startsWith('enemy_tpl_') ? libraryId.slice('enemy_tpl_'.length) : null);
+    if (etid) {
+      const tpl = enemiesRef.current.find(e => e.id === etid);
+      if (tpl?.model3dSrc) {
+        return { assetRef: tpl.model3dSrc, fileName: `${tpl.name}.glb` };
+      }
+    }
     const cid = characterId ?? (libraryId.startsWith('proj_') ? libraryId.slice('proj_'.length) : null);
     if (cid) {
       const char = charactersRef.current.find(c => c.id === cid);
@@ -875,7 +898,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const [placedChunks, setPlacedChunks] = useState<PlacedChunkInstance[]>([]);
   const placedChunksRef = useRef<PlacedChunkInstance[]>([]);
   const [placementMode, setPlacementMode] = useState<PlacementSession | null>(null);
-  const placementSceneRef = useRef<{ type: PlacementType; libId: string; gltfScene: THREE.Group; animations?: THREE.AnimationClip[]; characterId?: string; moveNpcId?: string } | null>(null);
+  const placementSceneRef = useRef<{ type: PlacementType; libId: string; gltfScene: THREE.Group; animations?: THREE.AnimationClip[]; characterId?: string; enemyTemplateId?: string; moveNpcId?: string } | null>(null);
+  const [showBalanceOverlay, setShowBalanceOverlay] = useState<boolean>(false);
+  const showBalanceOverlayRef = useRef<boolean>(false);
+  const balanceOverlayGroupRef = useRef<THREE.Group | null>(null);
+  const refreshBalanceOverlayRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    showBalanceOverlayRef.current = showBalanceOverlay;
+    refreshBalanceOverlayRef.current();
+  }, [showBalanceOverlay]);
   const placementRequestSeqRef = useRef<number>(0);
   const ghostRotationRef = useRef<number>(0);
 
@@ -967,6 +998,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
   // Phase 3 (builder): link a scene to the selected placed figure, or remove it
   const selectedNpc = placedNpcs.find(p => p.id === selectedNpcId) ?? null;
+  useEffect(() => {
+    refreshBalanceOverlayRef.current();
+  }, [placedNpcs, activeSection, enemies, characters]);
   const applyNpcScene = useCallback((npcId: string, sceneId: string | undefined) => {
     const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, sceneId } : p));
     placedNpcsRef.current = next;
@@ -980,6 +1014,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     placedNpcsRef.current = next;
     setPlacedNpcs(next);
     setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc group save failed:', err));
+    refreshBalanceOverlayRef.current();
+  }, []);
+  const applyNpcEnemyTemplate = useCallback((npcId: string, enemyTemplateId: string | undefined) => {
+    const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, enemyTemplateId } : p));
+    placedNpcsRef.current = next;
+    setPlacedNpcs(next);
+    setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc enemy template save failed:', err));
+    refreshBalanceOverlayRef.current();
   }, []);
   const removeSelectedNpc = useCallback(() => {
     if (!selectedNpcId) return;
@@ -1971,20 +2013,22 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Works for chunk types (8m grid) and character kinds (sub-tile grid).
   // Phase 2: project characters pass their GLB ref via opts.assetRef and are
   // remembered in the scene via opts.characterId.
-  const startPlacement = useCallback(async (type: PlacementType, entry: ChunkLibraryEntry | NpcLibraryEntry, opts?: { assetRef?: string; characterId?: string }) => {
+  const startPlacement = useCallback(async (type: PlacementType, entry: ChunkLibraryEntry | NpcLibraryEntry, opts?: { assetRef?: string; characterId?: string; enemyTemplateId?: string }) => {
     setHoveredCoord(null);
     setIsLoadingModel(true);
+    const labelName = opts?.enemyTemplateId
+      ? (enemiesRef.current.find(e => e.id === opts.enemyTemplateId)?.name ?? entry.fileName)
+      : opts?.characterId
+        ? (charactersRef.current.find(c => c.id === opts.characterId)?.name ?? entry.fileName)
+        : entry.fileName;
     setLoadingMessage(type === 'npc' || type === 'enemy'
-      ? `Platzierungsmodus: Charakter "${opts?.characterId ? (charactersRef.current.find(c => c.id === opts.characterId)?.name ?? entry.fileName) : entry.fileName}"...`
+      ? `Platzierungsmodus: "${labelName}"...`
       : `Platzierungsmodus: "${entry.fileName}"...`);
     // Placing something leaves any chunk edit mode
     editModeRef.current = null;
     setEditMode(null);
     handleLinkModeChangedRef.current(false);
     const assetRef = opts?.assetRef ?? entry.assetId ?? entry.dataBase64;
-    const labelName = opts?.characterId
-      ? (charactersRef.current.find(c => c.id === opts.characterId)?.name ?? entry.fileName)
-      : entry.fileName;
     try {
       const requestToken = ++placementRequestSeqRef.current;
       const buffer = await loadGlbArrayBuffer(assetRef);
@@ -2004,7 +2048,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           libId: entry.id,
           gltfScene: gltf.scene,
           animations: gltf.animations || [],
-          characterId: opts?.characterId
+          characterId: opts?.characterId,
+          enemyTemplateId: opts?.enemyTemplateId,
         };
         setPlacementMode({ type, libId: entry.id, fileName: labelName, rotationY: 0 });
         setIsLoadingModel(false);
@@ -2187,6 +2232,23 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         : { assetId: char.model3dSrc })
     };
     await startPlacement(kind, pseudoEntry, { assetRef: char.model3dSrc, characterId: char.id });
+  }, [startPlacement]);
+
+  const startEnemyTemplatePlacement = useCallback(async (tpl: EnemyTemplate) => {
+    if (!tpl.model3dSrc) {
+      alert(`Für "${tpl.name}" ist noch kein 3D-Modell im Gegner-Bestiarium hinterlegt. Lade dort ein GLB hoch oder weise einem gesetzten Gegner die Vorlage im Inspektor zu.`);
+      return;
+    }
+    const pseudoEntry: NpcLibraryEntry = {
+      id: `enemy_tpl_${tpl.id}`,
+      kind: 'enemy',
+      fileName: `${tpl.name}.glb`,
+      fileSize: 0,
+      ...(tpl.model3dSrc.startsWith('data:')
+        ? { dataBase64: tpl.model3dSrc }
+        : { assetId: tpl.model3dSrc })
+    };
+    await startPlacement('enemy', pseudoEntry, { assetRef: tpl.model3dSrc, enemyTemplateId: tpl.id });
   }, [startPlacement]);
 
   // Load Floor GLB File
@@ -3304,9 +3366,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
         if (Array.isArray(storedNpcPlaced) && storedNpcPlaced.length > 0) {
           for (const inst of storedNpcPlaced) {
-            // Library GLB first; figures bound to a project character fall back
-            // to that character's model3dSrc (Phase 2)
-            const source = await resolveNpcSourceData(inst.libraryId, inst.characterId);
+            // Library GLB first; figures bound to Bestiary enemy or project character fall back to model3dSrc
+            const source = await resolveNpcSourceData(inst.libraryId, inst.characterId, inst.enemyTemplateId);
             if (!source) continue;
             const buffer = await loadGlbArrayBuffer(source.assetRef);
             if (!buffer) continue;
@@ -3530,6 +3591,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       const linkedChar = inst.characterId
         ? charactersRef.current.find(c => c.id === inst.characterId)
         : undefined;
+      const linkedEnemyTpl = inst.enemyTemplateId
+        ? enemiesRef.current.find(e => e.id === inst.enemyTemplateId)
+        : undefined;
       const holder = new THREE.Group();
       holder.name = `PlacedNpc_${inst.id}`;
       // Clone via SkeletonUtils: AnimationMixer works on skinned clones too
@@ -3555,14 +3619,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       });
       ensureUniqueMaterials(model);
 
-      // Bottom-center pivot + approx. player height (1.85m), adjusted by character transform
+      // Bottom-center pivot + approx. player height (1.85m), adjusted by enemy template / character transform
       const box = computeCharacterBounds(model);
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
       const baseScale = size.y > 0.001 ? 1.85 / size.y : 1.0;
-      const charScale = linkedChar?.model3dScale ?? 1.0;
-      const charOffsetY = linkedChar?.model3dOffsetY ?? 0.0;
-      const charRotY = ((linkedChar?.model3dRotationY ?? 0) * Math.PI) / 180;
+      const charScale = linkedEnemyTpl?.model3dScale ?? linkedChar?.model3dScale ?? 1.0;
+      const charOffsetY = linkedEnemyTpl?.model3dOffsetY ?? linkedChar?.model3dOffsetY ?? 0.0;
+      const charRotY = ((linkedEnemyTpl?.model3dRotationY ?? linkedChar?.model3dRotationY ?? 0) * Math.PI) / 180;
       model.position.set(-center.x, -box.min.y, -center.z);
       const inner = new THREE.Group();
       inner.name = 'NpcInnerAdjuster';
@@ -3601,11 +3665,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       placedNpcsGroup.add(holder);
       setBattleWeaponsVisible(holder, false);
 
-      // Start the idle animation of this character (respecting dungeon library + character mapping)
+      // Start the idle animation of this character (respecting dungeon library + character + enemy template mapping)
       const libEntry = npcLibraryRef.current.find(e => e.id === inst.libraryId);
       const mergedIdleOverrides =
-        libEntry?.model3dClips || linkedChar?.model3dClips
-          ? { ...libEntry?.model3dClips, ...linkedChar?.model3dClips }
+        libEntry?.model3dClips || linkedChar?.model3dClips || linkedEnemyTpl?.model3dClips
+          ? { ...libEntry?.model3dClips, ...linkedChar?.model3dClips, ...linkedEnemyTpl?.model3dClips }
           : undefined;
       const mapped = autoMapClipNames(cleanClips.map(c => c.name), { model3dClips: mergedIdleOverrides });
       const idleClip = (mapped.idle ? cleanClips.find(c => c.name === mapped.idle) : undefined) || cleanClips[0];
@@ -3799,8 +3863,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     // Pick a placed character up: it follows the cursor as ghost until the next
     // click commits the new tile. ESC / Right click restores the original tile.
     const startNpcMoveSession = async (inst: PlacedNpcInstance) => {
-      // Library entry first, project character fallback (Phase 2)
-      const source = await resolveNpcSourceData(inst.libraryId, inst.characterId);
+      // Library entry first, Bestiary / project character fallback
+      const source = await resolveNpcSourceData(inst.libraryId, inst.characterId, inst.enemyTemplateId);
       if (!source) {
         playTactileSfx('hover');
         return;
@@ -3834,6 +3898,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             gltfScene: gltf.scene,
             animations: gltf.animations || [],
             characterId: inst.characterId,
+            enemyTemplateId: inst.enemyTemplateId,
             moveNpcId: inst.id
           };
           setPlacementMode({
@@ -4342,8 +4407,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
                 : {
                     id: makePlacementId(PLACEMENT_ID_PREFIX.npc),
                     kind: placement.type,
-                    libraryId: placement.characterId ? `proj_${placement.characterId}` : placement.libId,
+                    libraryId: placement.enemyTemplateId
+                      ? `enemy_tpl_${placement.enemyTemplateId}`
+                      : placement.characterId
+                        ? `proj_${placement.characterId}`
+                        : placement.libId,
                     characterId: placement.characterId,
+                    enemyTemplateId: placement.enemyTemplateId,
                     col: lastGhostCell.x,
                     row: lastGhostCell.z,
                     rotationY: ghostRotationRef.current,
@@ -4357,6 +4427,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               placedNpcsRef.current = nextNpcList;
               setPlacedNpcs(nextNpcList);
               setItem(NPC_PLACEMENTS_KEY, nextNpcList).catch(err => console.warn('npc placement save failed:', err));
+              refreshBalanceOverlayRef.current();
               npcMoveSession = null;
               repaintGhost();
               playTactileSfx('success');
@@ -4666,14 +4737,19 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         tileSize: BLENDER_TILE_SIZE,
         tileToWorld: (c, r) => getTileWorldPosRef.current(c, r),
         isWalkable,
+        blockedEdges: () => blockedEdgesRef.current,
         section: () => activeSectionRef.current,
         dungeonId: () => dungeonIdOf(),
         characters: () => charactersRef.current,
+        enemies: () => enemiesRef.current,
+        partyFormation: () => partyFormationRef.current,
         party: () => partyRef.current,
         npcLibrary: () => npcLibraryRef.current,
         figures: () => placedNpcsRef.current,
         figureHolder: (id: string) => placedNpcsGroup.children.find(ch => ch.userData?.npcId === id),
-        figureName: (f) => charactersRef.current.find(c => c.id === f.characterId)?.name
+        figureName: (f) =>
+          (f.enemyTemplateId ? enemiesRef.current.find(e => e.id === f.enemyTemplateId)?.name : undefined)
+          ?? charactersRef.current.find(c => c.id === f.characterId)?.name
           ?? npcLibraryRef.current.find(x => x.id === f.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
           ?? 'Gegner',
         leaderRoot: () => characterRootRef.current,
@@ -4738,10 +4814,115 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       attachBattle(bridge);
     }
 
+    // -----------------------------------------------------------------------
+    // Builder Balance Overlay: INI sight-radius rings & enemy group link lines
+    // -----------------------------------------------------------------------
+    const balanceOverlayGroup = new THREE.Group();
+    balanceOverlayGroup.name = 'BalanceOverlayGroup';
+    scene.add(balanceOverlayGroup);
+    balanceOverlayGroupRef.current = balanceOverlayGroup;
+
+    const clearBalanceOverlay = () => {
+      while (balanceOverlayGroup.children.length > 0) {
+        const ch = balanceOverlayGroup.children[0];
+        balanceOverlayGroup.remove(ch);
+        ch.traverse((o: any) => {
+          if (o.geometry) o.geometry.dispose();
+          if (o.material) {
+            if (Array.isArray(o.material)) o.material.forEach((m: any) => m.dispose());
+            else o.material.dispose();
+          }
+        });
+      }
+    };
+
+    const rebuildBalanceOverlay = () => {
+      clearBalanceOverlay();
+      if (playModeRef.current || !showBalanceOverlayRef.current) return;
+      const sec = activeSectionRef.current;
+      const secEnemies = placedNpcsRef.current.filter(
+        n => n.kind === 'enemy' && (n.sectionId ?? 'root') === sec
+      );
+      if (secEnemies.length === 0) return;
+
+      const surfaceY = getTileWorldPosRef.current(0, 0).y + 0.08;
+      const statsOf = (n: PlacedNpcInstance) => {
+        if (n.enemyTemplateId) {
+          const tpl = enemiesRef.current.find(e => e.id === n.enemyTemplateId);
+          if (tpl) return resolveEnemyStats(tpl.battleStats);
+        }
+        const ch = n.characterId ? charactersRef.current.find(c => c.id === n.characterId) : undefined;
+        return resolveEnemyStats(ch?.battleStats);
+      };
+
+      const worldPosOf = new Map<string, THREE.Vector3>();
+      for (const e of secEnemies) {
+        const wp = getTileWorldPosRef.current(e.col, e.row);
+        worldPosOf.set(e.id, wp);
+        const st = statsOf(e);
+        const radius = Math.max(0.5, st.ini * BLENDER_TILE_SIZE);
+        // Subtle orange fill disc + crisp perimeter ring for INI sight range
+        const ringGeo = new THREE.RingGeometry(Math.max(0.1, radius - 0.12), radius, 48);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: st.ini >= 5 ? 0xf43f5e : 0xf59e0b,
+          transparent: true,
+          opacity: 0.65,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(wp.x, surfaceY, wp.z);
+        balanceOverlayGroup.add(ring);
+
+        const discGeo = new THREE.CircleGeometry(radius, 48);
+        const discMat = new THREE.MeshBasicMaterial({
+          color: st.ini >= 5 ? 0xf43f5e : 0xf59e0b,
+          transparent: true,
+          opacity: 0.07,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const disc = new THREE.Mesh(discGeo, discMat);
+        disc.rotation.x = -Math.PI / 2;
+        disc.position.set(wp.x, surfaceY - 0.01, wp.z);
+        balanceOverlayGroup.add(disc);
+      }
+
+      // Draw group links (same groupId, or ungrouped enemies within ENEMY_GROUP_RADIUS)
+      for (let i = 0; i < secEnemies.length; i++) {
+        for (let j = i + 1; j < secEnemies.length; j++) {
+          const a = secEnemies[i];
+          const b = secEnemies[j];
+          const sameExplicitGroup = !!(a.groupId && b.groupId && a.groupId === b.groupId);
+          const sameRadiusGroup = !a.groupId && !b.groupId && tileDist(a, b) <= ENEMY_GROUP_RADIUS;
+          if (!sameExplicitGroup && !sameRadiusGroup) continue;
+          const pa = worldPosOf.get(a.id)!;
+          const pb = worldPosOf.get(b.id)!;
+          const lineGeo = new THREE.BufferGeometry().setFromPoints([
+            new THREE.Vector3(pa.x, surfaceY + 0.12, pa.z),
+            new THREE.Vector3(pb.x, surfaceY + 0.12, pb.z),
+          ]);
+          const lineMat = new THREE.LineBasicMaterial({
+            color: sameExplicitGroup ? 0x38bdf8 : 0xfacc15,
+            transparent: true,
+            opacity: 0.85,
+          });
+          balanceOverlayGroup.add(new THREE.Line(lineGeo, lineMat));
+        }
+      }
+    };
+    refreshBalanceOverlayRef.current = rebuildBalanceOverlay;
+    rebuildBalanceOverlay();
+
     animate();
 
     return () => {
       cancelAnimationFrame(animationFrameId);
+      clearBalanceOverlay();
+      scene.remove(balanceOverlayGroup);
+      balanceOverlayGroupRef.current = null;
+      refreshBalanceOverlayRef.current = () => {};
       detachBattle();
       partyRef.current?.dispose();
       partyRef.current = null;
@@ -5250,9 +5431,102 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             >
               <Trash2 size={13} /> Entfernen
             </button>
+            <button
+              onClick={() => { setShowBalanceOverlay(v => !v); playTactileSfx('click'); }}
+              className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors ${
+                showBalanceOverlay
+                  ? 'bg-amber-600 text-white border-amber-300'
+                  : 'bg-gray-800 text-gray-300 border-gray-700 hover:text-white hover:bg-gray-700'
+              }`}
+              title="Zeigt INI-Sichtradien und Kampfgruppen-Verbindungen aller Gegner im aktuellen Abschnitt"
+            >
+              <Eye size={13} /> Sichtweite &amp; Gruppen
+            </button>
           </div>
         </div>
       )}
+
+      {/* BUILDER: Encounter Balance Summary when Balance Overlay is active */}
+      {!playMode && showBalanceOverlay && (() => {
+        const secEnemies = placedNpcs.filter(n => n.kind === 'enemy' && (n.sectionId ?? 'root') === activeSection);
+        const statsOf = (n: PlacedNpcInstance) => {
+          if (n.enemyTemplateId) {
+            const tpl = enemies.find(e => e.id === n.enemyTemplateId);
+            if (tpl) return resolveEnemyStats(tpl.battleStats);
+          }
+          const ch = n.characterId ? characters.find(c => c.id === n.characterId) : undefined;
+          return resolveEnemyStats(ch?.battleStats);
+        };
+        // Partition enemies into connected encounter groups (explicit groupId or ENEMY_GROUP_RADIUS)
+        const visited = new Set<string>();
+        const groups: Array<{ label: string; members: PlacedNpcInstance[] }> = [];
+        for (const e of secEnemies) {
+          if (visited.has(e.id)) continue;
+          if (e.groupId) {
+            const members = secEnemies.filter(x => x.groupId === e.groupId);
+            members.forEach(m => visited.add(m.id));
+            groups.push({ label: `Gruppe „${e.groupId}“`, members });
+          } else {
+            const comp: PlacedNpcInstance[] = [];
+            const queue = [e];
+            visited.add(e.id);
+            while (queue.length > 0) {
+              const cur = queue.shift()!;
+              comp.push(cur);
+              for (const other of secEnemies) {
+                if (visited.has(other.id) || other.groupId) continue;
+                if (tileDist(cur, other) <= ENEMY_GROUP_RADIUS) {
+                  visited.add(other.id);
+                  queue.push(other);
+                }
+              }
+            }
+            groups.push({ label: comp.length > 1 ? `Radius-Gruppe (${comp.length})` : 'Einzelgegner', members: comp });
+          }
+        }
+        return (
+          <div className="absolute top-20 right-4 z-30 pointer-events-auto w-72 bg-gray-950/92 backdrop-blur-md border border-amber-500/50 rounded-xl p-3 shadow-2xl text-xs space-y-2">
+            <div className="flex items-center justify-between border-b border-gray-800 pb-1.5">
+              <span className="font-bold text-amber-300 flex items-center gap-1.5">
+                <Eye size={13} /> Balance-Vorschau ({secEnemies.length} Gegner)
+              </span>
+              <button onClick={() => setShowBalanceOverlay(false)} className="text-gray-400 hover:text-white"><X size={13} /></button>
+            </div>
+            <div className="text-[10px] text-gray-400 flex items-center gap-2">
+              <span className="text-amber-300">● INI &lt; 5</span>
+              <span className="text-rose-400">● Späher (INI ≥ 5)</span>
+              <span className="text-sky-300">— Gruppe</span>
+            </div>
+            {groups.length === 0 ? (
+              <div className="text-[11px] text-gray-500 py-1">Keine Gegner in diesem Abschnitt platziert.</div>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                {groups.map((g, idx) => {
+                  const stats = g.members.map(statsOf);
+                  const maxIni = Math.max(...stats.map(s => s.ini));
+                  const totalHp = stats.reduce((acc, s) => acc + s.maxHp, 0);
+                  const totalKraft = stats.reduce((acc, s) => acc + s.maxKraft, 0);
+                  return (
+                    <div key={idx} className="bg-gray-900/90 border border-gray-800 rounded-lg p-2 space-y-0.5">
+                      <div className="flex items-center justify-between font-bold text-white text-[11px]">
+                        <span>{g.label}</span>
+                        <span className="text-amber-300 font-mono">Max INI {maxIni}</span>
+                      </div>
+                      <div className="text-[10px] text-gray-400 font-mono flex items-center justify-between">
+                        <span>{g.members.length}× · LP {totalHp}</span>
+                        <span>Kraft {totalKraft}</span>
+                      </div>
+                      <div className="text-[9px] text-gray-500">
+                        Erstschlag nötig: Vorhut INI ≥ {maxIni}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* PLAY MODE: interaction HUD (E — sprechen/kämpfen) */}
       {playMode && interactTargetLabel && !battleUi.active && (
@@ -5273,18 +5547,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         </div>
       )}
 
-      {/* BATTLE HUD (stage 1) */}
+      {/* BATTLE HUD (v2) */}
       {playMode && <BattleOverlay ui={battleUi} api={battleApi} />}
 
-      {/* BUILDER: quick settings for a clicked figure (link a scene / remove) */}
+      {/* BUILDER: quick settings for a clicked figure (link enemy template / group / scene / remove) */}
       {!playMode && selectedNpc && (
         <div className="absolute bottom-32 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
-          <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-3.5 py-3 shadow-2xl flex items-center gap-3 max-w-[92vw]">
+          <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-3.5 py-3 shadow-2xl flex flex-wrap items-center gap-3 max-w-[94vw]">
             <div className="flex items-center gap-2 min-w-0">
               <span style={{ color: selectedNpc.kind === 'enemy' ? '#fb7185' : '#38bdf8' }}>●</span>
               <div className="min-w-0">
                 <div className="text-xs font-bold text-white truncate max-w-[180px]">
-                  {characters.find(c => c.id === selectedNpc.characterId)?.name ?? npcLibrary.find(e => e.id === selectedNpc.libraryId)?.fileName ?? 'Figur'}
+                  {(selectedNpc.enemyTemplateId ? enemies.find(e => e.id === selectedNpc.enemyTemplateId)?.name : undefined)
+                    ?? characters.find(c => c.id === selectedNpc.characterId)?.name
+                    ?? npcLibrary.find(e => e.id === selectedNpc.libraryId)?.fileName
+                    ?? 'Figur'}
                 </div>
                 <div className="text-[10px] uppercase tracking-wider text-gray-500 font-bold">
                   {selectedNpc.kind === 'enemy' ? 'Gegner' : 'Neutraler Charakter'}
@@ -5292,13 +5569,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               </div>
             </div>
             {selectedNpc.kind === 'enemy' && (
-              <input
-                value={selectedNpc.groupId ?? ''}
-                onChange={(e) => applyNpcGroup(selectedNpc.id, e.target.value)}
-                placeholder="Gruppe (groupId)"
-                className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 w-[130px]"
-                title="Gegner mit derselben Gruppe kämpfen gemeinsam. Leer = alle Gegner im Umkreis von 4 Feldern."
-              />
+              <>
+                <select
+                  value={selectedNpc.enemyTemplateId ?? ''}
+                  onChange={(e) => applyNpcEnemyTemplate(selectedNpc.id, e.target.value || undefined)}
+                  className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-rose-200 border-rose-700/60 max-w-[200px]"
+                  title="Gegner-Vorlage aus dem Bestiarium (Kampfwerte, INI & Kraft)"
+                >
+                  <option value="">— Bestiarium-Vorlage —</option>
+                  {enemies.map(en => (
+                    <option key={en.id} value={en.id}>
+                      {en.name} (INI {en.battleStats.ini} · LP {en.battleStats.maxHp})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={selectedNpc.groupId ?? ''}
+                  onChange={(e) => applyNpcGroup(selectedNpc.id, e.target.value)}
+                  placeholder="Gruppe (groupId)"
+                  className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 w-[130px]"
+                  title="Gegner mit derselben Gruppe kämpfen gemeinsam. Leer = alle Gegner im Umkreis von 4 Feldern."
+                />
+              </>
             )}
             <select
               value={selectedNpc.sceneId ?? ''}
@@ -5694,6 +5986,42 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
                           </div>
                         );
                       })}
+                      {/* Bestiary v2: enemy templates placed directly as dungeon enemies */}
+                      {kind === 'enemy' && enemies.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 w-full pt-1">
+                          <span className="text-[10px] text-rose-400 font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0">
+                            <Skull size={11} /> Aus Bestiarium:
+                          </span>
+                          {enemies.filter(e => e.model3dSrc).map(tpl => {
+                            const isActive = placementMode?.type === 'enemy' && placementMode.libId === `enemy_tpl_${tpl.id}`;
+                            return (
+                              <div
+                                key={tpl.id}
+                                className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${
+                                  isActive
+                                    ? 'bg-rose-600 border-rose-400 text-white'
+                                    : 'bg-rose-950/50 text-rose-100 border-rose-800/70 hover:bg-rose-900/60'
+                                }`}
+                              >
+                                <button
+                                  onClick={() => (isActive ? cancelPlacement() : startEnemyTemplatePlacement(tpl))}
+                                  className="px-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
+                                  title={isActive ? 'Platzierungsmodus aktiv — klicken zum Beenden' : `${tpl.name} platzieren (INI ${tpl.battleStats.ini}, LP ${tpl.battleStats.maxHp}, Kraft ${tpl.battleStats.maxKraft ?? 100})`}
+                                >
+                                  <span className="text-rose-300">●</span>
+                                  <span className="max-w-[130px] truncate">{tpl.name}</span>
+                                  <span className="text-[9px] bg-black/50 text-amber-300 px-1 rounded font-mono">INI {tpl.battleStats.ini}</span>
+                                </button>
+                              </div>
+                            );
+                          })}
+                          {enemies.every(e => !e.model3dSrc) && (
+                            <span className="text-[10px] text-gray-500 italic">
+                              (Lade im Gegner-Tab ein GLB hoch, oder weise gesetzten Gegnern die Vorlage im Inspektor zu.)
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {/* Phase 2: project characters placed as figures */}
                       {characters.length > 0 && (
                         <div className="flex flex-wrap items-center gap-2 w-full pt-1">

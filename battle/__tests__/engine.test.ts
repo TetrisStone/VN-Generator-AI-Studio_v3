@@ -1,44 +1,83 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  applyAction, attackableTargets, checkOutcome, computeDamage, createBattle, endTurn, enemyPersistence,
-  getCombatant, hasAnyValidAction, previewDamage, runSparkPhase, startTurn, validateAction,
+  applyAction, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
+  distanceDamageFactor, endTurn, enemyPersistence, getCombatant, hasAnyValidAction, hasCover,
+  previewDamage, sameGridDistance, shieldwallInterceptChance, startTurn, validateAction, validMoveTiles,
 } from '../engine';
-import { decideEnemyAction } from '../ai';
-import { AP_PER_TURN, BLOCK_FACTOR, DIZZY_RECOVERY_HP } from '../config';
+import { decideEnemyAction, laneWeightFor, targetWeights } from '../ai';
+import {
+  AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET,
+  SPARK_DRAIN, STRATEGIST_MAX_CARRYOVER,
+} from '../config';
 import { Rng } from '../rng';
 import { enemy, hero, patch, spark, standardBattle } from './helpers';
 
 const started = (s = standardBattle()) => startTurn(s).state;
 
-// ---------------------------------------------------------------- damage
-test('damage formula: atk 20 vs def 15 ≈ 15.4, heavy ≈ 33.8', () => {
+// ---------------------------------------------------------------- distance, cover & damage
+test('crossGridDistance matches Manhattan steps across both 3x3 grids', () => {
+  // Row 1 vs Row 1 same lane -> 0 tiles between
+  assert.equal(crossGridDistance({ row: 0, lane: 1 }, { row: 0, lane: 1 }), 0);
+  // Row 3 (index 2) outside -> Enemy Row 2 (index 1) center = 2 + 1 + 1 = 4
+  assert.equal(crossGridDistance({ row: 2, lane: 0 }, { row: 1, lane: 1 }), 4);
+  // Row 3 outside -> Enemy Row 2 opposite outside = 2 + 1 + 2 = 5
+  assert.equal(crossGridDistance({ row: 2, lane: 0 }, { row: 1, lane: 2 }), 5);
+  assert.equal(sameGridDistance({ row: 0, lane: 0 }, { row: 2, lane: 2 }), 4);
+});
+
+test('melee damage falls off per tile while ranged keeps 100 %', () => {
+  const meleeBack = hero('m', 0, { attackRange: 'melee' }, 2);
+  const rangedBack = hero('r', 0, { attackRange: 'ranged' }, 2);
+  const foeFar = enemy('e', 2, {}, 1); // dist = 5
+
+  assert.equal(distanceDamageFactor(meleeBack, foeFar), 0.25); // 1 - 5*0.15 = 0.25
+  assert.equal(distanceDamageFactor(rangedBack, foeFar), 1);
   assert.equal(computeDamage(20, 15, 1, 1), 15);
-  assert.equal(computeDamage(20, 15, 2.2, 1), 34);
-  assert.equal(computeDamage(20, 15, 1, 0.9), 14);
-  assert.equal(computeDamage(20, 15, 1, 1.1), 17);
-  assert.equal(computeDamage(0, 30, 1, 1), 1, 'minimum damage is 1');
+  assert.equal(computeDamage(20, 15, 1, 1, BLOCK_FACTOR), 8);
+  assert.equal(computeDamage(20, 15, 1, 1, 1, 1, COVER_FACTOR), 12);
 });
 
-test('block halves damage before rounding', () => {
-  assert.equal(computeDamage(20, 15, 1, 1, BLOCK_FACTOR), 8); // 15.38 * 0.5 = 7.69 -> 8
-});
+test('symmetric body blocking (cover) reduces damage by 25 % for both heroes and enemies, never blocks finishers', () => {
+  const s0 = createBattle(
+    [
+      hero('front', 1, { critChance: 0 }, 0),
+      hero('back', 1, { critChance: 0 }, 2),
+      enemy('efront', 1, { critChance: 0 }, 0),
+      enemy('eback', 1, { critChance: 0 }, 2),
+    ],
+    'hero',
+    10
+  );
+  let s = startTurn(s0).state;
+  assert.equal(hasCover(s, getCombatant(s, 'eback')!), true);
+  assert.equal(hasCover(s, getCombatant(s, 'efront')!), false);
+  assert.equal(hasCover(s, getCombatant(s, 'back')!), true);
 
-test('preview shows range and coup de grâce', () => {
-  let s = started();
-  assert.deepEqual(previewDamage(s, 'h1', 'e1', 1), { min: 14, max: 17, coupDeGrace: false });
-  s = patch(s, 'e1', { status: 'dizzy' });
-  assert.equal(previewDamage(s, 'h1', 'e1', 1)!.coupDeGrace, true);
-});
-
-test('blocked target takes half damage in the engine', () => {
-  let s = started();
-  s = patch(s, 'e1', { damageFactor: BLOCK_FACTOR });
-  const r = applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' });
+  // Ranged attack on covered back enemy -> covered flag true, front enemy takes 0 damage
+  s = patch(s, 'front', { stats: { ...getCombatant(s, 'front')!.stats, attackRange: 'ranged' } });
+  const r = applyAction(s, { actorId: 'front', actionId: 'normal_hit', targetId: 'eback' });
   const dmg = r.events.find(e => e.type === 'damage');
   assert.ok(dmg && dmg.type === 'damage');
-  assert.ok(dmg.amount >= 7 && dmg.amount <= 9, `got ${dmg.amount}`);
-  assert.equal(dmg.blocked, true);
+  assert.equal(dmg.covered, true);
+  assert.equal(getCombatant(r.state, 'efront')!.hp, getCombatant(s, 'efront')!.hp);
+
+  // Cover does NOT protect a dizzy target from a finisher
+  const sDizzy = patch(s, 'eback', { status: 'dizzy' });
+  const fin = applyAction(sDizzy, { actorId: 'front', actionId: 'normal_hit', targetId: 'eback' });
+  assert.ok(fin.events.some(e => e.type === 'coup_de_grace'));
+  assert.equal(getCombatant(fin.state, 'eback')!.status, 'defeated');
+});
+
+test('preview shows range, distance, cover, and coup de grâce', () => {
+  let s = started();
+  const p = previewDamage(s, 'h1', 'e1', 1)!;
+  assert.equal(p.coupDeGrace, false);
+  assert.equal(p.distance, 0);
+  assert.equal(p.covered, false);
+  assert.ok(p.min >= 14 && p.max <= 18);
+  s = patch(s, 'e1', { status: 'dizzy' });
+  assert.equal(previewDamage(s, 'h1', 'e1', 1)!.coupDeGrace, true);
 });
 
 test('same seed -> same result (determinism)', () => {
@@ -56,232 +95,245 @@ test('rng is seedable and in range', () => {
   assert.equal(new Rng(99).next(), new Rng(99).next());
 });
 
-// ---------------------------------------------------------------- rules
-test('no-duplicate rule: same action id only once per turn, different ones allowed', () => {
+// ---------------------------------------------------------------- AP, no-duplicate, strategist, move
+test('no-duplicate rule and AP deduction work per turn', () => {
   let s = started();
+  assert.equal(s.ap, AP_PER_TURN);
   s = applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' }).state;
+  assert.equal(s.ap, 4);
   assert.match(validateAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e2' })!, /schon eingesetzt/);
   assert.equal(validateAction(s, { actorId: 'h1', actionId: 'heavy_hit', targetId: 'e2' }), null);
-  assert.equal(validateAction(s, { actorId: 'h2', actionId: 'normal_hit', targetId: 'e2' }), null);
-});
-
-test('no-duplicate locks reset at the next own turn', () => {
-  let s = started();
-  s = applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' }).state;
-  s = endTurn(s).state; // enemy turn
-  s = endTurn(s).state; // hero turn again
+  s = endTurn(s).state;
+  assert.equal(s.ap, 0);
+  s = endTurn(s).state;
+  assert.equal(s.ap, AP_PER_TURN);
   assert.equal(validateAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' }), null);
 });
 
-test('AP: deducted per action, cannot go negative, unused AP expire', () => {
-  let s = started();
-  assert.equal(s.ap, AP_PER_TURN);
-  s = applyAction(s, { actorId: 'h1', actionId: 'heavy_hit', targetId: 'e1' }).state;
-  assert.equal(s.ap, 3);
+test('strategist passive carries over up to 2 unused AP to the next player turn', () => {
+  const s0 = createBattle(
+    [hero('strat', 1, { strategist: true }), hero('h2', 0), enemy('e1', 1)],
+    'hero',
+    5
+  );
+  let s = startTurn(s0).state;
+  // Spend 2 AP -> 3 AP left -> Strategist saves max 2 AP
   s = applyAction(s, { actorId: 'h2', actionId: 'heavy_hit', targetId: 'e1' }).state;
-  assert.equal(s.ap, 1);
-  assert.match(validateAction(s, { actorId: 'h3', actionId: 'heavy_hit', targetId: 'e2' })!, /AP/);
-  s = endTurn(s).state;
-  assert.equal(s.ap, 0, 'unused AP expire at turn end');
-  s = endTurn(s).state;
-  assert.equal(s.ap, AP_PER_TURN, 'no carry-over');
+  assert.equal(s.ap, 3);
+  const ended = endTurn(s);
+  assert.ok(ended.events.some(e => e.type === 'ap_carryover' && e.amount === STRATEGIST_MAX_CARRYOVER));
+  s = endTurn(ended.state).state; // back to hero turn
+  assert.equal(s.ap, AP_PER_TURN + STRATEGIST_MAX_CARRYOVER);
 });
 
-test('turn ends automatically when no valid action is left', () => {
-  let s = started();
-  for (const id of ['h1', 'h2']) s = applyAction(s, { actorId: id, actionId: 'heavy_hit', targetId: 'e3' }).state;
-  s = applyAction(s, { actorId: 'h3', actionId: 'normal_hit', targetId: 'e2' }).state;
-  assert.equal(s.ap, 0);
-  assert.equal(hasAnyValidAction(s), false);
+test('grid move costs 1 AP and swaps cleanly when stepping onto an ally tile', () => {
+  const s0 = createBattle(
+    [hero('scout', 1, {}, 0), hero('tank', 1, {}, 1), spark(), enemy('e1', 1)],
+    'hero',
+    3
+  );
+  let s = startTurn(s0).state;
+  const tiles = validMoveTiles(s, 'scout');
+  assert.ok(tiles.some(t => t.row === 1 && t.lane === 1));
+
+  const res = applyAction(s, { actorId: 'scout', actionId: 'move', targetPos: { row: 1, lane: 1 } });
+  assert.equal(res.state.ap, AP_PER_TURN - 1);
+  assert.deepEqual(getCombatant(res.state, 'scout')!.pos, { row: 1, lane: 1 });
+  assert.deepEqual(getCombatant(res.state, 'tank')!.pos, { row: 0, lane: 1 });
+  assert.ok(res.events.some(e => e.type === 'move' && e.swappedId === 'tank'));
 });
 
-test('Spark cannot act, dizzy figures cannot act', () => {
-  let s = started();
-  assert.match(validateAction(s, { actorId: 'spark', actionId: 'normal_hit', targetId: 'e1' })!, /Spark/);
-  s = patch(s, 'h1', { status: 'dizzy' });
-  assert.ok(validateAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' }));
+// ---------------------------------------------------------------- dizzy, hard-hit & finishers
+test('hard-hit dizzy triggers immediately when a single hit deals >= 60 % max HP', () => {
+  const s0 = createBattle(
+    [hero('scout', 1, { maxHp: 60, def: 5 }, 0), enemy('brute', 1, { atk: 45, critChance: 0 }, 0)],
+    'enemy',
+    12
+  );
+  let s = startTurn(s0).state;
+  const r = applyAction(s, { actorId: 'brute', actionId: 'heavy_hit', targetId: 'scout' });
+  const sc = getCombatant(r.state, 'scout')!;
+  assert.equal(sc.status, 'dizzy');
+  assert.ok(r.events.some(e => e.type === 'dizzy' && e.id === 'scout'));
 });
 
-test('block lasts until the start of the next own turn', () => {
-  let s = started();
-  s = applyAction(s, { actorId: 'h1', actionId: 'block' }).state;
-  assert.equal(getCombatant(s, 'h1')!.damageFactor, BLOCK_FACTOR);
-  s = endTurn(s).state; // enemy turn: still blocking
-  assert.equal(getCombatant(s, 'h1')!.damageFactor, BLOCK_FACTOR);
-  s = endTurn(s).state; // own turn starts: expires
-  assert.equal(getCombatant(s, 'h1')!.damageFactor, 1);
-});
-
-// ---------------------------------------------------------------- dizzy
-test('hero at 0 HP becomes dizzy; next hit defeats (coup de grâce, no damage)', () => {
+test('both heroes and enemies can finish a dizzy target immediately (no blanket dizzy immunity)', () => {
   let s = endTurn(started()).state; // enemy turn
-  s = patch(s, 'h1', { hp: 1 });
-  s = applyAction(s, { actorId: 'e1', actionId: 'normal_hit', targetId: 'h1' }).state;
-  assert.equal(getCombatant(s, 'h1')!.status, 'dizzy');
-  // others active -> dizzy hero is not attackable (9.3)
-  assert.ok(!attackableTargets(s, 'enemy').some(c => c.id === 'h1'));
-});
-
-test('enemy at 0 Kraft becomes dizzy; player coup de grâce defeats without damage event', () => {
-  let s = started();
-  s = patch(s, 'e1', { kraft: 0, status: 'dizzy' });
-  const r = applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' });
-  assert.ok(r.events.some(e => e.type === 'coup_de_grace'));
-  assert.ok(!r.events.some(e => e.type === 'damage'));
-  assert.equal(getCombatant(r.state, 'e1')!.status, 'defeated');
-});
-
-test('enemy at 0 HP becomes dizzy, dizzy enemies do not recover', () => {
-  let s = started();
-  s = patch(s, 'e1', { hp: 1 });
-  s = applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' }).state;
-  assert.equal(getCombatant(s, 'e1')!.status, 'dizzy');
-  s = endTurn(endTurn(s).state).state;
-  assert.equal(getCombatant(s, 'e1')!.status, 'dizzy');
-});
-
-// ---------------------------------------------------------------- spark
-test('Spark drain mode: every active enemy loses 20 × (1 − resist) Kraft', () => {
-  const s0 = createBattle([hero('h1', 0), spark(), enemy('e1', 0), enemy('boss', 1, { kraftResist: 0.5 })], 'hero', 1);
-  const r = runSparkPhase(s0);
-  assert.equal(r.state.sparkMode, 'drain');
-  assert.equal(getCombatant(r.state, 'e1')!.kraft, 80);
-  assert.equal(getCombatant(r.state, 'boss')!.kraft, 90);
-});
-
-test('Spark drain to 0 Kraft makes the enemy dizzy', () => {
-  const s0 = createBattle([hero('h1', 0), spark(), enemy('e1', 0, {}, 0, 15), enemy('e2', 1)], 'hero', 1);
-  const r = runSparkPhase(s0);
-  assert.equal(getCombatant(r.state, 'e1')!.status, 'dizzy');
-});
-
-test('Spark heal mode: no drain, longest dizzy hero recovers after 2 phases with 30 % HP', () => {
-  let s = started();
-  s = { ...s, dizzyCounter: 2 };
-  s = patch(s, 'h2', { status: 'dizzy', hp: 0, dizzySince: 0 });
-  s = patch(s, 'h3', { status: 'dizzy', hp: 0, dizzySince: 1 });
-  const kraftBefore = getCombatant(s, 'e1')!.kraft;
-  let r = runSparkPhase(s);
-  assert.equal(r.state.sparkMode, 'heal');
-  assert.equal(getCombatant(r.state, 'h2')!.recovery, 1);
-  assert.equal(getCombatant(r.state, 'h3')!.recovery, 0);
-  assert.equal(getCombatant(r.state, 'e1')!.kraft, kraftBefore, 'no drain in heal mode');
-  r = runSparkPhase(r.state);
-  const h2 = getCombatant(r.state, 'h2')!;
-  assert.equal(h2.status, 'active');
-  assert.equal(h2.hp, Math.round(100 * DIZZY_RECOVERY_HP));
-});
-
-test('defeated heroes do not block the drain mode', () => {
-  let s = started();
-  s = patch(s, 'h1', { status: 'defeated', hp: 0 });
-  assert.equal(runSparkPhase(s).state.sparkMode, 'drain');
-});
-
-test('Spark phase runs at the start of each player turn', () => {
-  const s = startTurn(standardBattle()).state;
-  assert.equal(getCombatant(s, 'e1')!.kraft, 80);
-});
-
-// ---------------------------------------------------------------- targets
-test('target rules: enemies only hit active heroes while any hero is active', () => {
-  let s = endTurn(started()).state;
   s = patch(s, 'h1', { status: 'dizzy', hp: 0 });
-  const ids = attackableTargets(s, 'enemy').map(c => c.id).sort();
-  assert.deepEqual(ids, ['h2', 'h3']);
+  assert.ok(attackableTargets(s, 'enemy').some(c => c.id === 'h1'));
+  const r = applyAction(s, { actorId: 'e1', actionId: 'normal_hit', targetId: 'h1' });
+  assert.ok(r.events.some(e => e.type === 'coup_de_grace' && e.targetId === 'h1'));
+  assert.equal(getCombatant(r.state, 'h1')!.status, 'defeated');
 });
 
-test('target rules: no active hero -> dizzy heroes and Spark; AI prefers Spark', () => {
-  let s = endTurn(started()).state;
-  s = patch(s, 'h1', { status: 'dizzy', hp: 0 });
-  s = patch(s, 'h2', { status: 'defeated', hp: 0 });
-  s = patch(s, 'h3', { status: 'defeated', hp: 0 });
-  const ids = attackableTargets(s, 'enemy').map(c => c.id).sort();
-  assert.deepEqual(ids, ['h1', 'spark']);
-  for (let seed = 0; seed < 20; seed++) {
-    const d = decideEnemyAction({ ...s, rngState: seed }, 'e1');
-    if (d.action?.targetId) assert.equal(d.action.targetId, 'spark');
+// ---------------------------------------------------------------- active Spark 0-AP actions
+test('Spark has 1 free (0 AP) action per turn: Heal (active or dizzy) OR Kraft drain', () => {
+  const s0 = createBattle([hero('h1', 0), spark(), enemy('e1', 0), enemy('boss', 1, { kraftResist: 0.5 })], 'hero', 7);
+  let s = startTurn(s0).state;
+  // No automatic drain at turn start!
+  assert.equal(getCombatant(s, 'e1')!.kraft, 100);
+  assert.equal(s.sparkActionUsed, false);
+
+  // Use Spark drain (0 AP) on single enemy
+  const r1 = applyAction(s, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' });
+  assert.equal(r1.state.ap, AP_PER_TURN, 'Spark action costs 0 AP');
+  assert.equal(r1.state.sparkActionUsed, true);
+  assert.equal(getCombatant(r1.state, 'e1')!.kraft, 100 - SPARK_DRAIN);
+  // Cannot use a second Spark action in the same turn
+  assert.match(validateAction(r1.state, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' })!, /bereits gehandelt/);
+
+  // Next hero turn -> Spark can heal a dizzy ally over 1-3 turns
+  let s2 = endTurn(endTurn(r1.state).state).state;
+  s2 = patch(s2, 'h1', { status: 'dizzy', hp: 0, recovery: 0 });
+  let turns = 0;
+  while (getCombatant(s2, 'h1')!.status === 'dizzy' && turns < 4) {
+    s2 = applyAction(s2, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' }).state;
+    turns++;
+    if (getCombatant(s2, 'h1')!.status === 'dizzy') {
+      s2 = endTurn(endTurn(s2).state).state;
+    }
+  }
+  assert.ok(turns >= 2 && turns <= 3, `expected 2-3 turns to recover, got ${turns}`);
+  assert.equal(getCombatant(s2, 'h1')!.status, 'active');
+  assert.equal(getCombatant(s2, 'h1')!.hp, Math.round(100 * DIZZY_RECOVERY_HP));
+});
+
+test('Spark drain shapes support future row2 / row3 / cross upgrades', () => {
+  const s0 = createBattle(
+    [hero('h1', 0), spark(), enemy('e0', 0, {}, 0), enemy('e1', 1, {}, 0), enemy('e2', 2, {}, 0)],
+    'hero',
+    1,
+    { sparkDrainShape: 'row3' }
+  );
+  const s = startTurn(s0).state;
+  const r = applyAction(s, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' });
+  for (const id of ['e0', 'e1', 'e2']) {
+    assert.equal(getCombatant(r.state, id)!.kraft, 100 - SPARK_DRAIN);
   }
 });
 
-test('target rules: players may attack dizzy enemies but not defeated ones', () => {
-  let s = started();
-  s = patch(s, 'e1', { status: 'dizzy' });
-  s = patch(s, 'e2', { status: 'defeated' });
-  const ids = attackableTargets(s, 'hero').map(c => c.id).sort();
-  assert.deepEqual(ids, ['e1', 'e3']);
+// ---------------------------------------------------------------- Shieldwall intercept & irony rule
+test('Shieldwall intercept chance scales by Manhattan distance on own grid', () => {
+  assert.equal(shieldwallInterceptChance({ row: 0, lane: 1 }, { row: 0, lane: 0 }), 0.9);
+  assert.equal(shieldwallInterceptChance({ row: 0, lane: 1 }, { row: 1, lane: 0 }), 0.75);
+  assert.equal(shieldwallInterceptChance({ row: 0, lane: 0 }, { row: 2, lane: 1 }), 0.6);
+  assert.equal(shieldwallInterceptChance({ row: 0, lane: 0 }, { row: 2, lane: 2 }), 0.45);
 });
 
-// ---------------------------------------------------------------- outcome
-test('victory when all enemies defeated (dizzy enemies need a coup de grâce)', () => {
-  let s = started();
-  s = patch(s, 'e1', { status: 'defeated' });
-  s = patch(s, 'e2', { status: 'defeated' });
-  s = patch(s, 'e3', { status: 'dizzy' });
-  assert.equal(checkOutcome(s), 'ongoing');
-  const r = applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e3' });
-  assert.equal(r.state.outcome, 'victory');
-  assert.ok(r.events.some(e => e.type === 'outcome' && e.outcome === 'victory'));
-});
-
-test('defeat when Spark falls to 0 HP', () => {
-  let s = endTurn(started()).state;
-  for (const h of ['h1', 'h2', 'h3']) s = patch(s, h, { status: 'dizzy', hp: 0 });
-  s = patch(s, 'spark', { hp: 1 });
-  const r = applyAction(s, { actorId: 'e1', actionId: 'normal_hit', targetId: 'spark' });
-  assert.equal(r.state.outcome, 'defeat');
-  assert.equal(getCombatant(r.state, 'spark')!.status, 'active', 'Spark never wankt');
-});
-
-test('defeat when all heroes are defeated', () => {
-  let s = started();
-  for (const h of ['h1', 'h2', 'h3']) s = patch(s, h, { status: 'defeated', hp: 0 });
-  assert.equal(checkOutcome(s), 'defeat');
-});
-
-test('Kraft is kept after a defeat; a 0-Kraft enemy starts dizzy', () => {
-  let s = started(); // drain: e1 at 80
-  s = patch(s, 'e1', { hp: 10 });
-  const persist = enemyPersistence(s);
-  assert.equal(persist.e1.kraft, 80);
-  assert.equal(persist.e1.defeated, false);
-  // Next fight: full HP, kept Kraft
-  const s2 = createBattle([hero('h1', 0), spark(), enemy('e1', 0, {}, 0, persist.e1.kraft)], 'hero', 3);
-  assert.equal(getCombatant(s2, 'e1')!.hp, 80);
-  assert.equal(getCombatant(s2, 'e1')!.kraft, 80);
-  const s3 = createBattle([hero('h1', 0), spark(), enemy('e1', 0, {}, 0, 0)], 'hero', 3);
-  assert.equal(getCombatant(s3, 'e1')!.status, 'dizzy');
-});
-
-// ---------------------------------------------------------------- abilities
-test('abilities: whirl hits the whole front row, mend heals, warcry buffs until turn end', () => {
+test('Shieldwall intercepts 1 strike (saving a dizzy ally with block damage to tank) and then expires', () => {
   const s0 = createBattle(
-    [hero('h1', 0, { abilityId: 'whirl' }), hero('h2', 1, { abilityId: 'mend' }), hero('h3', 2, { abilityId: 'warcry' }), spark(),
-     enemy('e1', 0), enemy('e2', 1), enemy('e3', 2, {}, 1)],
-    'hero', 5);
+    [
+      hero('tank', 1, { abilityId: 'shieldwall', def: 30, maxHp: 140 }, 0),
+      hero('mage', 1, { maxHp: 70 }, 1), // distance 1 -> 90 % intercept chance
+      enemy('e1', 1, { atk: 24, critChance: 0 }, 0),
+      enemy('e2', 0, { atk: 24, critChance: 0 }, 0),
+    ],
+    'hero',
+    100
+  );
   let s = startTurn(s0).state;
-  let r = applyAction(s, { actorId: 'h1', actionId: 'ability' });
-  const hit = r.events.filter(e => e.type === 'damage').map(e => (e as any).targetId).sort();
-  assert.deepEqual(hit, ['e1', 'e2']);
-  assert.equal(r.state.ap, 2);
-  s = patch(r.state, 'h1', { hp: 40 });
-  r = applyAction(s, { actorId: 'h2', actionId: 'ability', targetId: 'h1' });
-  assert.equal(getCombatant(r.state, 'h1')!.hp, 75);
-  s = endTurn(r.state).state;
-  s = endTurn(s).state;
-  r = applyAction(s, { actorId: 'h3', actionId: 'ability' });
-  assert.ok(Math.abs(getCombatant(r.state, 'h1')!.atkBuff - 0.3) < 1e-9);
-  s = endTurn(r.state).state;
-  assert.equal(getCombatant(s, 'h1')!.atkBuff, 0);
+  s = patch(s, 'mage', { status: 'dizzy', hp: 0 });
+  s = applyAction(s, { actorId: 'tank', actionId: 'ability', targetId: 'mage' }).state;
+  assert.equal(getCombatant(s, 'tank')!.guardingTargetId, 'mage');
+  // Irony rule: Tank does NOT get self damageFactor block when guarding an ally
+  assert.equal(getCombatant(s, 'tank')!.damageFactor, 1);
+
+  s = endTurn(s).state; // enemy turn
+  // Find a seed where the 90 % intercept succeeds
+  let interceptedRes = null;
+  for (let seed = 1; seed < 50; seed++) {
+    const r = applyAction({ ...s, rngState: seed }, { actorId: 'e1', actionId: 'normal_hit', targetId: 'mage' });
+    if (r.events.some(e => e.type === 'intercept' && e.success)) {
+      interceptedRes = r;
+      break;
+    }
+  }
+  assert.ok(interceptedRes, 'expected intercept success');
+  assert.equal(getCombatant(interceptedRes.state, 'mage')!.status, 'dizzy', 'mage saved from finisher');
+  assert.equal(getCombatant(interceptedRes.state, 'tank')!.guardingTargetId, null, 'consumed after 1 strike');
+  const dmgEv = interceptedRes.events.find(e => e.type === 'damage');
+  assert.ok(dmgEv && dmgEv.type === 'damage' && dmgEv.targetId === 'tank' && dmgEv.blocked === true);
 });
 
-test('abilities: exhaust drains 25 Kraft, shieldwall guards an ally', () => {
-  const s0 = createBattle([hero('h1', 0, { abilityId: 'exhaust' }), hero('h2', 1, { abilityId: 'shieldwall' }), spark(), enemy('e1', 0)], 'hero', 5);
-  let s = startTurn(s0).state; // drain -> 80
-  s = applyAction(s, { actorId: 'h1', actionId: 'ability', targetId: 'e1' }).state;
-  assert.equal(getCombatant(s, 'e1')!.kraft, 55);
-  s = applyAction(s, { actorId: 'h2', actionId: 'ability', targetId: 'h1' }).state;
-  assert.equal(getCombatant(s, 'h1')!.damageFactor, 0.5);
+test('Shieldwall irony rule: direct attack on guarding tank deals full unblocked damage', () => {
+  const s0 = createBattle(
+    [
+      hero('tank', 1, { abilityId: 'shieldwall', def: 20, maxHp: 140 }, 0),
+      hero('mage', 1, { maxHp: 70 }, 1),
+      enemy('e1', 1, { atk: 20, critChance: 0 }, 0),
+    ],
+    'hero',
+    10
+  );
+  let s = startTurn(s0).state;
+  s = applyAction(s, { actorId: 'tank', actionId: 'ability', targetId: 'mage' }).state;
+  s = endTurn(s).state;
+  const r = applyAction(s, { actorId: 'e1', actionId: 'normal_hit', targetId: 'tank' });
+  const dmg = r.events.find(e => e.type === 'damage');
+  assert.ok(dmg && dmg.type === 'damage');
+  assert.equal(dmg.blocked, false, 'tank takes full damage when directly attacked while guarding ally');
+});
+
+// ---------------------------------------------------------------- positional AI weights
+test('enemy AI uses exact positional weights (55/30/15 rows & lanes), empty tiles = 0, dizzy does not alter weights', () => {
+  assert.equal(laneWeightFor(0, 0), 0.55);
+  assert.equal(laneWeightFor(0, 1), 0.3);
+  assert.equal(laneWeightFor(0, 2), 0.15);
+  assert.equal(laneWeightFor(1, 0), 0.25);
+  assert.equal(laneWeightFor(1, 1), 0.5);
+  assert.equal(laneWeightFor(1, 2), 0.25);
+
+  const s0 = createBattle(
+    [
+      hero('tank', 1, {}, 0),   // row 0 (0.55), lane 1 (0.50) -> 0.275
+      hero('scout', 0, {}, 1),  // row 1 (0.30), lane 0 (0.25) -> 0.075
+      hero('mage', 2, {}, 2),   // row 2 (0.15), lane 2 (0.25) -> 0.0375
+      enemy('eCenter', 1, {}, 0),
+    ],
+    'enemy',
+    1
+  );
+  const attacker = getCombatant(s0, 'eCenter')!;
+  const pool = attackableTargets(s0, 'enemy');
+  const weights = targetWeights(attacker, pool);
+  const tankProb = weights.find(w => w.target.id === 'tank')!.probability;
+  const mageProb = weights.find(w => w.target.id === 'mage')!.probability;
+  assert.ok(tankProb > 0.7 && tankProb < 0.72, `expected ~71% for front center tank, got ${tankProb}`);
+  assert.ok(mageProb > 0.09 && mageProb < 0.105, `expected ~9.7% for back corner mage, got ${mageProb}`);
+
+  // Making mage dizzy must NOT change the probability distribution!
+  const sDizzy = patch(s0, 'mage', { status: 'dizzy' });
+  const weightsDizzy = targetWeights(attacker, attackableTargets(sDizzy, 'enemy'));
+  assert.equal(weightsDizzy.find(w => w.target.id === 'mage')!.probability, mageProb);
+
+  // AI runs deterministically
+  const d = decideEnemyAction(s0, 'eCenter');
+  assert.ok(d.action !== null);
+});
+
+// ---------------------------------------------------------------- wipe persistence & residual Kraft
+test('after defeat: defeated enemies stay gone; surviving 0-Kraft enemies recover small residual Kraft', () => {
+  const s0 = createBattle(
+    [hero('h1', 0), spark(), enemy('eDead', 0, {}, 0, 0), enemy('eDizzy', 1, { maxKraft: 200 }, 0, 0), enemy('eHalf', 2, { maxKraft: 100 }, 0, 45)],
+    'hero',
+    3
+  );
+  let s = patch(s0, 'eDead', { status: 'defeated', hp: 0 });
+  s = patch(s, 'eDizzy', { status: 'dizzy', kraft: 0 });
+  const persist = enemyPersistence(s, 'defeat');
+  assert.equal(persist.eDead.defeated, true);
+  assert.equal(persist.eDizzy.defeated, false);
+  assert.equal(persist.eDizzy.kraft, 30, '15 % of 200 maxKraft residual Kraft');
+  assert.equal(persist.eHalf.kraft, 45, 'reduced positive Kraft is preserved as-is');
+});
+
+test('hasAnyValidAction stays true while Spark still has its free action even at 0 AP', () => {
+  const s0 = createBattle([hero('h1', 0), spark(), enemy('e1', 0)], 'hero', 2);
+  let s = startTurn(s0).state;
+  s = { ...s, ap: 0 };
+  assert.equal(hasAnyValidAction(s), true, 'Spark still has 0-AP action');
+  s = applyAction(s, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' }).state;
+  assert.equal(hasAnyValidAction(s), false);
 });
 
 test('applyAction does not mutate the input state', () => {
@@ -289,4 +341,15 @@ test('applyAction does not mutate the input state', () => {
   const snap = JSON.stringify(s);
   applyAction(s, { actorId: 'h1', actionId: 'normal_hit', targetId: 'e1' });
   assert.equal(JSON.stringify(s), snap);
+});
+
+test('defeat when Spark falls to 0 HP or all heroes defeated', () => {
+  let s = endTurn(started()).state;
+  s = patch(s, 'spark', { hp: 1 });
+  const r = applyAction(s, { actorId: 'e1', actionId: 'normal_hit', targetId: 'spark' });
+  assert.equal(r.state.outcome, 'defeat');
+
+  let s2 = started();
+  for (const h of ['h1', 'h2', 'h3']) s2 = patch(s2, h, { status: 'defeated', hp: 0 });
+  assert.equal(checkOutcome(s2), 'defeat');
 });

@@ -17,7 +17,7 @@ import { listAssetIds, deleteAsset } from './assetStore';
 export const LEGACY_PROJECT_ID = 'main';
 const REGISTRY_KEY = 'vn_projects_registry';
 
-export const PROJECT_FIELDS = ['worldInfo', 'chapters', 'characters', 'scenes', 'battles', 'maps', 'assets', 'dungeons'] as const;
+export const PROJECT_FIELDS = ['worldInfo', 'chapters', 'characters', 'enemies', 'scenes', 'battles', 'maps', 'assets', 'dungeons'] as const;
 export type ProjectField = typeof PROJECT_FIELDS[number];
 
 export interface ProjectEntry {
@@ -38,6 +38,7 @@ export interface ProjectData {
   worldInfo?: any;
   chapters?: any[];
   characters?: any[];
+  enemies?: any[];
   scenes?: any[];
   battles?: any[];
   maps?: any[];
@@ -66,13 +67,14 @@ export const createEntry = (id: string, title = ''): ProjectEntry => {
 };
 
 export const loadProjectFields = async (id: string): Promise<ProjectData> => {
-  const [worldInfo, chapters, characters, scenes, battles, maps, assets, dungeons] = await Promise.all(
+  const [worldInfo, chapters, characters, enemies, scenes, battles, maps, assets, dungeons] = await Promise.all(
     PROJECT_FIELDS.map(f => getProjectItem<any>(projectKey(id, f)))
   );
   const data: ProjectData = {};
   if (worldInfo) data.worldInfo = worldInfo;
   if (chapters) data.chapters = chapters;
   if (characters) data.characters = characters;
+  if (enemies) data.enemies = enemies;
   if (scenes) data.scenes = scenes;
   if (battles) data.battles = battles;
   if (maps) data.maps = maps;
@@ -82,12 +84,12 @@ export const loadProjectFields = async (id: string): Promise<ProjectData> => {
 };
 
 export const hasProjectData = (d: ProjectData): boolean =>
-  !!(d.worldInfo || d.chapters || d.characters || d.scenes || d.assets);
+  !!(d.worldInfo || d.chapters || d.characters || d.enemies || d.scenes || d.assets);
 
 export const saveProjectFields = async (id: string, data: ProjectData): Promise<void> => {
   const entries: [ProjectField, any][] = [
     ['worldInfo', data.worldInfo], ['chapters', data.chapters], ['characters', data.characters],
-    ['scenes', data.scenes], ['battles', data.battles], ['maps', data.maps],
+    ['enemies', data.enemies], ['scenes', data.scenes], ['battles', data.battles], ['maps', data.maps],
     ['assets', data.assets], ['dungeons', data.dungeonProjects],
   ];
   for (const [field, value] of entries) {

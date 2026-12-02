@@ -9,30 +9,39 @@ import {
   Sword,
   Users,
   X,
-  ArrowUp,
-  ArrowDown,
   CheckCircle2,
   Clock,
+  Grid3x3,
 } from 'lucide-react';
-import type { Character, CompanionStateEntry } from '../types';
+import type { Character, CompanionStateEntry, FormationSlotPos } from '../types';
 import { getAbility } from '../battle/abilities';
+import { getHeroClassDef } from '../battle/classes';
 import { resolveHeroStats, resolveSparkStats } from '../battle/stats';
 import {
   MAX_PARTY_SIZE,
+  deriveMarchingOrderFromFormation,
+  ensurePartyFormation,
   getPlayerFieldRole,
   getRecruitedMenuCharacters,
   isPassivePartyMember,
-  movePartySlot,
+  placeInFormation,
   sanitizePartyIds,
 } from '../utils/companions';
 import { AsyncImage } from './ui/AsyncImage';
 import { OrnateFrame } from './ui/Ornate';
+import { FormationGrid } from './FormationGrid';
 
 interface CompanionMenuProps {
   characters: Character[];
   companions?: Record<string, CompanionStateEntry>;
   defaultPartyIds?: string[];
-  onUpdateDefaultParty: (nextPartyIds: string[]) => void;
+  partyFormation?: Record<string, FormationSlotPos>;
+  formationLeaderTieBreak?: string;
+  onUpdateDefaultParty: (
+    nextPartyIds: string[],
+    nextFormation: Record<string, FormationSlotPos>,
+    nextTieBreak?: string
+  ) => void;
   onClose: () => void;
 }
 
@@ -40,6 +49,8 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
   characters,
   companions,
   defaultPartyIds,
+  partyFormation,
+  formationLeaderTieBreak,
   onUpdateDefaultParty,
   onClose,
 }) => {
@@ -48,9 +59,19 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
     [characters, companions]
   );
 
-  const partyIds = useMemo(
+  const sanitizedPartyIds = useMemo(
     () => sanitizePartyIds(defaultPartyIds, characters, companions),
     [defaultPartyIds, characters, companions]
+  );
+
+  const formation = useMemo(
+    () => ensurePartyFormation(sanitizedPartyIds, characters, partyFormation),
+    [sanitizedPartyIds, characters, partyFormation]
+  );
+
+  const { orderedIds: partyIds } = useMemo(
+    () => deriveMarchingOrderFromFormation(sanitizedPartyIds, formation, formationLeaderTieBreak),
+    [sanitizedPartyIds, formation, formationLeaderTieBreak]
   );
 
   const [selectedId, setSelectedId] = useState<string | null>(() => rosterChars[0]?.id ?? null);
@@ -94,6 +115,16 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, rosterChars, currentIdx]);
 
+  const commitParty = (
+    nextMembers: string[],
+    nextFormInput?: Record<string, FormationSlotPos>,
+    nextTieBreak?: string
+  ) => {
+    const nextForm = ensurePartyFormation(nextMembers, characters, nextFormInput ?? formation);
+    const { orderedIds } = deriveMarchingOrderFromFormation(nextMembers, nextForm, nextTieBreak ?? formationLeaderTieBreak);
+    onUpdateDefaultParty(orderedIds, nextForm, nextTieBreak ?? formationLeaderTieBreak);
+  };
+
   const toggleInParty = (char: Character) => {
     const isFieldPlayer = char.isPlayer && getPlayerFieldRole(char) !== 'none';
     if (isFieldPlayer) return; // Field player is fixed in the party
@@ -101,17 +132,20 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
     const status = companions?.[char.id]?.status;
     const inParty = partyIds.includes(char.id);
     if (inParty) {
-      onUpdateDefaultParty(partyIds.filter(id => id !== char.id));
+      commitParty(partyIds.filter(id => id !== char.id));
     } else {
       if (status !== 'available' || partyIds.length >= MAX_PARTY_SIZE) return;
-      onUpdateDefaultParty([...partyIds, char.id]);
+      commitParty([...partyIds, char.id]);
     }
   };
 
-  const handleMoveSlot = (charId: string, delta: -1 | 1) => {
-    const idx = partyIds.indexOf(charId);
-    if (idx === -1) return;
-    onUpdateDefaultParty(movePartySlot(partyIds, idx, delta));
+  const handlePlaceChar = (charId: string, pos: FormationSlotPos) => {
+    const nextForm = placeInFormation(formation, partyIds, charId, pos);
+    commitParty(partyIds, nextForm);
+  };
+
+  const handleTieBreak = (charId: string) => {
+    commitParty(partyIds, formation, charId);
   };
 
   const selectedSlotIdx = selectedChar ? partyIds.indexOf(selectedChar.id) : -1;
@@ -342,34 +376,30 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
                           )}
                         </div>
 
-                        {selectedIsInParty && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-800 text-xs">
-                            <span className="text-gray-300">
-                              Marschposition: <b className="text-white">Slot {selectedSlotIdx + 1}</b>
-                              {selectedSlotIdx === 0 && <span className="text-amber-300 ml-1.5">(Steuerbarer 3D-Anführer)</span>}
+                        {/* 3x3 Battle Formation Grid */}
+                        <div className="pt-3 border-t border-gray-800 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold uppercase text-cyan-300 flex items-center gap-1.5">
+                              <Grid3x3 size={13} /> Formation (Kampfstart &amp; Marschordnung)
                             </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleMoveSlot(selectedChar.id, -1)}
-                                disabled={selectedSlotIdx <= 0}
-                                className="px-2 py-1 rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-35 text-gray-200 border border-gray-700 flex items-center gap-1 text-[11px] cursor-pointer"
-                                title="Einen Platz nach vorne"
-                              >
-                                <ArrowUp size={12} /> Vor
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleMoveSlot(selectedChar.id, 1)}
-                                disabled={selectedSlotIdx >= partyIds.length - 1}
-                                className="px-2 py-1 rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-35 text-gray-200 border border-gray-700 flex items-center gap-1 text-[11px] cursor-pointer"
-                                title="Einen Platz nach hinten"
-                              >
-                                <ArrowDown size={12} /> Zurück
-                              </button>
-                            </div>
+                            {selectedIsInParty && (
+                              <span className="text-[10px] text-gray-400">
+                                Klicke ein Feld, um <b>{selectedChar.name}</b> zu platzieren
+                              </span>
+                            )}
                           </div>
-                        )}
+                          <FormationGrid
+                            partyIds={partyIds}
+                            characters={characters}
+                            formation={formation}
+                            activeCharId={selectedChar.id}
+                            leaderTieBreak={formationLeaderTieBreak}
+                            onSelectChar={setSelectedId}
+                            onPlaceChar={handlePlaceChar}
+                            onChangeTieBreak={handleTieBreak}
+                            compact
+                          />
+                        </div>
                       </div>
 
                       {/* Relationship / Verbundenheit */}
@@ -397,57 +427,77 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
                       )}
 
                       {/* Combat Stats & Ability */}
-                      {resolvedStats && (
-                        <div className="bg-gray-900/90 border border-gray-800 rounded-xl p-3.5 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold uppercase text-emerald-400 flex items-center gap-1.5">
-                              {selectedPassive ? <Sparkles size={14} className="text-amber-300" /> : <Sword size={14} />}
-                              {selectedPassive ? 'Passiver Begleiter (Support)' : 'Kampfwerte'}
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-4 gap-2 text-center">
-                            <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
-                              <div className="text-[10px] text-gray-500 uppercase">LP</div>
-                              <div className="text-sm font-bold font-mono text-emerald-300">{resolvedStats.maxHp}</div>
-                            </div>
-                            <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
-                              <div className="text-[10px] text-gray-500 uppercase">ATK</div>
-                              <div className="text-sm font-bold font-mono text-rose-300">{resolvedStats.atk}</div>
-                            </div>
-                            <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
-                              <div className="text-[10px] text-gray-500 uppercase">DEF</div>
-                              <div className="text-sm font-bold font-mono text-sky-300">{resolvedStats.def}</div>
-                            </div>
-                            <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
-                              <div className="text-[10px] text-gray-500 uppercase">INI</div>
-                              <div className="text-sm font-bold font-mono text-amber-300">{resolvedStats.ini}</div>
-                            </div>
-                          </div>
-
-                          <div className="pt-2 border-t border-gray-800">
-                            <div className="text-[10px] font-bold uppercase text-gray-500 mb-1 flex items-center gap-1">
-                              <Shield size={11} /> Fähigkeit
-                            </div>
-                            {selectedPassive ? (
-                              <div className="text-xs text-amber-200/90 bg-amber-950/30 border border-amber-700/40 rounded-lg p-2">
-                                <b>Spark-Begleitung:</b> Heilt wankende Verbündete oder entzieht aktiven Gegnern zu Beginn jeder Spielerrunde Kraft.
-                              </div>
-                            ) : ability ? (
-                              <div className="text-xs text-gray-200 bg-gray-950/80 border border-gray-800 rounded-lg p-2">
-                                <div className="flex items-center justify-between font-semibold text-emerald-300">
-                                  <span>{ability.name}</span>
-                                  <span className="text-[10px] font-mono bg-emerald-950 border border-emerald-700/60 px-1.5 py-0.5 rounded">
-                                    {ability.apCost} AP
+                      {resolvedStats && (() => {
+                        const clsDef = getHeroClassDef(resolvedStats.combatClass);
+                        return (
+                          <div className="bg-gray-900/90 border border-gray-800 rounded-xl p-3.5 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold uppercase text-emerald-400 flex items-center gap-1.5">
+                                {selectedPassive ? <Sparkles size={14} className="text-amber-300" /> : <Sword size={14} />}
+                                {selectedPassive ? 'The Last Spark (Support)' : 'Kampfwerte'}
+                              </span>
+                              {!selectedPassive && (
+                                <div className="flex items-center gap-1.5 text-[10px]">
+                                  {clsDef && (
+                                    <span className="px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/60 text-emerald-200 font-semibold">
+                                      {clsDef.label}
+                                    </span>
+                                  )}
+                                  <span className="px-2 py-0.5 rounded bg-gray-800 border border-gray-700 text-gray-300">
+                                    {resolvedStats.attackRange === 'ranged' ? 'Fernkampf' : 'Nahkampf'}
                                   </span>
+                                  {resolvedStats.strategist && (
+                                    <span className="px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-600/60 text-cyan-200 font-semibold">
+                                      +AP Mitnahme
+                                    </span>
+                                  )}
                                 </div>
-                                <p className="text-[11px] text-gray-400 mt-0.5">{ability.description}</p>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-4 gap-2 text-center">
+                              <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
+                                <div className="text-[10px] text-gray-500 uppercase">LP</div>
+                                <div className="text-sm font-bold font-mono text-emerald-300">{resolvedStats.maxHp}</div>
                               </div>
-                            ) : (
-                              <div className="text-xs text-gray-500 italic">Keine Spezialfähigkeit ausgerüstet.</div>
-                            )}
+                              <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
+                                <div className="text-[10px] text-gray-500 uppercase">ATK</div>
+                                <div className="text-sm font-bold font-mono text-rose-300">{resolvedStats.atk}</div>
+                              </div>
+                              <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
+                                <div className="text-[10px] text-gray-500 uppercase">DEF</div>
+                                <div className="text-sm font-bold font-mono text-sky-300">{resolvedStats.def}</div>
+                              </div>
+                              <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2">
+                                <div className="text-[10px] text-gray-500 uppercase">INI</div>
+                                <div className="text-sm font-bold font-mono text-amber-300">{resolvedStats.ini}</div>
+                              </div>
+                            </div>
+
+                            <div className="pt-2 border-t border-gray-800">
+                              <div className="text-[10px] font-bold uppercase text-gray-500 mb-1 flex items-center gap-1">
+                                <Shield size={11} /> Fähigkeit
+                              </div>
+                              {selectedPassive ? (
+                                <div className="text-xs text-amber-200/90 bg-amber-950/30 border border-amber-700/40 rounded-lg p-2">
+                                  <b>Spark-Aktion (0 AP, 1× pro Zug):</b> Wähle frei zwischen <b>Heilen</b> (LP heilen oder wankenden Verbündeten stabilisieren) oder <b>Kraft entziehen</b> auf einen Gegner.
+                                </div>
+                              ) : ability ? (
+                                <div className="text-xs text-gray-200 bg-gray-950/80 border border-gray-800 rounded-lg p-2">
+                                  <div className="flex items-center justify-between font-semibold text-emerald-300">
+                                    <span>{ability.name}</span>
+                                    <span className="text-[10px] font-mono bg-emerald-950 border border-emerald-700/60 px-1.5 py-0.5 rounded">
+                                      {ability.apCost} AP
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-gray-400 mt-0.5">{ability.description}</p>
+                                </div>
+                              ) : (
+                                <div className="text-xs text-gray-500 italic">Keine Spezialfähigkeit ausgerüstet.</div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>

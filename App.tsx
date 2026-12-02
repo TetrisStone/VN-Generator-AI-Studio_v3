@@ -11,7 +11,7 @@ import { SettingsOverlay } from './components/SettingsOverlay';
 import { DungeonTestView } from './components/DungeonTestView';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { audioManager } from './utils/audioManager';
-import { Character, Scene, GameSaveData, RPGState, WorldMap, ChatMessage, WorldInfo, Chapter, StoryLogEntry, AssetItem, DungeonProject } from './types';
+import { Character, EnemyTemplate, Scene, GameSaveData, RPGState, WorldMap, ChatMessage, WorldInfo, Chapter, StoryLogEntry, AssetItem, DungeonProject, FormationSlotPos } from './types';
 import { initCompanionState, applyCompanionSceneEffects, sanitizePartyIds } from './utils/companions';
 import { getItem, setItem } from './utils/db';
 import {
@@ -100,6 +100,7 @@ const App: React.FC = () => {
   const [worldInfo, setWorldInfo] = useState<WorldInfo>(DEFAULT_WORLD);
   const [chapters, setChapters] = useState<Chapter[]>(DEFAULT_CHAPTERS);
   const [characters, setCharacters] = useState<Character[]>(DEFAULT_CHARS);
+  const [enemies, setEnemies] = useState<EnemyTemplate[]>([]);
   const [scenes, setScenes] = useState<Scene[]>(DEFAULT_SCENES);
   const [maps, setMaps] = useState<WorldMap[]>(DEFAULT_MAPS);
   const [dungeonProjects, setDungeonProjects] = useState<DungeonProject[]>([]);
@@ -151,6 +152,7 @@ const App: React.FC = () => {
   const [showCompanions, setShowCompanions] = useState(false);
   const [pendingDungeonId, setPendingDungeonId] = useState<string | null>(null);
   const [activeDungeonPartyIds, setActiveDungeonPartyIds] = useState<string[] | undefined>(undefined);
+  const [activeDungeonFormation, setActiveDungeonFormation] = useState<Record<string, FormationSlotPos> | undefined>(undefined);
   const [generatingSummary, setGeneratingSummary] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [migrationProgress, setMigrationProgress] = useState<MigrationProgress | null>(null);
@@ -161,7 +163,7 @@ const App: React.FC = () => {
   const [currentBgmUrl, setCurrentBgmUrl] = useState<string | undefined>(undefined);
 
   // Always-current snapshot for async persistence code
-  stateRef.current = { worldInfo, chapters, characters, scenes, maps, assets, dungeonProjects };
+  stateRef.current = { worldInfo, chapters, characters, enemies, scenes, maps, assets, dungeonProjects };
   modeRef.current = mode;
 
   // Background Music Volume Sync
@@ -181,7 +183,7 @@ const App: React.FC = () => {
   // ---------------------------------------------------------------------------
   // Multi-project persistence
   // ---------------------------------------------------------------------------
-  const normalizeData = (data: ProjectData): Required<Pick<ProjectData, 'chapters' | 'characters' | 'scenes' | 'maps' | 'assets' | 'dungeonProjects'>> & { worldInfo: WorldInfo } => {
+  const normalizeData = (data: ProjectData): Required<Pick<ProjectData, 'chapters' | 'characters' | 'enemies' | 'scenes' | 'maps' | 'assets' | 'dungeonProjects'>> & { worldInfo: WorldInfo } => {
     const w = data.worldInfo || {};
     // Legacy fields of the old dice battle system are dropped (diceConfig)
     const { diceConfig: _legacyDice, ...wRest } = w as any;
@@ -245,6 +247,7 @@ const App: React.FC = () => {
       worldInfo,
       chapters,
       characters,
+      enemies: data.enemies || [],
       scenes,
       maps,
       assets: data.assets || [],
@@ -267,6 +270,7 @@ const App: React.FC = () => {
     setWorldInfo(snapshot.worldInfo);
     setChapters(snapshot.chapters);
     setCharacters(snapshot.characters);
+    setEnemies(snapshot.enemies);
     setScenes(snapshot.scenes);
     setMaps(snapshot.maps);
     setAssets(snapshot.assets);
@@ -486,7 +490,7 @@ const App: React.FC = () => {
     if (!readyRef.current) return;
     const s = stateRef.current;
     const a = appliedRef.current;
-    if (a && a.worldInfo === s.worldInfo && a.chapters === s.chapters && a.characters === s.characters && a.scenes === s.scenes
+    if (a && a.worldInfo === s.worldInfo && a.chapters === s.chapters && a.characters === s.characters && a.enemies === s.enemies && a.scenes === s.scenes
         && a.maps === s.maps && a.assets === s.assets && a.dungeonProjects === s.dungeonProjects) return;
     const cover = s.worldInfo?.projectMeta?.coverImageId ?? null;
     const prev = prevCoverRef.current;
@@ -495,7 +499,7 @@ const App: React.FC = () => {
     if (modeRef.current === 'edit') touchRef.current = true;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => { flushSave().catch(console.error); }, 500);
-  }, [worldInfo, chapters, characters, scenes, maps, assets, dungeonProjects]);
+  }, [worldInfo, chapters, characters, enemies, scenes, maps, assets, dungeonProjects]);
 
   // Don't lose the last edits when the tab is hidden or closed
   useEffect(() => {
@@ -515,7 +519,7 @@ const App: React.FC = () => {
   const handleExportProject = async (includeMedia: boolean = true) => {
     setIsProcessing(true);
     try {
-      const data = { worldInfo, chapters, characters, scenes, maps, dungeonProjects, assets };
+      const data = { worldInfo, chapters, characters, enemies, scenes, maps, dungeonProjects, assets };
       // Only media that this project actually references (the shared store may hold other projects' files)
       const ownMedia = await mediaRefsOf(data);
       
@@ -809,6 +813,7 @@ const App: React.FC = () => {
     setShowCompanions(false);
     setPendingDungeonId(null);
     setActiveDungeonPartyIds(undefined);
+    setActiveDungeonFormation(undefined);
     setVnHistory([]);
     setActiveSceneIndex(-1);
     setMode('rpg');
@@ -852,6 +857,7 @@ const App: React.FC = () => {
         setShowCompanions(false);
         setPendingDungeonId(null);
         setActiveDungeonPartyIds(undefined);
+        setActiveDungeonFormation(undefined);
 
         if (savedGame.vnState) {
           setActiveSceneIndex(savedGame.vnState.currentSceneIndex);
@@ -1035,16 +1041,38 @@ const App: React.FC = () => {
       handleSaveGameInternal({ ...rpgState, storyLog: updatedLog }, null);
   };
 
-  const handleUpdateDefaultParty = (nextPartyIds: string[]) => {
+  const handleUpdateDefaultParty = (
+      nextPartyIds: string[],
+      nextFormation: Record<string, FormationSlotPos>,
+      nextTieBreak?: string
+  ) => {
       const sanitized = sanitizePartyIds(nextPartyIds, characters, rpgState.companions);
-      const nextState: RPGState = { ...rpgState, defaultPartyIds: sanitized };
+      const nextState: RPGState = {
+          ...rpgState,
+          defaultPartyIds: sanitized,
+          partyFormation: nextFormation,
+          formationLeaderTieBreak: nextTieBreak,
+      };
       setRpgState(nextState);
       handleSaveGameInternal(nextState, null).catch(err => console.warn('party save failed:', err));
   };
 
-  const handleConfirmDungeonParty = (partyIds: string[]) => {
+  const handleConfirmDungeonParty = (
+      partyIds: string[],
+      formation: Record<string, FormationSlotPos>,
+      leaderTieBreak?: string
+  ) => {
       if (!pendingDungeonId) return;
+      // Persist the chosen formation/tie-break so subsequent dungeons remember it
+      const nextState: RPGState = {
+          ...rpgState,
+          partyFormation: { ...(rpgState.partyFormation || {}), ...formation },
+          formationLeaderTieBreak: leaderTieBreak,
+      };
+      setRpgState(nextState);
+      handleSaveGameInternal(nextState, null).catch(err => console.warn('formation save failed:', err));
       setActiveDungeonPartyIds(partyIds);
+      setActiveDungeonFormation(formation);
       setPlayingDungeonId(pendingDungeonId);
       setPendingDungeonId(null);
       setMode('dungeon_play');
@@ -1192,6 +1220,8 @@ const App: React.FC = () => {
               characters={characters}
               companions={rpgState.companions}
               defaultPartyIds={rpgState.defaultPartyIds}
+              partyFormation={rpgState.partyFormation}
+              formationLeaderTieBreak={rpgState.formationLeaderTieBreak}
               onUpdateDefaultParty={handleUpdateDefaultParty}
               onClose={() => setShowCompanions(false)}
           />
@@ -1229,6 +1259,7 @@ const App: React.FC = () => {
               worldInfo={worldInfo}
               chapters={chapters}
               characters={characters}
+              enemies={enemies}
               scenes={scenes}
               maps={maps}
               assets={assets}
@@ -1236,6 +1267,7 @@ const App: React.FC = () => {
               onUpdateWorldInfo={setWorldInfo}
               onUpdateChapters={setChapters}
               onUpdateCharacters={setCharacters}
+              onUpdateEnemies={setEnemies}
               onUpdateScenes={setScenes}
               onUpdateMaps={setMaps}
               dungeonProjects={dungeonProjects}
@@ -1340,6 +1372,7 @@ const App: React.FC = () => {
               <DungeonTestView 
                 onExit={() => setMode('edit')}
                 characters={characters}
+                enemies={enemies}
                 scenes={scenes}
                 dungeonProject={dungeonProjects.find(d => d.id === activeDungeonBuildId) || undefined}
                 onSaveProject={(patch) => {
@@ -1363,10 +1396,12 @@ const App: React.FC = () => {
               <DungeonTestView
                 onExit={() => setMode('rpg')}
                 characters={characters}
+                enemies={enemies}
                 scenes={scenes}
                 dungeonProject={dungeonProjects.find(d => d.id === playingDungeonId) || undefined}
                 playMode
                 partyCharacterIds={activeDungeonPartyIds}
+                partyFormation={activeDungeonFormation}
                 enemyState={rpgState.dungeonEnemyState || {}}
                 onEnemyStateChange={(patch) => {
                   // Persist kraft / defeated per `${dungeonId}:${placementId}` (section 12)

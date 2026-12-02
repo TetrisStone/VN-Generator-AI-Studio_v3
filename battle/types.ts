@@ -1,11 +1,14 @@
-// Battle system — stage 1 data model (pure, no React / Three.js)
+// Battle system v2 — pure data model (no React / Three.js)
+import type { AttackRange, HeroCombatClass } from '../types';
 
 export type Side = 'hero' | 'enemy';
 export type CombatantStatus = 'active' | 'dizzy' | 'defeated';
-export type StandardActionId = 'normal_hit' | 'heavy_hit' | 'block';
-export type ActionId = StandardActionId | 'ability';
+export type StandardActionId = 'normal_hit' | 'heavy_hit' | 'block' | 'move';
+export type SparkActionId = 'spark_heal' | 'spark_drain';
+export type ActionId = StandardActionId | 'ability' | SparkActionId;
 export type Outcome = 'ongoing' | 'victory' | 'defeat';
-export type SparkMode = 'heal' | 'drain';
+export type SparkDrainShape = 'single' | 'row2' | 'row3' | 'cross';
+export type DizzyReason = 'hp' | 'kraft' | 'hard_hit';
 
 /** Resolved, complete stats of one combatant */
 export interface ResolvedStats {
@@ -13,9 +16,13 @@ export interface ResolvedStats {
   atk: number;
   def: number;
   ini: number;
+  attackRange: AttackRange;
+  critChance: number; // 0..1
   maxKraft: number; // 0 for heroes / Spark
   kraftResist: number; // 0..1
   abilityId?: string;
+  combatClass?: HeroCombatClass;
+  strategist?: boolean;
 }
 
 /** Grid position in the arena: row 0 = front (shared edge), lane 0..2 */
@@ -34,21 +41,24 @@ export interface Combatant {
   kraft: number;
   status: CombatantStatus;
   pos: GridPos;
-  /** Incoming damage factor from block/guard (1 = none). Expires at own turn start */
+  /** Incoming damage factor from own block (1 = none). Expires at own turn start */
   damageFactor: number;
+  /** Active Shieldwall target id: intercepts the next attack on this ally, then expires */
+  guardingTargetId: string | null;
   /** Additive ATK bonus (0.3 = +30 %). Expires at the end of the own turn */
   atkBuff: number;
-  /** Monotonic order stamp when the combatant started to be dizzy (heroes) */
+  /** Monotonic order stamp when the combatant started to be dizzy */
   dizzySince: number | null;
-  /** Spark heal pulses received while dizzy */
+  /** Spark heal recovery progress (0..100) while dizzy */
   recovery: number;
   /** No-duplicate rule: action ids used in the current turn */
   usedActions: ActionId[];
   /** Enemy AI only: turns until the ability may be used again */
   abilityCooldown: number;
-  /** Back reference to the dungeon placement (enemies) / character */
+  /** Back reference to the dungeon placement (enemies) / character / enemy template */
   placementId?: string;
   characterId?: string;
+  enemyTemplateId?: string;
 }
 
 export interface BattleState {
@@ -58,9 +68,14 @@ export interface BattleState {
   /** Side that acts first in each round */
   initiative: Side;
   ap: number;
+  /** AP carried over from the previous player turn by an active Strategist */
+  carryoverAp: number;
+  /** Spark may take exactly 1 free (0 AP) action per player turn */
+  sparkActionUsed: boolean;
+  /** Tile pattern used by Spark's kraft drain (future upgrade path) */
+  sparkDrainShape: SparkDrainShape;
   combatants: Combatant[];
   outcome: Outcome;
-  sparkMode: SparkMode | null;
   /** Seeded RNG state (mulberry32) */
   rngState: number;
   /** Counter used for dizzySince stamps */
@@ -70,24 +85,29 @@ export interface BattleState {
 export interface BattleAction {
   actorId: string;
   actionId: ActionId;
-  /** Single target id (ignored for self / area targets) */
+  /** Single target id (ignored for self / area / move targets) */
   targetId?: string;
+  /** Destination tile on own 3x3 grid (required for actionId === 'move') */
+  targetPos?: GridPos;
 }
 
 export type BattleEvent =
   | { type: 'turn_start'; side: Side; round: number }
   | { type: 'turn_end'; side: Side }
-  | { type: 'spark_phase'; mode: SparkMode }
-  | { type: 'spark_heal'; targetId: string; recovery: number }
+  | { type: 'ap_carryover'; amount: number }
+  | { type: 'move'; actorId: string; from: GridPos; to: GridPos; swappedId?: string }
+  | { type: 'guard_set'; guardianId: string; targetId: string; chance: number }
+  | { type: 'intercept'; guardianId: string; protectedId: string; attackerId: string; success: boolean; chance: number }
+  | { type: 'spark_heal'; targetId: string; recovery: number; delta: number; maxRecovery: number }
   | { type: 'revive'; id: string; hp: number }
   | { type: 'kraft'; targetId: string; amount: number; kraft: number }
   | { type: 'action'; actorId: string; actionId: ActionId; abilityId?: string; targetIds: string[]; animation: string }
-  | { type: 'damage'; targetId: string; sourceId: string; amount: number; hp: number; blocked: boolean }
+  | { type: 'damage'; targetId: string; sourceId: string; amount: number; hp: number; blocked: boolean; crit?: boolean; covered?: boolean; distance?: number }
   | { type: 'coup_de_grace'; targetId: string; sourceId: string }
   | { type: 'heal'; targetId: string; amount: number; hp: number }
   | { type: 'block'; targetId: string; factor: number }
   | { type: 'buff'; targetId: string; percent: number }
-  | { type: 'dizzy'; id: string }
+  | { type: 'dizzy'; id: string; reason: DizzyReason }
   | { type: 'defeated'; id: string }
   | { type: 'ap'; ap: number }
   | { type: 'outcome'; outcome: Outcome };
@@ -109,4 +129,5 @@ export interface CombatantInit {
   kraft?: number;
   placementId?: string;
   characterId?: string;
+  enemyTemplateId?: string;
 }

@@ -354,6 +354,8 @@ export const RPGWorld: React.FC<RPGWorldProps> = ({
         dungeonEnemyState: initialState?.dungeonEnemyState || {},
         companions: initialState?.companions || {},
         defaultPartyIds: initialState?.defaultPartyIds || [],
+        partyFormation: initialState?.partyFormation || {},
+        formationLeaderTieBreak: initialState?.formationLeaderTieBreak,
     });
   };
 

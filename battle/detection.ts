@@ -50,16 +50,59 @@ export function bresenhamLine(a: Tile, b: Tile): Tile[] {
   return out;
 }
 
-export function hasLineOfSight(a: Tile, b: Tile, walkable: WalkableFn): boolean {
-  return bresenhamLine(a, b).every(t => walkable(t.col, t.row));
+import { edgeKey } from '../utils/dungeonPathfinding';
+
+function stepBlocked(a: Tile, b: Tile, walkable: WalkableFn, blockedEdges?: ReadonlySet<string>): boolean {
+  if (!walkable(b.col, b.row)) return true;
+  if (!blockedEdges || blockedEdges.size === 0) return false;
+  const dc = b.col - a.col;
+  const dr = b.row - a.row;
+  if (Math.abs(dc) + Math.abs(dr) === 1) {
+    return blockedEdges.has(edgeKey(a, b));
+  }
+  if (Math.abs(dc) === 1 && Math.abs(dr) === 1) {
+    // Diagonal Bresenham step: blocked if both orthogonal corner passages are blocked by walls/doors
+    const mid1 = { col: a.col + dc, row: a.row };
+    const mid2 = { col: a.col, row: a.row + dr };
+    const path1Clear = walkable(mid1.col, mid1.row) && !blockedEdges.has(edgeKey(a, mid1)) && !blockedEdges.has(edgeKey(mid1, b));
+    const path2Clear = walkable(mid2.col, mid2.row) && !blockedEdges.has(edgeKey(a, mid2)) && !blockedEdges.has(edgeKey(mid2, b));
+    return !path1Clear && !path2Clear;
+  }
+  return false;
 }
 
-export function heroesSeeEnemy(leader: Tile, leaderIni: number, enemy: Tile, walkable: WalkableFn): boolean {
-  return tileDist(leader, enemy) <= leaderIni && hasLineOfSight(leader, enemy, walkable);
+export function hasLineOfSight(
+  a: Tile,
+  b: Tile,
+  walkable: WalkableFn,
+  blockedEdges?: ReadonlySet<string>
+): boolean {
+  const line = bresenhamLine(a, b);
+  if (line.length === 0 || !walkable(line[0].col, line[0].row)) return false;
+  for (let i = 1; i < line.length; i++) {
+    if (stepBlocked(line[i - 1], line[i], walkable, blockedEdges)) return false;
+  }
+  return true;
+}
+
+export function heroesSeeEnemy(
+  leader: Tile,
+  leaderIni: number,
+  enemy: Tile,
+  walkable: WalkableFn,
+  blockedEdges?: ReadonlySet<string>
+): boolean {
+  return tileDist(leader, enemy) <= leaderIni && hasLineOfSight(leader, enemy, walkable, blockedEdges);
 }
 
 /** Distance is measured to the NEAREST party member (ambush from behind) */
-export function enemySeesHeroes(enemy: Tile, enemyIni: number, members: Tile[], walkable: WalkableFn): boolean {
+export function enemySeesHeroes(
+  enemy: Tile,
+  enemyIni: number,
+  members: Tile[],
+  walkable: WalkableFn,
+  blockedEdges?: ReadonlySet<string>
+): boolean {
   if (members.length === 0) return false;
   let nearest = members[0];
   let best = Infinity;
@@ -70,7 +113,7 @@ export function enemySeesHeroes(enemy: Tile, enemyIni: number, members: Tile[], 
       nearest = m;
     }
   }
-  return best <= enemyIni && hasLineOfSight(enemy, nearest, walkable);
+  return best <= enemyIni && hasLineOfSight(enemy, nearest, walkable, blockedEdges);
 }
 
 export interface EncounterInput {
@@ -81,6 +124,8 @@ export interface EncounterInput {
   /** Only enemies of the current section that are not defeated */
   enemies: EnemyCandidate[];
   walkable: WalkableFn;
+  /** Wall/door impassable tile edges in the current section */
+  blockedEdges?: ReadonlySet<string>;
 }
 
 export interface Encounter {
@@ -91,12 +136,12 @@ export interface Encounter {
 
 /** Section 2.2/2.3. Returns null when nobody sees anybody. */
 export function detectEncounter(input: EncounterInput): Encounter | null {
-  const { leader, leaderIni, members, enemies, walkable } = input;
+  const { leader, leaderIni, members, enemies, walkable, blockedEdges } = input;
   const seenByHeroes: EnemyCandidate[] = [];
   const seeingHeroes: EnemyCandidate[] = [];
   for (const e of enemies) {
-    if (heroesSeeEnemy(leader, leaderIni, e, walkable)) seenByHeroes.push(e);
-    if (enemySeesHeroes(e, e.ini, members, walkable)) seeingHeroes.push(e);
+    if (heroesSeeEnemy(leader, leaderIni, e, walkable, blockedEdges)) seenByHeroes.push(e);
+    if (enemySeesHeroes(e, e.ini, members, walkable, blockedEdges)) seeingHeroes.push(e);
   }
   if (seenByHeroes.length === 0 && seeingHeroes.length === 0) return null;
 
