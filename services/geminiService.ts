@@ -130,6 +130,204 @@ export async function fetchWithTimeout(
   }
 }
 
+export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+export const LEGACY_INVALID_OPENROUTER_MODEL = 'nous-hermes/llama-3.1-70b';
+
+export function isLocalEndpointUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1' || host === '[::1]';
+  } catch {
+    return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(\/|$)/i.test(trimmed);
+  }
+}
+
+export interface ResolvedOpenAiConfig {
+  baseUrl: string;
+  endpointUrl: string;
+  apiKey: string;
+  model: string;
+  isLocal: boolean;
+  isOpenRouter: boolean;
+  headers: Record<string, string>;
+}
+
+/**
+ * Normalizes OpenAI-compatible provider settings (OpenRouter, Groq, Requesty, LM Studio, etc.):
+ * - trims whitespace and trailing slashes, strips accidental "/chat/completions" suffix
+ * - strips accidental "Bearer " prefix from API keys
+ * - allows empty API keys for local endpoints (localhost / 127.0.0.1)
+ * - adds recommended HTTP-Referer / X-Title headers for OpenRouter
+ * - replaces the legacy invalid OpenRouter default model ID automatically
+ */
+export function resolveOpenAiConfig(worldInfo?: Pick<WorldInfo, 'openaiBaseUrl' | 'openaiApiKey' | 'openaiModel'>): ResolvedOpenAiConfig {
+  let baseUrl = (worldInfo?.openaiBaseUrl || '').trim() || DEFAULT_OPENROUTER_BASE_URL;
+  baseUrl = baseUrl.replace(/\/+$/, '');
+  baseUrl = baseUrl.replace(/\/chat\/completions$/i, '');
+
+  const isLocal = isLocalEndpointUrl(baseUrl);
+  const isOpenRouter = /openrouter\.ai/i.test(baseUrl);
+
+  const rawKey = (worldInfo?.openaiApiKey || '').trim();
+  const apiKey = rawKey.replace(/^bearer\s+/i, '').trim();
+
+  if (!apiKey && !isLocal) {
+    throw new Error("OpenAI/Router API-Key fehlt. Bitte konfiguriere deinen API-Key in den Model-Einstellungen im Editor.");
+  }
+
+  let model = (worldInfo?.openaiModel || '').trim();
+  if (isOpenRouter && model === LEGACY_INVALID_OPENROUTER_MODEL) {
+    model = DEFAULT_OPENROUTER_MODEL;
+  }
+  if (!model) {
+    if (isOpenRouter) {
+      model = DEFAULT_OPENROUTER_MODEL;
+    } else {
+      throw new Error("Model Name fehlt. Bitte trage in den Model-Einstellungen eine gültige Modell-ID ein.");
+    }
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  if (isOpenRouter) {
+    const referer = typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'http://localhost:3000';
+    headers['HTTP-Referer'] = referer;
+    headers['X-Title'] = 'VN Creator AI';
+  }
+
+  return {
+    baseUrl,
+    endpointUrl: `${baseUrl}/chat/completions`,
+    apiKey,
+    model,
+    isLocal,
+    isOpenRouter,
+    headers,
+  };
+}
+
+async function parseOpenAiError(res: Response, config: ResolvedOpenAiConfig): Promise<Error> {
+  const errData = await res.json().catch(() => ({}));
+  const errDetail = errData?.error?.message || errData?.message || res.statusText || `HTTP ${res.status}`;
+  if (res.status === 401) {
+    return new Error(`Ungültiger API-Key (401 Unauthorized): ${errDetail}. Bitte überprüfe deinen API-Key.`);
+  }
+  if (res.status === 402) {
+    return new Error(`Unzureichendes Guthaben / Limit (402 Payment Required): ${errDetail}. Tipp: Prüfe dein Guthaben oder wähle ein günstigeres / :free-Modell.`);
+  }
+  if (res.status === 403) {
+    return new Error(`Zugriff verweigert (403 Forbidden): ${errDetail}. Bitte überprüfe die Berechtigungen deines API-Keys.`);
+  }
+  if (res.status === 404) {
+    return new Error(`Modell oder Endpunkt nicht gefunden (404): ${errDetail}. Prüfe Model Name ("${config.model}") und Base URL ("${config.baseUrl}").`);
+  }
+  return new Error(`OpenAI/Router API-Fehler (${res.status}): ${errDetail}`);
+}
+
+/**
+ * Executes an OpenAI-compatible chat/completions call with timeout, helpful error
+ * messages, and automatic fallback without `response_format` when a provider/model
+ * rejects `response_format: { type: 'json_object' }` with HTTP 400/422.
+ */
+export async function callOpenAiChatCompletion(
+  config: ResolvedOpenAiConfig,
+  payload: Record<string, unknown>,
+  timeoutMs: number = CLOUD_TIMEOUT_MS,
+  fetchImpl: typeof fetch = fetch
+): Promise<any> {
+  const send = async (bodyObj: Record<string, unknown>) => {
+    try {
+      return await fetchWithTimeout(
+        config.endpointUrl,
+        {
+          method: 'POST',
+          headers: config.headers,
+          body: JSON.stringify(bodyObj),
+        },
+        timeoutMs,
+        fetchImpl
+      );
+    } catch (err: any) {
+      if (err instanceof TypeError || /failed to fetch/i.test(String(err?.message || ''))) {
+        throw new Error(
+          `Netzwerk- oder CORS-Fehler bei "${config.endpointUrl}". Prüfe Internetverbindung, Base URL und ob der Provider Browser-Aufrufe (CORS) erlaubt.`
+        );
+      }
+      throw err;
+    }
+  };
+
+  let res = await send(payload);
+
+  // Many OpenRouter models do not support response_format: { type: 'json_object' } and return 400/422.
+  // Retry once without response_format; extractJson() still parses JSON cleanly from plain text.
+  if (!res.ok && (res.status === 400 || res.status === 422) && 'response_format' in payload) {
+    console.warn(`[OpenAI/Router] HTTP ${res.status} with response_format on model "${config.model}". Retrying without response_format...`);
+    const { response_format: _dropped, ...fallbackPayload } = payload;
+    res = await send(fallbackPayload);
+  }
+
+  if (!res.ok) {
+    throw await parseOpenAiError(res, config);
+  }
+
+  return res.json();
+}
+
+export interface OpenAiConnectionTestResult {
+  ok: boolean;
+  model?: string;
+  endpoint?: string;
+  latencyMs?: number;
+  replyPreview?: string;
+  error?: string;
+}
+
+export async function testOpenAiConnection(
+  worldInfo?: Pick<WorldInfo, 'openaiBaseUrl' | 'openaiApiKey' | 'openaiModel'>,
+  fetchImpl: typeof fetch = fetch
+): Promise<OpenAiConnectionTestResult> {
+  const startedAt = Date.now();
+  try {
+    const config = resolveOpenAiConfig(worldInfo);
+    const data = await callOpenAiChatCompletion(
+      config,
+      {
+        model: config.model,
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 16,
+        temperature: 0,
+      },
+      15_000,
+      fetchImpl
+    );
+    const content = String(data?.choices?.[0]?.message?.content || '').trim();
+    return {
+      ok: true,
+      model: data?.model || config.model,
+      endpoint: config.endpointUrl,
+      latencyMs: Date.now() - startedAt,
+      replyPreview: content.slice(0, 60) || '(leere Antwort)',
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err?.message || String(err),
+    };
+  }
+}
+
 /**
  * Returns only the StoryLogEntry records that a specific NPC actually witnessed.
  * - New entries: exact match via `presentCharacterIds`.
@@ -569,46 +767,24 @@ async function callLLM(
 
     const fetchResponse = async (currentPrompt: string) => {
         if (isOpenai) {
-            const baseUrl = (worldInfo?.openaiBaseUrl || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
-            const apiKey = worldInfo?.openaiApiKey?.trim() || '';
-            const model = worldInfo?.openaiModel?.trim() || 'nous-hermes/llama-3.1-70b';
-
-            if (!apiKey) {
-                throw new Error("OpenAI/Router API-Key fehlt. Bitte konfiguriere deinen API-Key in den Model-Einstellungen im Editor.");
-            }
-
+            const config = resolveOpenAiConfig(worldInfo);
             const promptWithSchema = currentPrompt + '\n\nCRITICAL: You must output strictly valid JSON matching this schema:\n' + JSON.stringify(schema, null, 2);
 
-            const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${apiKey}`
-                },
-                body: JSON.stringify({
-                    model: model,
+            const data = await callOpenAiChatCompletion(
+                config,
+                {
+                    model: config.model,
                     messages: [
                         { role: 'system', content: 'You are a helpful assistant. Respond strictly in JSON format.' },
                         { role: 'user', content: promptWithSchema }
                     ],
                     response_format: { type: 'json_object' },
-                    temperature: 0.8
-                })
-            }, CLOUD_TIMEOUT_MS);
+                    temperature: 0.8,
+                    max_tokens: 2048
+                },
+                CLOUD_TIMEOUT_MS
+            );
 
-            if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                const errDetail = errData.error?.message || errData.message || res.statusText;
-                if (res.status === 401) {
-                    throw new Error(`Ungültiger API-Key (401 Unauthorized): ${errDetail}. Bitte überprüfe deinen OpenAI/Router API-Key.`);
-                }
-                if (res.status === 403) {
-                    throw new Error(`Zugriff verweigert (403 Forbidden): ${errDetail}. Bitte überprüfe die Berechtigungen deines API-Keys.`);
-                }
-                throw new Error(`OpenAI/Router API-Fehler (${res.status}): ${errDetail}`);
-            }
-
-            const data = await res.json();
             const choice = data.choices?.[0];
             const content = choice?.message?.content || "";
 
@@ -1141,27 +1317,19 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
     const isOllama = worldInfo?.llmProvider === 'ollama';
     const isOpenai = worldInfo?.llmProvider === 'openai';
     if (isOpenai) {
-        const baseUrl = (worldInfo?.openaiBaseUrl || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
-        const apiKey = worldInfo?.openaiApiKey?.trim() || '';
-        const model = worldInfo?.openaiModel?.trim() || 'nous-hermes/llama-3.1-70b';
-        if (!apiKey) return "";
-
-        const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                model: model,
+        const config = resolveOpenAiConfig(worldInfo);
+        const data = await callOpenAiChatCompletion(
+            config,
+            {
+                model: config.model,
                 messages: [
                     { role: 'user', content: prompt }
                 ],
-                temperature: 0.8
-            })
-        }, CLOUD_TIMEOUT_MS);
-        if (!res.ok) throw new Error("OpenAI API Error");
-        const data = await res.json();
+                temperature: 0.8,
+                max_tokens: 512
+            },
+            CLOUD_TIMEOUT_MS
+        );
         return (data.choices?.[0]?.message?.content || "").trim();
     } else if (isOllama) {
         const url = (worldInfo?.ollamaUrl || 'http://localhost:11434').replace(/\/$/, '');

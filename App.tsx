@@ -67,7 +67,7 @@ const DEFAULT_WORLD: WorldInfo = {
     ollamaRepeatPenalty: 1.05,
     openaiApiKey: '',
     openaiBaseUrl: 'https://openrouter.ai/api/v1',
-    openaiModel: 'nous-hermes/llama-3.1-70b',
+    openaiModel: '',
     comfyUrl: 'http://127.0.0.1:8188',
     comfyEnabled: false,
     comfyWorkflow: ''

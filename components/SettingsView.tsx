@@ -1,7 +1,14 @@
 import React, { useState } from 'react';
-import { Save, Download, Upload, Check, Cpu, Sparkles, Globe, Volume2, ArrowLeft } from 'lucide-react';
+import { Save, Download, Upload, Check, Cpu, Sparkles, Globe, Volume2, ArrowLeft, Loader2, CheckCircle2, AlertCircle, Plug } from 'lucide-react';
 import { WorldInfo } from '../types';
 import { getDefaultWorkflow } from '../services/comfyService';
+import {
+  DEFAULT_OPENROUTER_MODEL,
+  LEGACY_INVALID_OPENROUTER_MODEL,
+  OpenAiConnectionTestResult,
+  isLocalEndpointUrl,
+  testOpenAiConnection,
+} from '../services/geminiService';
 import { audioManager } from '../utils/audioManager';
 import { useI18n, Lang } from '../utils/i18n';
 import { OrnateFrame, FantasyButton, Panel, PageHeader } from './ui/Ornate';
@@ -27,6 +34,16 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
   const [quickSaveSuccess, setQuickSaveSuccess] = useState(false);
   const [bgmVol, setBgmVol] = useState(audioManager.bgmVolume);
   const [sfxVol, setSfxVol] = useState(audioManager.sfxVolume);
+  const [isTestingOpenAi, setIsTestingOpenAi] = useState(false);
+  const [openAiTestResult, setOpenAiTestResult] = useState<OpenAiConnectionTestResult | null>(null);
+
+  const handleTestOpenAiConnection = async () => {
+    setIsTestingOpenAi(true);
+    setOpenAiTestResult(null);
+    const result = await testOpenAiConnection(props.worldInfo);
+    setOpenAiTestResult(result);
+    setIsTestingOpenAi(false);
+  };
 
   const handleQuickSaveClick = async () => {
     await props.onQuickSave();
@@ -153,21 +170,34 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                 type="text"
                                 className="w-full bg-gray-800 border border-gray-700 rounded p-2 text-white h-[42px] focus:border-emerald-500 outline-none placeholder:text-gray-600 font-mono text-xs"
                                 value={props.worldInfo.openaiModel || ''}
-                                placeholder="e.g. nous-hermes/llama-3.1-70b"
-                                onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiModel: e.target.value })}
+                                placeholder={`z.B. ${DEFAULT_OPENROUTER_MODEL}, deepseek/deepseek-chat-v3-0324`}
+                                onChange={e => {
+                                    setOpenAiTestResult(null);
+                                    props.onUpdateWorldInfo({ ...props.worldInfo, openaiModel: e.target.value });
+                                }}
                             />
                         </div>
                     )}
-                    {props.worldInfo.llmProvider === 'openai' && (
+                    {props.worldInfo.llmProvider === 'openai' && (() => {
+                        const effectiveBaseUrl = props.worldInfo.openaiBaseUrl !== undefined
+                            ? props.worldInfo.openaiBaseUrl
+                            : 'https://openrouter.ai/api/v1';
+                        const isLocalUrl = isLocalEndpointUrl(effectiveBaseUrl);
+                        return (
                         <>
                             <div>
-                                <label className="text-xs font-bold text-gray-500 uppercase">API Key</label>
+                                <label className="text-xs font-bold text-gray-500 uppercase">
+                                    API Key {isLocalUrl && <span className="text-gray-500 font-normal normal-case">(optional lokal)</span>}
+                                </label>
                                 <input 
                                     type="password"
                                     className="w-full bg-gray-800 border border-gray-700 rounded p-2 text-white h-[42px] focus:border-emerald-500 outline-none placeholder:text-gray-600 font-mono text-xs"
                                     value={props.worldInfo.openaiApiKey || ''}
-                                    placeholder="sk-or-v1-..."
-                                    onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiApiKey: e.target.value })}
+                                    placeholder={isLocalUrl ? 'Optional für lokale Server' : 'sk-or-v1-...'}
+                                    onChange={e => {
+                                        setOpenAiTestResult(null);
+                                        props.onUpdateWorldInfo({ ...props.worldInfo, openaiApiKey: e.target.value });
+                                    }}
                                 />
                             </div>
                             <div>
@@ -175,16 +205,19 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                 <input 
                                     type="text"
                                     className="w-full bg-gray-800 border border-gray-700 rounded p-2 text-white h-[42px] focus:border-emerald-500 outline-none placeholder:text-gray-600 font-mono text-xs"
-                                    value={props.worldInfo.openaiBaseUrl !== undefined ? props.worldInfo.openaiBaseUrl : 'https://openrouter.ai/api/v1'}
+                                    value={effectiveBaseUrl}
                                     placeholder="https://openrouter.ai/api/v1"
-                                    onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiBaseUrl: e.target.value })}
+                                    onChange={e => {
+                                        setOpenAiTestResult(null);
+                                        props.onUpdateWorldInfo({ ...props.worldInfo, openaiBaseUrl: e.target.value });
+                                    }}
                                 />
                             </div>
                             <div className="sm:col-span-2 space-y-2">
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-400">
                                     <span>Schnellwahl Base URL:</span>
                                     {[
-                                        { name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', defaultModel: 'nous-hermes/llama-3.1-70b' },
+                                        { name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', defaultModel: DEFAULT_OPENROUTER_MODEL },
                                         { name: 'Requesty', url: 'https://router.requesty.ai/v1', defaultModel: '' },
                                         { name: 'Groq', url: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
                                         { name: 'Local (LM Studio / Ollama)', url: 'http://localhost:1234/v1', defaultModel: '' }
@@ -193,14 +226,17 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                             key={p.name}
                                             type="button"
                                             onClick={() => {
+                                                setOpenAiTestResult(null);
+                                                const currentModel = (props.worldInfo.openaiModel || '').trim();
+                                                const shouldReplaceModel = !currentModel || currentModel === LEGACY_INVALID_OPENROUTER_MODEL;
                                                 props.onUpdateWorldInfo({
                                                     ...props.worldInfo,
                                                     openaiBaseUrl: p.url,
-                                                    openaiModel: props.worldInfo.openaiModel || p.defaultModel
+                                                    openaiModel: shouldReplaceModel ? p.defaultModel : currentModel
                                                 });
                                             }}
                                             className={`px-2 py-0.5 rounded border transition-colors ${
-                                                (props.worldInfo.openaiBaseUrl || 'https://openrouter.ai/api/v1') === p.url
+                                                (effectiveBaseUrl.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '') === p.url
                                                     ? 'bg-emerald-600 text-white border-emerald-500 font-medium'
                                                     : 'bg-gray-800/90 hover:bg-gray-700 text-gray-300 border-gray-700'
                                             }`}
@@ -209,18 +245,60 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                         </button>
                                     ))}
                                 </div>
-                                <p className="text-[11px] text-gray-400 bg-gray-950 p-2.5 rounded border border-gray-800">
-                                    Kompatibel mit OpenRouter, Requesty, NVIDIA NIM, Groq, LM Studio oder jedem OpenAI-kompatiblen API-Endpunkt.
-                                </p>
+                                <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-950 p-2.5 rounded border border-gray-800">
+                                    <p className="text-[11px] text-gray-400">
+                                        Kompatibel mit OpenRouter, Requesty, Groq, LM Studio oder jedem OpenAI-kompatiblen API-Endpunkt.
+                                    </p>
+                                    <button
+                                        type="button"
+                                        onClick={handleTestOpenAiConnection}
+                                        disabled={isTestingOpenAi}
+                                        className="px-3 py-1.5 rounded bg-emerald-700/80 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 border border-emerald-500/50 transition-colors cursor-pointer flex-shrink-0"
+                                    >
+                                        {isTestingOpenAi ? <Loader2 size={13} className="animate-spin" /> : <Plug size={13} />}
+                                        {isTestingOpenAi ? 'Teste Verbindung...' : 'Verbindung testen'}
+                                    </button>
+                                </div>
+                                {openAiTestResult && (
+                                    <div className={`text-xs p-2.5 rounded border flex items-start gap-2 ${
+                                        openAiTestResult.ok
+                                            ? 'bg-emerald-950/50 border-emerald-600/60 text-emerald-200'
+                                            : 'bg-rose-950/50 border-rose-600/60 text-rose-200'
+                                    }`}>
+                                        {openAiTestResult.ok
+                                            ? <CheckCircle2 size={15} className="text-emerald-400 flex-shrink-0 mt-0.5" />
+                                            : <AlertCircle size={15} className="text-rose-400 flex-shrink-0 mt-0.5" />}
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                            {openAiTestResult.ok ? (
+                                                <>
+                                                    <div className="font-semibold">
+                                                        Verbindung erfolgreich ({openAiTestResult.latencyMs} ms)
+                                                    </div>
+                                                    <div className="text-[11px] text-emerald-300/80 font-mono truncate">
+                                                        Modell: {openAiTestResult.model} • Antwort: „{openAiTestResult.replyPreview}“
+                                                    </div>
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <div className="font-semibold">Verbindung fehlgeschlagen</div>
+                                                    <div className="text-[11px] text-rose-200/90 break-words">
+                                                        {openAiTestResult.error}
+                                                    </div>
+                                                </>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
-                            {!props.worldInfo.openaiApiKey?.trim() && (
+                            {!isLocalUrl && !props.worldInfo.openaiApiKey?.trim() && (
                                 <div className="sm:col-span-2 text-[11px] text-amber-400 bg-amber-950/40 border border-amber-800/50 p-2.5 rounded flex items-center gap-2">
                                     <span>⚠️</span>
                                     <span>Hinweis: Bitte trage einen gültigen API-Key ein, um diesen Provider für LLM-Aufrufe zu nutzen.</span>
                                 </div>
                             )}
                         </>
-                    )}
+                        );
+                    })()}
                     {props.worldInfo.llmProvider === 'ollama' && (
                         <div className="sm:col-span-2">
                             <label className="text-xs font-bold text-gray-500 uppercase">Model</label>
