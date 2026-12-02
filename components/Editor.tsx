@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { EditorTab, ProjectMeta, Character, CharacterImportance, CharacterAlignment, Scene, WorldMap, WorldInfo, BattleStats, Chapter, SceneEffect, MapSpot, WorldLocation, Faction, RelationshipTrigger, RelationshipThreshold, StoryLogEntry, AssetItem, DungeonProject, DungeonSection, DungeonBaseGLB, DungeonChunkLibraryEntry, DungeonChunkPlacement, DungeonNpcLibraryEntry, DungeonNpcPlacement, DungeonChunkType, DungeonNpcKind } from '../types';
+import { EditorTab, ProjectMeta, Character, CharacterImportance, CharacterAlignment, PlayerFieldRole, CompanionEffectAction, Scene, WorldMap, WorldInfo, BattleStats, Chapter, SceneEffect, MapSpot, WorldLocation, Faction, RelationshipTrigger, RelationshipThreshold, StoryLogEntry, AssetItem, DungeonProject, DungeonSection, DungeonBaseGLB, DungeonChunkLibraryEntry, DungeonChunkPlacement, DungeonNpcLibraryEntry, DungeonNpcPlacement, DungeonChunkType, DungeonNpcKind } from '../types';
 import { Button } from './ui/Button';
 import { Sidebar } from './layout/Sidebar';
 import { HomeView, ProjectSummary } from './HomeView';
@@ -8,6 +8,7 @@ import { PageHeader, EmptyState, OrnateFrame } from './ui/Ornate';
 import { useI18n } from '../utils/i18n';
 import { ABILITIES } from '../battle/abilities';
 import { DEFAULT_ENEMY_STATS, DEFAULT_HERO_STATS, DEFAULT_SPARK_STATS } from '../battle/config';
+import { getPlayerFieldRole } from '../utils/companions';
 import { Trash, Sword, Scaling, Plus, Save, Play, Download, Upload, Monitor, Map as MapIcon, Users, Target, Book, Layout, MessageSquare, Unlock, Lock, Waypoints, Image as ImageIcon, XCircle, Terminal, MapPin, Heart, EyeOff, Video, Music, Sparkles, Loader2, ArrowLeft, Cpu, Check, FolderOpen, ChevronUp, ChevronDown, ExternalLink, X, Move, ChevronLeft, ChevronRight, Search, Compass, Boxes, Castle } from 'lucide-react';
 import { CHARACTER_GROUPS, getCharacterGroupKey, getCharacterGroup, CharacterGroupKey } from '../utils/characterUtils';
 import { generateAutoScene, generateLoreTeaser } from '../services/geminiService';
@@ -910,17 +911,67 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 </label>
 
                 {character.isPlayer && (
-                    <label className="flex items-start gap-2.5 pl-6 pt-2 border-t border-indigo-800/40 cursor-pointer">
+                    <div className="pl-6 pt-2 border-t border-indigo-800/40 space-y-3">
+                        <label className="flex items-start gap-2.5 cursor-pointer">
+                            <input
+                                type="checkbox"
+                                className="mt-0.5 accent-indigo-500"
+                                checked={!!character.showPlayerPortraitInScene}
+                                onChange={e => onChange({ showPlayerPortraitInScene: e.target.checked })}
+                            />
+                            <div className="text-xs">
+                                <div className="font-semibold text-gray-200">Portrait auf der Bühne in VN-Szenen anzeigen</div>
+                                <p className="text-[11px] text-gray-400 mt-0.5">
+                                    Aus = klassische Ich-Perspektive ohne eigenes Portrait. An = Portrait wird in VN-Szenen mit eingeblendet (sofern ein Bild hinterlegt ist).
+                                </p>
+                            </div>
+                        </label>
+
+                        <div className="pt-2 border-t border-indigo-800/30 space-y-1.5">
+                            <label className="text-[11px] font-bold text-indigo-300 uppercase block">
+                                Rolle im 3D-Dungeon &amp; Kampf (Feld-Charakter)
+                            </label>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                                {([
+                                    { value: 'none', label: 'Kein Feld-Charakter', desc: 'Alle 4 Plätze für Companions' },
+                                    { value: 'active', label: 'Aktiver Kämpfer', desc: 'Kämpft aktiv mit (1 von 4)' },
+                                    { value: 'passive', label: 'Passiver Begleiter', desc: 'Spark-Mechanik (1 von 4)' },
+                                ] as { value: PlayerFieldRole; label: string; desc: string }[]).map(opt => {
+                                    const currentRole = getPlayerFieldRole(character);
+                                    const active = currentRole === opt.value;
+                                    return (
+                                        <button
+                                            key={opt.value}
+                                            type="button"
+                                            onClick={() => onChange({ playerFieldRole: opt.value, isSpark: opt.value === 'passive' })}
+                                            className={`text-left p-2 rounded-lg border transition-colors cursor-pointer ${
+                                                active
+                                                    ? 'bg-indigo-600/30 border-indigo-400 text-white'
+                                                    : 'bg-gray-900/70 border-gray-700 text-gray-300 hover:border-gray-500'
+                                            }`}
+                                        >
+                                            <div className="text-xs font-semibold">{opt.label}</div>
+                                            <div className="text-[10px] text-gray-400 mt-0.5">{opt.desc}</div>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {!character.isPlayer && (
+                    <label className="flex items-start gap-2.5 pt-2 border-t border-gray-800 cursor-pointer">
                         <input
                             type="checkbox"
-                            className="mt-0.5 accent-indigo-500"
-                            checked={!!character.showPlayerPortraitInScene}
-                            onChange={e => onChange({ showPlayerPortraitInScene: e.target.checked })}
+                            className="mt-0.5 accent-emerald-500"
+                            checked={!!character.startsAsCompanion}
+                            onChange={e => onChange({ startsAsCompanion: e.target.checked })}
                         />
                         <div className="text-xs">
-                            <div className="font-semibold text-gray-200">Portrait auf der Bühne in VN-Szenen anzeigen</div>
+                            <div className="font-semibold text-emerald-300">🤝 Startet bereits als Companion in der Gruppe</div>
                             <p className="text-[11px] text-gray-400 mt-0.5">
-                                Aus = klassische Ich-Perspektive ohne eigenes Portrait. An = Portrait wird in VN-Szenen mit eingeblendet (sofern ein Bild hinterlegt ist).
+                                Ist ab Spielbeginn im Companion-Menü sichtbar &amp; für Dungeons auswählbar (sonst erst über einen Szenen-Effekt „Aufnehmen“).
                             </p>
                         </div>
                     </label>
@@ -1598,6 +1649,21 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
         onChange({ effects });
     };
 
+    const setCompanionEffect = (targetId: string, action: CompanionEffectAction | '', reason?: string) => {
+        const effects = (scene.effects ? [...scene.effects] : []).filter(
+            e => !(e.type === 'companion' && e.targetId === targetId)
+        );
+        if (action) {
+            effects.push({
+                type: 'companion',
+                targetId,
+                action,
+                ...(action === 'unavailable' && reason !== undefined ? { reason } : {}),
+            });
+        }
+        onChange({ effects });
+    };
+
     return (
         <div className="space-y-6 max-w-3xl vn-panel bg-gray-900/80 p-6">
             <div className="flex justify-between items-center">
@@ -1927,6 +1993,40 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
                                         <button onClick={() => toggleEffect('transition', m.id, 'unlock')} className={`p-1 rounded ${status === 'unlock' ? 'bg-emerald-600 text-white' : 'bg-gray-800 text-gray-500 hover:bg-gray-700'}`} title="Unlock"><Unlock size={12}/></button>
                                         <button onClick={() => toggleEffect('transition', m.id, 'lock')} className={`p-1 rounded ${status === 'lock' ? 'bg-red-600 text-white' : 'bg-gray-800 text-gray-500 hover:bg-gray-700'}`} title="Lock"><Lock size={12}/></button>
                                     </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                    <div className="space-y-2">
+                        <div className="text-xs font-bold text-gray-500 uppercase sticky top-0 bg-gray-800 py-1 z-10">Companions</div>
+                        {characters.filter(c => !c.isPlayer).map((c) => {
+                            const effect = scene.effects?.find(u => u.type === 'companion' && u.targetId === c.id);
+                            const action = (effect?.action as CompanionEffectAction | undefined) || '';
+                            return (
+                                <div key={c.id} className="bg-gray-900 p-2 rounded border border-gray-700 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-xs text-gray-200 font-medium truncate" title={c.name}>{c.name}</span>
+                                        <select
+                                            value={action}
+                                            onChange={e => setCompanionEffect(c.id, e.target.value as CompanionEffectAction | '', effect?.reason)}
+                                            className="bg-gray-800 border border-gray-600 rounded px-1.5 py-0.5 text-[11px] text-white outline-none focus:border-emerald-500"
+                                        >
+                                            <option value="">— keine Änderung —</option>
+                                            <option value="join">+ In Gruppe aufnehmen</option>
+                                            <option value="available">✓ Wieder verfügbar</option>
+                                            <option value="unavailable">⏸ Nicht verfügbar</option>
+                                            <option value="leave">✕ Verlässt Gruppe</option>
+                                        </select>
+                                    </div>
+                                    {action === 'unavailable' && (
+                                        <input
+                                            type="text"
+                                            value={effect?.reason || ''}
+                                            onChange={e => setCompanionEffect(c.id, 'unavailable', e.target.value)}
+                                            placeholder="Grund (z.B. Auf Mission im Norden)..."
+                                            className="w-full bg-gray-950 border border-gray-700 rounded px-2 py-1 text-[11px] text-amber-200 placeholder-gray-500 outline-none focus:border-amber-500"
+                                        />
+                                    )}
                                 </div>
                             );
                         })}
@@ -3288,7 +3388,65 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                             <span className="px-1.5 py-0.5 bg-gray-800 text-emerald-200 rounded-sm border border-gray-600">{d.sections.length} {t('dungeons.sections')}</span>
                                             <span className="px-1.5 py-0.5 bg-gray-800 text-emerald-200 rounded-sm border border-gray-600">{chunkCount} {t('dungeons.chunks')}</span>
                                             <span className="px-1.5 py-0.5 bg-gray-800 text-emerald-200 rounded-sm border border-gray-600">{figCount} {t('dungeons.figures')}</span>
+                                            {(d.requiredCharacterIds?.length ?? 0) > 0 && (
+                                                <span className="px-1.5 py-0.5 bg-indigo-950 text-indigo-200 rounded-sm border border-indigo-600/60">
+                                                    🔒 {d.requiredCharacterIds!.length} Pflicht
+                                                </span>
+                                            )}
                                         </div>
+
+                                        <details className="mb-3 bg-gray-950/70 rounded-lg border border-gray-800 p-2.5 text-xs">
+                                            <summary className="cursor-pointer font-semibold text-gray-300 flex items-center gap-1.5 select-none">
+                                                <Users size={13} className="text-emerald-400" /> Party &amp; Pflicht-Charaktere
+                                            </summary>
+                                            <div className="mt-2.5 space-y-2.5 pt-2 border-t border-gray-800">
+                                                <label className="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        className="accent-emerald-500"
+                                                        checked={d.allowPartySelection !== false}
+                                                        onChange={(e) => {
+                                                            updateDungeonProjects((props.dungeonProjects || []).map(x =>
+                                                                x.id === d.id ? { ...x, allowPartySelection: e.target.checked, updatedAt: Date.now() } : x
+                                                            ));
+                                                        }}
+                                                    />
+                                                    <span>Freie Party-Auswahl vor Dungeon-Eintritt erlauben</span>
+                                                </label>
+                                                <div>
+                                                    <div className="text-[10px] font-bold uppercase text-gray-500 mb-1.5">
+                                                        Fixe Pflicht-Charaktere (max. 4):
+                                                    </div>
+                                                    <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                                                        {props.characters.filter(c => !(c.isPlayer && getPlayerFieldRole(c) === 'none') && c.alignment !== 'boese').map(c => {
+                                                            const reqs = d.requiredCharacterIds || [];
+                                                            const checked = reqs.includes(c.id);
+                                                            const disabled = !checked && reqs.length >= 4;
+                                                            return (
+                                                                <label key={c.id} className={`flex items-center gap-2 text-[11px] px-1.5 py-1 rounded ${checked ? 'bg-indigo-950/60 text-indigo-200' : 'text-gray-300'} ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-gray-900'}`}>
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        className="accent-indigo-500"
+                                                                        checked={checked}
+                                                                        disabled={disabled}
+                                                                        onChange={(e) => {
+                                                                            const nextReqs = e.target.checked
+                                                                                ? [...reqs, c.id]
+                                                                                : reqs.filter(id => id !== c.id);
+                                                                            updateDungeonProjects((props.dungeonProjects || []).map(x =>
+                                                                                x.id === d.id ? { ...x, requiredCharacterIds: nextReqs, updatedAt: Date.now() } : x
+                                                                            ));
+                                                                        }}
+                                                                    />
+                                                                    <span className="truncate">{c.name}</span>
+                                                                    {c.isPlayer && <span className="text-[9px] text-indigo-300 ml-auto">(Spieler)</span>}
+                                                                </label>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </details>
 
                                         <div className="flex items-center gap-2">
                                             <Button

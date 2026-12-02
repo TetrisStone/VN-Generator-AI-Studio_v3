@@ -1,7 +1,7 @@
 
 import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { Character, RPGState, WorldMap, Scene, DungeonProject } from '../types';
-import { Save, LogOut, MapPin, Book } from 'lucide-react';
+import { Save, LogOut, MapPin, Book, Users } from 'lucide-react';
 import { getAssetUrl, releaseAssetUrl } from '../utils/assetStore';
 
 // Default Icon (Speech Bubble)
@@ -18,6 +18,8 @@ interface RPGWorldProps {
   onSave: (state: RPGState) => void;
   onExit: () => void;
   onOpenJournal: () => void; // New Prop
+  onOpenCompanions?: () => void;
+  partyCount?: number;
 }
 
 export const RPGWorld: React.FC<RPGWorldProps> = ({ 
@@ -30,7 +32,9 @@ export const RPGWorld: React.FC<RPGWorldProps> = ({
   initialState, 
   onSave,
   onExit,
-  onOpenJournal
+  onOpenJournal,
+  onOpenCompanions,
+  partyCount,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   
@@ -339,14 +343,17 @@ export const RPGWorld: React.FC<RPGWorldProps> = ({
   }, [mapConfig, characters, scenes, dungeons, hoveredSpotId, spritesLoaded, visibleSpots, bgDataUrl]);
 
   const handleManualSave = () => {
-    onSave({ 
+    onSave({
+        ...initialState,
         currentMapId: mapConfig.id,
         completedSceneIds: initialState?.completedSceneIds || [],
         unlockedIds: initialState?.unlockedIds || [],
         hiddenIds: initialState?.hiddenIds || [],
         ongoingScenes: initialState?.ongoingScenes || {},
         storyLog: initialState?.storyLog || [],
-        dungeonEnemyState: initialState?.dungeonEnemyState || {}
+        dungeonEnemyState: initialState?.dungeonEnemyState || {},
+        companions: initialState?.companions || {},
+        defaultPartyIds: initialState?.defaultPartyIds || [],
     });
   };
 
@@ -377,6 +384,20 @@ export const RPGWorld: React.FC<RPGWorldProps> = ({
 
           {/* Controls */}
           <div className="absolute bottom-8 right-8 flex gap-3 z-10">
+             {onOpenCompanions && (
+               <button
+                 onClick={onOpenCompanions}
+                 className="relative bg-amber-700/90 p-3 rounded-full hover:bg-amber-600 text-white shadow-lg transition transform hover:scale-105 border border-amber-400/40"
+                 title="Companions & Party"
+               >
+                 <Users size={24} />
+                 {typeof partyCount === 'number' && partyCount > 0 && (
+                   <span className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-gray-950 border border-amber-400 text-[10px] font-bold text-amber-200 flex items-center justify-center">
+                     {partyCount}
+                   </span>
+                 )}
+               </button>
+             )}
              <button onClick={onOpenJournal} className="bg-emerald-700 p-3 rounded-full hover:bg-emerald-600 text-white shadow-lg transition transform hover:scale-105 border border-emerald-500/30" title="Open Journal"><Book size={24} /></button>
              <button onClick={handleManualSave} className="bg-emerald-600 p-3 rounded-full hover:bg-emerald-500 text-white shadow-lg transition transform hover:scale-105" title="Save Game"><Save size={24} /></button>
              <button onClick={onExit} className="bg-gray-800 p-3 rounded-full hover:bg-red-900/80 text-white border border-gray-600 shadow-lg transition transform hover:scale-105" title="Exit to Editor"><LogOut size={24} /></button>

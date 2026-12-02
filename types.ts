@@ -4,10 +4,14 @@ export interface SceneCharacterConfig {
   roleInScene?: string;
 }
 
+export type CompanionEffectAction = 'join' | 'leave' | 'unavailable' | 'available';
+
 export interface SceneEffect {
-  type: 'scene' | 'transition';
+  type: 'scene' | 'transition' | 'companion';
   targetId: string;
-  action: 'unlock' | 'lock';
+  action: 'unlock' | 'lock' | CompanionEffectAction;
+  /** Optional story reason shown in Companion menu when action === 'unavailable' */
+  reason?: string;
 }
 
 export interface RelationshipTrigger {
@@ -87,6 +91,7 @@ export interface CharacterImagePrompts {
 
 export type CharacterImportance = 'main' | 'side';
 export type CharacterAlignment = 'gut' | 'boese' | 'neutral';
+export type PlayerFieldRole = 'none' | 'active' | 'passive';
 
 export interface Character {
   id: string;
@@ -104,6 +109,10 @@ export interface Character {
   isPlayer?: boolean;
   /** Optional: show the player character's portrait on stage during VN scenes */
   showPlayerPortraitInScene?: boolean;
+  /** Role of the player character in 3D dungeons & combat (none / active fighter / passive Spark support) */
+  playerFieldRole?: PlayerFieldRole;
+  /** If true, this companion starts recruited & available on New Game */
+  startsAsCompanion?: boolean;
   
   // Visuals
   rpgColor: string;
@@ -295,6 +304,14 @@ export interface StoryLogEntry {
     referencedCharacterIds?: string[];
 }
 
+export type CompanionAvailability = 'available' | 'unavailable';
+
+export interface CompanionStateEntry {
+    status: CompanionAvailability;
+    unavailableReason?: string;
+    joinedAt?: number;
+}
+
 export interface RPGState {
     currentMapId: string;
     currentChapterId?: string;
@@ -305,6 +322,10 @@ export interface RPGState {
     storyLog: StoryLogEntry[]; // New history field
     /** Persistent dungeon enemy state, key `${dungeonId}:${placementId}` */
     dungeonEnemyState?: Record<string, { kraft?: number; defeated?: boolean }>;
+    /** Recruited companions & whether they are currently available in the story */
+    companions?: Record<string, CompanionStateEntry>;
+    /** Ordered default party member IDs (max 4; slot 0 is the 3D dungeon leader) */
+    defaultPartyIds?: string[];
 }
 
 export interface GameState {
@@ -458,6 +479,10 @@ export interface DungeonProject {
   placedChunks: DungeonChunkPlacement[];
   npcLibrary: DungeonNpcLibraryEntry[];
   placedNpcs: DungeonNpcPlacement[];
+  /** Fixed / mandatory character IDs for this dungeon */
+  requiredCharacterIds?: string[];
+  /** Whether the player can pick/reorder companions before entering (default: true) */
+  allowPartySelection?: boolean;
   createdAt: number;
   updatedAt: number;
 }

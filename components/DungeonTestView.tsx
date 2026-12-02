@@ -12,12 +12,13 @@ import { getItem, setItem as setKeyvalItem } from '../utils/db';
 import { Party } from './battle/figures';
 import { Model3dAnimationModal, type AnimationConfigPatch } from './battle/CharacterModel3dAnimations';
 import { BattleAnimator, autoMapClipNames, computeCharacterBounds, ensureUniqueMaterials, setBattleWeaponsVisible, stripRootMotion } from '../battle/animation';
-import { resolveLeaderModel } from '../battle/roster';
+import { buildPartyRoster, resolveLeaderModel } from '../battle/roster';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
 import { BattleOverlay } from './battle/BattleOverlay';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
+import { buildBlockedEdges, canStepBetween, findDungeonPath } from '../utils/dungeonPathfinding';
 
 interface DungeonTestViewProps {
   onExit: () => void;
@@ -28,6 +29,8 @@ interface DungeonTestViewProps {
   onSaveProject?: (patch: Partial<DungeonProject>) => void;
   /** Phase 3: play mode — no builder UI, walk & interact with E */
   playMode?: boolean;
+  /** Ordered party character IDs chosen before entering the dungeon (slot 0 = 3D leader) */
+  partyCharacterIds?: string[];
   /** Phase 3: fired when the player talks to a neutral figure bound to a scene */
   onSceneStart?: (sceneId: string) => void;
   /** Battle: persistent enemy state (RPGState.dungeonEnemyState) */
@@ -609,7 +612,7 @@ function createStylizedDoorCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
-export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], scenes = [], dungeonProject, onSaveProject, playMode, onSceneStart, enemyState, onEnemyStateChange }) => {
+export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], scenes = [], dungeonProject, onSaveProject, playMode, partyCharacterIds, onSceneStart, enemyState, onEnemyStateChange }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const charFileInputRef = useRef<HTMLInputElement>(null);
   const floorFileInputRef = useRef<HTMLInputElement>(null);
@@ -626,6 +629,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   useEffect(() => {
     charactersRef.current = characters;
   }, [characters]);
+  const partyCharacterIdsRef = useRef<string[] | undefined>(partyCharacterIds);
+  useEffect(() => {
+    partyCharacterIdsRef.current = partyCharacterIds;
+  }, [partyCharacterIds]);
 
   // ---- Battle system (stage 1): party chain + battle director -----------
   const partyRef = useRef<Party | null>(null);
@@ -1055,18 +1062,30 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Base chunk occupancy mirrors (scene handlers can't read React state directly)
   const baseWallFlagsRef = useRef<{ left: boolean; upper: boolean }>({ left: false, upper: false });
   const baseDoorFlagsRef = useRef<{ left: boolean; upper: boolean }>({ left: false, upper: false });
+  const blockedEdgesRef = useRef<Set<string>>(new Set());
+  const refreshBlockedEdges = useCallback((section?: string) => {
+    const sec = section ?? activeSectionRef.current;
+    blockedEdgesRef.current = buildBlockedEdges(
+      placedChunksRef.current,
+      sec,
+      baseWallFlagsRef.current,
+      baseDoorFlagsRef.current
+    );
+  }, []);
   useEffect(() => {
     baseWallFlagsRef.current = {
       left: customWallLoaded && showLeftWall,
       upper: customWallLoaded && showUpperWall
     };
-  }, [customWallLoaded, showLeftWall, showUpperWall]);
+    refreshBlockedEdges();
+  }, [customWallLoaded, showLeftWall, showUpperWall, refreshBlockedEdges]);
   useEffect(() => {
     baseDoorFlagsRef.current = {
       left: customDoorLoaded && showLeftDoor,
       upper: customDoorLoaded && showUpperDoor
     };
-  }, [customDoorLoaded, showLeftDoor, showUpperDoor]);
+    refreshBlockedEdges();
+  }, [customDoorLoaded, showLeftDoor, showUpperDoor, refreshBlockedEdges]);
 
 
   // Animation clips found in GLB
@@ -2720,63 +2739,56 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     }
   };
 
-  // Plan path with BFS across all walkable dungeon tiles (chunk-safe, avoids holes)
-  const planPath = (start: TileCoord, end: TileCoord): TileCoord[] => {
+  // Plan path with wall-aware weighted A* across all walkable dungeon tiles
+  const planPath = (start: TileCoord, end: TileCoord, initialDir?: { dx: number; dz: number } | null): TileCoord[] => {
+    refreshBlockedEdges();
     const walkable = walkableKeysRef.current;
-    const tileKey = (c: number, r: number) => `${c},${r}`;
-    const startKey = tileKey(start.col, start.row);
-    const endKey = tileKey(end.col, end.row);
-
-    if (startKey === endKey) return [];
-    if (!walkable.has(endKey)) return [];
-
-    const visited = new Set([startKey]);
-    const prevMap = new Map<string, string>();
-    const queue: TileCoord[] = [start];
-    let head = 0;
-    let found = false;
-
-    while (head < queue.length && !found) {
-      const cur = queue[head++];
-      for (const nxt of [
-        { col: cur.col + 1, row: cur.row },
-        { col: cur.col - 1, row: cur.row },
-        { col: cur.col, row: cur.row + 1 },
-        { col: cur.col, row: cur.row - 1 }
-      ]) {
-        const k = tileKey(nxt.col, nxt.row);
-        if (visited.has(k)) continue;
-        visited.add(k);
-        prevMap.set(k, tileKey(cur.col, cur.row));
-        if (k === endKey) { found = true; break; }
-        if (walkable.has(k)) queue.push(nxt);
+    const sec = activeSectionRef.current;
+    const occupied = new Set<string>();
+    for (const npc of placedNpcsRef.current) {
+      if ((npc.sectionId ?? 'root') !== sec) continue;
+      // Avoid walking straight through stationary neutral NPCs (enemies trigger combat on sight/contact)
+      if (npc.kind === 'npc') {
+        occupied.add(`${npc.col},${npc.row}`);
       }
     }
-
-    if (!visited.has(endKey)) return [];
-
-    const path: TileCoord[] = [];
-    let k = endKey;
-    while (k !== startKey) {
-      const [c, r] = k.split(',').map(Number);
-      path.push({ col: c, row: r });
-      k = prevMap.get(k)!;
-    }
-    path.reverse();
-    return path;
+    return findDungeonPath(start, end, walkable, blockedEdgesRef.current, {
+      occupied,
+      initialDir: initialDir ?? null,
+    });
   };
 
-  // Handle Tile Click: BFS path over the whole dungeon, run anim, step-by-step movement
+  // Handle Tile Click: wall-aware A* path over the dungeon, seamless mid-walk rerouting & immediate party sync
   const handleTileClick = useCallback((targetCol: number, targetRow: number) => {
     // Any new tile walk drops a pending door traversal
     pendingPortalTileRef.current = null;
     const current = currentTileRef.current;
-    if (current.col === targetCol && current.row === targetRow) {
-      return;
-    }
+    const isInFlight = !!targetWorldPosRef.current && moveQueueRef.current.length > 0;
+    const inFlightStep = isInFlight ? moveQueueRef.current[0] : null;
 
     if (!walkableKeysRef.current.has(`${targetCol},${targetRow}`)) {
       playTactileSfx('hover');
+      return;
+    }
+
+    // If the leader is already mid-step toward `inFlightStep`, continue smoothly from
+    // `inFlightStep` instead of snapping/jerking backward to `current`.
+    if (inFlightStep) {
+      if (inFlightStep.col === targetCol && inFlightStep.row === targetRow) {
+        moveQueueRef.current = [inFlightStep];
+        return;
+      }
+      const dir = { dx: inFlightStep.col - current.col, dz: inFlightStep.row - current.row };
+      const continuation = planPath(inFlightStep, { col: targetCol, row: targetRow }, dir);
+      if (continuation.length === 0) {
+        playTactileSfx('hover');
+        return;
+      }
+      moveQueueRef.current = [inFlightStep, ...continuation];
+      return;
+    }
+
+    if (current.col === targetCol && current.row === targetRow) {
       return;
     }
 
@@ -2801,6 +2813,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     updateMovementAnimation(true);
 
     targetWorldPosRef.current = getTileWorldPos(firstStep.col, firstStep.row);
+    // Start all party followers in the exact same frame as the leader
+    partyRef.current?.onLeaderDepart(current, firstStep);
   }, [playTactileSfx, updateMovementAnimation, getTileWorldPos]);
 
   // -----------------------------------------------------------------------
@@ -2811,10 +2825,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // arrival the paired section is entered (movement engine calls doorArrivalRef)
   const beginDoorWalk = useCallback((door: PlacedChunkInstance): boolean => {
     const tile = doorApproachTile(door);
-    const queueBefore = moveQueueRef.current.length;
+    const cur = currentTileRef.current;
+    const isMoving = !!targetWorldPosRef.current && moveQueueRef.current.length > 0;
+    if (!isMoving && cur.col === tile.col && cur.row === tile.row) {
+      pendingPortalTileRef.current = null;
+      playTactileSfx('click');
+      doorArrivalRef.current(door.id);
+      return true;
+    }
     handleTileClickRef.current(tile.col, tile.row);
-    if (moveQueueRef.current.length === queueBefore) {
-      // No path found (e.g. missing floor) — the walk was not possible
+    const last = moveQueueRef.current[moveQueueRef.current.length - 1];
+    if (!last || last.col !== tile.col || last.row !== tile.row) {
+      // No path found (e.g. missing floor or blocked by wall) — the walk was not possible
       pendingPortalTileRef.current = null;
       return false;
     }
@@ -3064,6 +3086,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         const storedGLB = await loadDungeonData<StoredGLBConfig>(STORAGE_KEY_CHAR_GLB, 'baseCharacter');
         const resolved = resolveLeaderModel(charactersRef.current, storedGLB as DungeonBaseGLB | null, {
           playMode: playModeRef.current,
+          partyCharacterIds: partyCharacterIdsRef.current,
         });
         if (resolved) {
           let activeModel = resolved;
@@ -3319,6 +3342,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
       // From here on every edit flows into the project save-back
       restoredInitRef.current = true;
+      // Ensure wall/door edges are current even if only base walls/doors exist
+      refreshBlockedEdges('root');
       // Party chain stands next to the leader once the floor exists
       partyRef.current?.resetAround(currentTileRef.current);
       // Play mode: any figure standing next to the spawn tile is interactable
@@ -3434,6 +3459,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       if (keys.size === 0) keys.add('0,0');
 
       walkableKeysRef.current = keys;
+      refreshBlockedEdges(section);
 
       const tSize = BLENDER_TILE_SIZE;
       const sY = baseActive ? (0.25 + floorOffsetYRef.current) : 0.05;
@@ -4562,6 +4588,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               targetFacingAngleRef.current = angle;
               setFacingDir(dir);
               targetWorldPosRef.current = getTileWorldPosRef.current(upcoming.col, upcoming.row);
+              partyRef.current?.onLeaderDepart(nextStep, upcoming);
             } else {
               targetWorldPosRef.current = null;
               setAnimState('IDLE');
@@ -4607,14 +4634,25 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     if (playModeRef.current) {
       const surfaceY = () => getTileWorldPosRef.current(0, 0).y;
       const isWalkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
+      const canStep = (a: { col: number; row: number }, b: { col: number; row: number }) =>
+        canStepBetween(a, b, walkableKeysRef.current, blockedEdgesRef.current);
       const baseChar = dungeonProjectRef.current?.baseCharacter ?? baseDataCharRef.current;
+      const explicitPartyIds = partyCharacterIdsRef.current;
+      const prebuiltRoster = explicitPartyIds && explicitPartyIds.length > 0
+        ? buildPartyRoster(charactersRef.current, explicitPartyIds)
+        : undefined;
       const party = new Party(
         scene,
         charactersRef.current,
         (c, r) => getTileWorldPosRef.current(c, r),
         isWalkable,
         surfaceY,
-        { leaderCharacterId: baseChar?.characterId, leaderFileName: baseChar?.fileName }
+        {
+          leaderCharacterId: baseChar?.characterId,
+          leaderFileName: baseChar?.fileName,
+          canStep,
+          prebuiltRoster,
+        }
       );
       partyRef.current = party;
       party.resetAround(currentTileRef.current);

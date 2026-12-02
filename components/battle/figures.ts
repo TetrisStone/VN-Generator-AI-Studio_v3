@@ -150,6 +150,9 @@ export class Party {
   private disposed = false;
   /** Running steps are finished quickly (battle start, ≤ 150 ms) */
   private rush = false;
+  /** Prevents double-advancing followers when both onLeaderDepart and onLeaderArrive fire for the same step */
+  private lastDepartKey: string | null = null;
+  private canStepFn: (from: Tile, to: Tile) => boolean;
 
   constructor(
     private scene: THREE.Scene,
@@ -157,9 +160,15 @@ export class Party {
     private tileToWorld: (col: number, row: number) => THREE.Vector3,
     private isWalkable: (col: number, row: number) => boolean,
     private surfaceY: () => number,
-    rosterOptions?: BuildRosterOptions
+    rosterOptions?: BuildRosterOptions & {
+      canStep?: (from: Tile, to: Tile) => boolean;
+      prebuiltRoster?: RosterEntry[];
+    }
   ) {
-    this.roster = buildRoster(characters, rosterOptions);
+    this.canStepFn = rosterOptions?.canStep ?? ((_from, to) => this.isWalkable(to.col, to.row));
+    this.roster = rosterOptions?.prebuiltRoster && rosterOptions.prebuiltRoster.length > 0
+      ? rosterOptions.prebuiltRoster
+      : buildRoster(characters, rosterOptions);
     this.group.name = 'PartyFollowers';
     scene.add(this.group);
     // Placeholders immediately, GLBs replace them once loaded
@@ -181,9 +190,14 @@ export class Party {
       f.animator.dispose();
       const nf = buildFigure(f.entry, glb, this.surfaceY(), char);
       nf.tile = f.tile;
+      nf.target = f.target;
+      nf.moving = f.moving;
       nf.root.position.copy(f.root.position);
       nf.root.rotation.y = f.root.rotation.y;
       nf.root.visible = f.root.visible;
+      if (nf.moving && nf.target) {
+        nf.animator.play('run');
+      }
       this.group.remove(f.root);
       this.group.add(nf.root);
       this.followers[k] = nf;
@@ -200,40 +214,85 @@ export class Party {
     this.group.visible = v;
   }
 
-  /** Nearest distinct walkable tiles around the leader (BFS), preferring the trail */
+  /**
+   * Builds a contiguous, wall-safe chain of `count` tiles behind the leader.
+   * Prefers existing trail tiles, then extends as a single connected chain away
+   * from `lastMoveDir` (falling back to BFS only in tight dead-ends).
+   */
   private tilesAround(leader: Tile, count: number): Tile[] {
     const out: Tile[] = [];
     const used = new Set([`${leader.col},${leader.row}`]);
+    let anchor: Tile = leader;
+
     for (let k = this.trail.length - 2; k >= 0 && out.length < count; k--) {
       const t = this.trail[k];
       const key = `${t.col},${t.row}`;
-      if (used.has(key) || !this.isWalkable(t.col, t.row)) continue;
-      // trail tiles must stay close to the leader to form a chain
-      if (Math.abs(t.col - leader.col) + Math.abs(t.row - leader.row) > out.length + 1) break;
+      if (used.has(key) || !this.canStepFn(anchor, t)) continue;
       used.add(key);
       out.push(t);
+      anchor = t;
     }
-    const queue: Tile[] = [leader];
-    const seen = new Set([`${leader.col},${leader.row}`]);
-    for (let head = 0; head < queue.length && out.length < count && head < 400; head++) {
-      const cur = queue[head];
-      for (const n of [{ col: cur.col, row: cur.row - 1 }, { col: cur.col - 1, row: cur.row }, { col: cur.col + 1, row: cur.row }, { col: cur.col, row: cur.row + 1 }]) {
-        const key = `${n.col},${n.row}`;
-        if (seen.has(key) || !this.isWalkable(n.col, n.row)) continue;
-        seen.add(key);
-        queue.push(n);
-        if (!used.has(key) && out.length < count) {
-          used.add(key);
-          out.push(n);
+
+    // Prefer extending in a contiguous chain behind the leader (opposite of lastMoveDir first)
+    const hasDir = this.lastMoveDir.x !== 0 || this.lastMoveDir.z !== 0;
+    const backX = hasDir ? -Math.sign(this.lastMoveDir.x) : 0;
+    const backZ = hasDir ? -Math.sign(this.lastMoveDir.z) : -1;
+    const preferredDirs: Tile[] = [
+      { col: backX, row: backZ },
+      { col: -backZ, row: backX },
+      { col: backZ, row: -backX },
+      { col: -backX, row: -backZ },
+    ].filter(d => Math.abs(d.col) + Math.abs(d.row) === 1);
+    const fallbackDirs: Tile[] = [
+      { col: 0, row: -1 },
+      { col: -1, row: 0 },
+      { col: 1, row: 0 },
+      { col: 0, row: 1 },
+    ];
+    const dirs = preferredDirs.length === 4 ? preferredDirs : fallbackDirs;
+
+    while (out.length < count) {
+      let extended = false;
+      for (const d of dirs) {
+        const nxt = { col: anchor.col + d.col, row: anchor.row + d.row };
+        const key = `${nxt.col},${nxt.row}`;
+        if (used.has(key) || !this.canStepFn(anchor, nxt)) continue;
+        used.add(key);
+        out.push(nxt);
+        anchor = nxt;
+        extended = true;
+        break;
+      }
+      if (!extended) break;
+    }
+
+    // Fallback BFS if a dead-end prevented a straight chain
+    if (out.length < count) {
+      const queue: Tile[] = [leader, ...out];
+      const seen = new Set(queue.map(t => `${t.col},${t.row}`));
+      for (let head = 0; head < queue.length && out.length < count && head < 400; head++) {
+        const cur = queue[head];
+        for (const d of dirs) {
+          const n = { col: cur.col + d.col, row: cur.row + d.row };
+          const key = `${n.col},${n.row}`;
+          if (seen.has(key) || !this.canStepFn(cur, n)) continue;
+          seen.add(key);
+          queue.push(n);
+          if (!used.has(key) && out.length < count) {
+            used.add(key);
+            out.push(n);
+          }
         }
       }
     }
+
     while (out.length < count) out.push({ ...leader });
     return out;
   }
 
   /** Instantly re-forms the chain around the leader (spawn, teleport, respawn) */
   resetAround(leader: Tile, keepTrail = false) {
+    this.lastDepartKey = null;
     if (!keepTrail) this.trail = [{ ...leader }];
     const tiles = this.tilesAround(leader, this.followers.length);
     this.followers.forEach((f, k) => {
@@ -249,6 +308,7 @@ export class Party {
 
   /** Followers walk to chain tiles behind the leader (after a victory) */
   regroup(leader: Tile) {
+    this.lastDepartKey = null;
     const tiles = this.tilesAround(leader, this.followers.length);
     this.followers.forEach((f, k) => this.walkTo(f, tiles[k]));
     this.pushTrail(leader);
@@ -267,15 +327,40 @@ export class Party {
     if (this.trail.length > BREADCRUMB_LENGTH) this.trail.shift();
   }
 
-  /** Leader reached a new tile: every follower steps onto its predecessor's tile */
-  onLeaderArrive(newTile: Tile, prevTile: Tile) {
-    this.lastMoveDir = { x: newTile.col - prevTile.col, z: newTile.row - prevTile.row };
-    this.pushTrail(newTile);
-    const prev = [prevTile, ...this.followers.map(f => f.tile)];
+  private advanceFollowers(fromTile: Tile) {
+    const prev = [fromTile, ...this.followers.map(f => ({ ...f.tile }))];
     this.followers.forEach((f, k) => {
       const t = prev[k];
-      if (t.col !== f.tile.col || t.row !== f.tile.row) this.walkTo(f, t);
+      if (t.col !== f.tile.col || t.row !== f.tile.row) {
+        this.walkTo(f, t);
+      }
     });
+  }
+
+  /**
+   * Leader just STARTED stepping from `fromTile` to `toTile`:
+   * every follower begins moving immediately in the same frame so the party marches as one unit.
+   */
+  onLeaderDepart(fromTile: Tile, toTile: Tile) {
+    if (fromTile.col === toTile.col && fromTile.row === toTile.row) return;
+    const key = `${fromTile.col},${fromTile.row}->${toTile.col},${toTile.row}`;
+    if (this.lastDepartKey === key) return;
+    this.lastDepartKey = key;
+    this.lastMoveDir = { x: toTile.col - fromTile.col, z: toTile.row - fromTile.row };
+    this.pushTrail(fromTile);
+    this.advanceFollowers(fromTile);
+  }
+
+  /** Leader reached a new tile: record trail, and advance followers if depart was skipped */
+  onLeaderArrive(newTile: Tile, prevTile: Tile) {
+    const key = `${prevTile.col},${prevTile.row}->${newTile.col},${newTile.row}`;
+    this.lastMoveDir = { x: newTile.col - prevTile.col, z: newTile.row - prevTile.row };
+    this.pushTrail(newTile);
+    if (this.lastDepartKey === key) {
+      this.lastDepartKey = null;
+      return;
+    }
+    this.advanceFollowers(prevTile);
   }
 
   memberTiles(leader: Tile): Tile[] {
@@ -311,7 +396,10 @@ export class Party {
       const dx = f.target.x - pos.x;
       const dz = f.target.z - pos.z;
       const dist = Math.hypot(dx, dz);
-      const stepSpeed = this.rush ? Math.max(speed * 6, dist / 0.15) : speed * 1.15;
+      // Match leader pace closely; only catch up slightly faster if lagging behind >1 tile
+      const stepSpeed = this.rush
+        ? Math.max(speed * 6, dist / 0.15)
+        : dist > 3.2 ? speed * 1.25 : speed * 1.03;
       const step = stepSpeed * delta;
       if (!f.moving) {
         f.moving = true;

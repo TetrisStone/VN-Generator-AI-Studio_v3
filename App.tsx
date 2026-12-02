@@ -5,11 +5,14 @@ import { Editor, EditorTab } from './components/Editor';
 import { Player } from './components/Player';
 import { RPGWorld } from './components/RPGWorld';
 import { StoryJournal } from './components/StoryJournal';
+import { CompanionMenu } from './components/CompanionMenu';
+import { DungeonPartyModal } from './components/DungeonPartyModal';
 import { SettingsOverlay } from './components/SettingsOverlay';
 import { DungeonTestView } from './components/DungeonTestView';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { audioManager } from './utils/audioManager';
 import { Character, Scene, GameSaveData, RPGState, WorldMap, ChatMessage, WorldInfo, Chapter, StoryLogEntry, AssetItem, DungeonProject } from './types';
+import { initCompanionState, applyCompanionSceneEffects, sanitizePartyIds } from './utils/companions';
 import { getItem, setItem } from './utils/db';
 import {
   dataUrlToBlob,
@@ -113,7 +116,9 @@ const App: React.FC = () => {
     hiddenIds: [],
     ongoingScenes: {},
     storyLog: [], // Init empty log
-    dungeonEnemyState: {}
+    dungeonEnemyState: {},
+    companions: {},
+    defaultPartyIds: [],
   });
   
   const [activeSceneIndex, setActiveSceneIndex] = useState<number>(-1);
@@ -141,8 +146,11 @@ const App: React.FC = () => {
   const stateRef = useRef<any>({});
   const modeRef = useRef<string>('edit');
   
-  // New States for Journal and Loading
+  // New States for Journal, Companions, Party Picker and Loading
   const [showJournal, setShowJournal] = useState(false);
+  const [showCompanions, setShowCompanions] = useState(false);
+  const [pendingDungeonId, setPendingDungeonId] = useState<string | null>(null);
+  const [activeDungeonPartyIds, setActiveDungeonPartyIds] = useState<string[] | undefined>(undefined);
   const [generatingSummary, setGeneratingSummary] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [migrationProgress, setMigrationProgress] = useState<MigrationProgress | null>(null);
@@ -266,8 +274,12 @@ const App: React.FC = () => {
     // leave any running game session behind
     setRpgState({
       currentMapId: snapshot.maps[0]?.id || 'map1',
-      completedSceneIds: [], unlockedIds: [], hiddenIds: [], ongoingScenes: {}, storyLog: [], dungeonEnemyState: {}
+      completedSceneIds: [], unlockedIds: [], hiddenIds: [], ongoingScenes: {}, storyLog: [], dungeonEnemyState: {},
+      companions: {}, defaultPartyIds: [],
     });
+    setShowCompanions(false);
+    setPendingDungeonId(null);
+    setActiveDungeonPartyIds(undefined);
     setVnHistory([]);
     setActiveSceneIndex(-1);
     setMode('edit');
@@ -780,6 +792,8 @@ const App: React.FC = () => {
         }
     }
 
+    const initialCompanions = initCompanionState(resetChars);
+
     setRpgState({ 
         currentChapterId: firstChapterId,
         currentMapId: initialMapId, 
@@ -788,8 +802,13 @@ const App: React.FC = () => {
         hiddenIds: [],
         ongoingScenes: {},
         storyLog: [],
-        dungeonEnemyState: {}
+        dungeonEnemyState: {},
+        companions: initialCompanions.companions,
+        defaultPartyIds: initialCompanions.defaultPartyIds,
     });
+    setShowCompanions(false);
+    setPendingDungeonId(null);
+    setActiveDungeonPartyIds(undefined);
     setVnHistory([]);
     setActiveSceneIndex(-1);
     setMode('rpg');
@@ -800,6 +819,13 @@ const App: React.FC = () => {
     if (savedGame) {
       try {
         const safeMapId = maps.find(m => m.id === savedGame!.rpgState.currentMapId) ? savedGame!.rpgState.currentMapId : maps[0].id;
+        // Backwards compatibility for savegames created before the companion tracker existed
+        const fallbackCompanions = savedGame.rpgState.companions === undefined
+          ? initCompanionState(characters)
+          : {
+              companions: savedGame.rpgState.companions || {},
+              defaultPartyIds: savedGame.rpgState.defaultPartyIds || [],
+            };
         
         setRpgState({ 
             ...savedGame.rpgState, 
@@ -808,7 +834,9 @@ const App: React.FC = () => {
             unlockedIds: savedGame.rpgState.unlockedIds || [], 
             hiddenIds: savedGame.rpgState.hiddenIds || [], 
             ongoingScenes: savedGame.rpgState.ongoingScenes || {},
-            storyLog: savedGame.rpgState.storyLog || []
+            storyLog: savedGame.rpgState.storyLog || [],
+            companions: fallbackCompanions.companions,
+            defaultPartyIds: fallbackCompanions.defaultPartyIds,
         });
 
         // Apply saved character state (relationships)
@@ -821,6 +849,10 @@ const App: React.FC = () => {
             }));
         }
         
+        setShowCompanions(false);
+        setPendingDungeonId(null);
+        setActiveDungeonPartyIds(undefined);
+
         if (savedGame.vnState) {
           setActiveSceneIndex(savedGame.vnState.currentSceneIndex);
           setVnHistory(savedGame.vnState.history);
@@ -889,11 +921,10 @@ const App: React.FC = () => {
           }
 
       } else if (type === 'dungeon') {
-         // Phase 3: dungeon entrance on the world map
+         // Open pre-dungeon party picker so the player can choose companions & marching order
          const dungeon = dungeonProjects.find(d => d.id === id);
          if (dungeon) {
-             setPlayingDungeonId(dungeon.id);
-             setMode('dungeon_play');
+             setPendingDungeonId(dungeon.id);
          }
       } else {
           const scene = scenes.find(s => s.id === id);
@@ -953,6 +984,7 @@ const App: React.FC = () => {
 
           if (activeScene.effects) {
               activeScene.effects.forEach(effect => {
+                  if (effect.type === 'companion') return;
                   const targetId = effect.targetId;
                   const action = effect.action || 'unlock'; 
 
@@ -966,6 +998,8 @@ const App: React.FC = () => {
               });
           }
 
+          const companionUpdate = applyCompanionSceneEffects(newState, activeScene.effects, characters);
+
           // Append to log without overwriting
           const newStoryLog = [...(rpgState.storyLog || []), newEntry];
 
@@ -975,7 +1009,9 @@ const App: React.FC = () => {
               unlockedIds: newUnlockedIds,
               hiddenIds: newHiddenIds,
               ongoingScenes: remainingScenes,
-              storyLog: newStoryLog
+              storyLog: newStoryLog,
+              companions: companionUpdate.companions,
+              defaultPartyIds: companionUpdate.defaultPartyIds,
           };
 
       } else {
@@ -997,6 +1033,21 @@ const App: React.FC = () => {
       setRpgState(prev => ({ ...prev, storyLog: updatedLog }));
       // Auto-save changes
       handleSaveGameInternal({ ...rpgState, storyLog: updatedLog }, null);
+  };
+
+  const handleUpdateDefaultParty = (nextPartyIds: string[]) => {
+      const sanitized = sanitizePartyIds(nextPartyIds, characters, rpgState.companions);
+      const nextState: RPGState = { ...rpgState, defaultPartyIds: sanitized };
+      setRpgState(nextState);
+      handleSaveGameInternal(nextState, null).catch(err => console.warn('party save failed:', err));
+  };
+
+  const handleConfirmDungeonParty = (partyIds: string[]) => {
+      if (!pendingDungeonId) return;
+      setActiveDungeonPartyIds(partyIds);
+      setPlayingDungeonId(pendingDungeonId);
+      setPendingDungeonId(null);
+      setMode('dungeon_play');
   };
 
   const activeMap = maps.find(m => m.id === rpgState.currentMapId) || maps[0];
@@ -1135,6 +1186,32 @@ const App: React.FC = () => {
           />
       )}
 
+      {/* COMPANION MENU OVERLAY */}
+      {showCompanions && (
+          <CompanionMenu
+              characters={characters}
+              companions={rpgState.companions}
+              defaultPartyIds={rpgState.defaultPartyIds}
+              onUpdateDefaultParty={handleUpdateDefaultParty}
+              onClose={() => setShowCompanions(false)}
+          />
+      )}
+
+      {/* PRE-DUNGEON PARTY PICKER MODAL */}
+      {pendingDungeonId && (() => {
+          const pendingDungeon = dungeonProjects.find(d => d.id === pendingDungeonId);
+          if (!pendingDungeon) return null;
+          return (
+              <DungeonPartyModal
+                  dungeon={pendingDungeon}
+                  characters={characters}
+                  rpgState={rpgState}
+                  onConfirm={handleConfirmDungeonParty}
+                  onCancel={() => setPendingDungeonId(null)}
+              />
+          );
+      })()}
+
       {/* Audio settings live in Editor > Settings; the floating gear stays only in game modes */}
       {mode !== 'edit' && mode !== 'dungeon_test' && <SettingsOverlay />}
 
@@ -1208,6 +1285,8 @@ const App: React.FC = () => {
               }}
               onExit={() => setMode('edit')}
               onOpenJournal={() => setShowJournal(true)}
+              onOpenCompanions={() => setShowCompanions(true)}
+              partyCount={sanitizePartyIds(rpgState.defaultPartyIds, characters, rpgState.companions).length}
             />
           </motion.div>
         )}
@@ -1287,6 +1366,7 @@ const App: React.FC = () => {
                 scenes={scenes}
                 dungeonProject={dungeonProjects.find(d => d.id === playingDungeonId) || undefined}
                 playMode
+                partyCharacterIds={activeDungeonPartyIds}
                 enemyState={rpgState.dungeonEnemyState || {}}
                 onEnemyStateChange={(patch) => {
                   // Persist kraft / defeated per `${dungeonId}:${placementId}` (section 12)
