@@ -13,6 +13,7 @@ import {
   defaultAbilityApproach,
   isCombatClipKey,
   resolveImpactTime,
+  sanitizeCharacterMaterials,
   setBattleWeaponsVisible,
   stripRootMotion,
 } from '../animation';
@@ -306,4 +307,47 @@ test('computeCharacterBounds excludes battle_weapon and explore_weapon subtrees'
   const skinnedBox = computeCharacterBounds(quantizedRoot);
   assert.ok(Math.abs(skinnedBox.min.y - 0) < 1e-4, `expected min.y ~ 0, got ${skinnedBox.min.y}`);
   assert.ok(Math.abs(skinnedBox.max.y - 1.7) < 1e-4, `expected max.y ~ 1.7, got ${skinnedBox.max.y}`);
+
+  // Real THREE.SkinnedMesh under a rotated (+90deg X) + scaled (0.01) Armature root
+  const arm = new THREE.Group();
+  arm.rotation.x = Math.PI / 2;
+  arm.scale.setScalar(0.01);
+  const bone = new THREE.Bone();
+  arm.add(bone);
+  arm.updateMatrixWorld(true);
+
+  const smGeo = new THREE.BoxGeometry(1.0, 1.2, 0.3);
+  smGeo.translate(0, 0.6, 0);
+  const posCount = smGeo.attributes.position.count;
+  const skinIdx = new Uint16Array(posCount * 4); // bone 0
+  const skinWt = new Float32Array(posCount * 4);
+  for (let i = 0; i < posCount; i++) skinWt[i * 4] = 1;
+  smGeo.setAttribute('skinIndex', new THREE.BufferAttribute(skinIdx, 4));
+  smGeo.setAttribute('skinWeight', new THREE.BufferAttribute(skinWt, 4));
+
+  const skinned = new THREE.SkinnedMesh(smGeo, new THREE.MeshBasicMaterial());
+  skinned.bindMode = 'attached';
+  arm.add(skinned);
+  const boneInv = bone.matrixWorld.clone().invert();
+  const skeleton = new THREE.Skeleton([bone], [boneInv]);
+  skinned.bind(skeleton, new THREE.Matrix4());
+
+  const armBox = computeCharacterBounds(arm);
+  const armSize = armBox.getSize(new THREE.Vector3());
+  assert.ok(Math.abs(armSize.y - 1.2) < 1e-3, `expected SkinnedMesh world height ~ 1.2, got ${armSize.y}`);
+  assert.ok(Math.abs(armBox.min.y - 0) < 1e-3, `expected SkinnedMesh min.y ~ 0, got ${armBox.min.y}`);
+});
+
+test('sanitizeCharacterMaterials fixes alphaMode BLEND on opaque meshes without affecting translucent VFX', () => {
+  const root = new THREE.Group();
+  const opaqueBlendMat = new THREE.MeshStandardMaterial({ transparent: true, opacity: 1, depthWrite: false });
+  const translucentMat = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.5, depthWrite: false });
+  const m1 = new THREE.Mesh(new THREE.BoxGeometry(), opaqueBlendMat);
+  const m2 = new THREE.Mesh(new THREE.BoxGeometry(), translucentMat);
+  root.add(m1, m2);
+
+  sanitizeCharacterMaterials(root);
+  assert.equal(opaqueBlendMat.transparent, false);
+  assert.equal(opaqueBlendMat.depthWrite, true);
+  assert.equal(translucentMat.transparent, true);
 });

@@ -102,9 +102,12 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
   const ap = actionApCost(actor, actionId);
 
   if (actionId === 'spark_heal') {
-    return target.status === 'dizzy'
-      ? `Stabilisieren (35–60 %) · 0 AP`
-      : `Heilen (20–30 % LP) · 0 AP`;
+    if (target.status === 'dizzy') {
+      return target.hp <= 0
+        ? 'Stabilisieren (+35–60 % bis Aufstehen) · 0 AP'
+        : 'Heilen (20–30 % LP) + Stabilisieren · 0 AP';
+    }
+    return 'Heilen (20–30 % LP) · 0 AP';
   }
   if (actionId === 'spark_drain') {
     const real = Math.max(0, Math.round(SPARK_DRAIN * (1 - target.stats.kraftResist)));
@@ -273,14 +276,20 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
           <div className="absolute left-3 bottom-3 w-64 pointer-events-auto space-y-1.5">
             {heroes.map(h => {
               const selectable = playerTurn && ui.inputEnabled && canAct(h, s);
+              const isTarget = playerTurn && ui.inputEnabled && ui.validTargetIds.includes(h.id);
+              const targetPreview = isTarget && ui.hoverTargetId === h.id ? previewText(s, ui.selectedId, ui.actionId, h.id) : null;
               return (
                 <button
                   key={h.id}
-                  disabled={!selectable}
-                  onClick={() => api.selectActor(h.id)}
+                  disabled={!isTarget && !selectable}
+                  onMouseEnter={() => isTarget && api.hoverTarget(h.id)}
+                  onMouseLeave={() => isTarget && api.hoverTarget(null)}
+                  onClick={() => (isTarget ? api.chooseTarget(h.id) : api.selectActor(h.id))}
                   className={`w-full text-left bg-gray-950/85 border rounded-lg px-2.5 py-1.5 transition-colors
-                    ${ui.selectedId === h.id ? 'border-sky-300 bg-sky-950/70' : h.isSpark && !s.sparkActionUsed && playerTurn ? 'border-amber-500/70' : 'border-gray-700'}
-                    ${selectable ? 'hover:border-sky-400 cursor-pointer' : 'opacity-75 cursor-default'}`}
+                    ${isTarget ? 'border-emerald-400 bg-emerald-950/70 ring-1 ring-emerald-400/70 hover:bg-emerald-900/80 cursor-pointer'
+                      : ui.selectedId === h.id ? 'border-sky-300 bg-sky-950/70'
+                      : h.isSpark && !s.sparkActionUsed && playerTurn ? 'border-amber-500/70' : 'border-gray-700'}
+                    ${!isTarget && (selectable ? 'hover:border-sky-400 cursor-pointer' : 'opacity-75 cursor-default')}`}
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className={`text-xs font-bold truncate ${h.isSpark ? 'text-amber-200' : 'text-cyan-100'}`}>
@@ -293,6 +302,11 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     <Bar value={h.hp} max={h.stats.maxHp} color={h.status === 'dizzy' ? '#a3a3a3' : h.isSpark ? '#fbbf24' : '#22c55e'} height={7} />
                     <span className="text-[10px] text-gray-300 tabular-nums w-14 text-right">{h.hp}/{h.stats.maxHp}</span>
                   </div>
+                  {targetPreview && (
+                    <div className="mt-1 text-center text-[10px] font-extrabold rounded px-1 py-0.5 leading-tight bg-yellow-400 text-black">
+                      {targetPreview}
+                    </div>
+                  )}
                 </button>
               );
             })}

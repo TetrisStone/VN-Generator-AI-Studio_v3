@@ -1179,15 +1179,16 @@ export class BattleDirector {
         const destWorld = this.gridWorld(actor.side, moveEv.to);
         actor.home.copy(destWorld);
         const swapped = moveEv.swappedId ? this.fighters.get(moveEv.swappedId) : undefined;
-        const waits: Promise<void>[] = [this.moveTo(actor, destWorld, 7, 0.4)];
+        const waits: Promise<void>[] = [this.moveTo(actor, destWorld, 9.5, 0.3)];
         if (swapped) {
           const swapDest = this.gridWorld(swapped.side, moveEv.from);
           swapped.home.copy(swapDest);
-          waits.push(this.moveTo(swapped, swapDest, 7, 0.4));
+          waits.push(this.moveTo(swapped, swapDest, 9.5, 0.3));
         }
         await Promise.all(waits);
         this.faceEnemy(actor);
         if (swapped) this.faceEnemy(swapped);
+        this.computeAnchors();
       }
       this.emit({ state: this.state });
       return;
@@ -1196,6 +1197,8 @@ export class BattleDirector {
     // 0b. Active Spark 0-AP Actions (Heal or Kraft Drain)
     if (ev.actionId === 'spark_heal' || ev.actionId === 'spark_drain') {
       const color = ev.actionId === 'spark_heal' ? 0x4ade80 : 0xfbbf24;
+      if (ev.targetIds[0]) this.faceTarget(actor, ev.targetIds[0]);
+      anim.play('cast');
       this.burst(actor.root.position, color, 1.15, 0.5, 1.35);
       for (const tid of ev.targetIds) {
         const tf = this.fighters.get(tid);
@@ -1204,6 +1207,7 @@ export class BattleDirector {
       await this.wait(0.28);
       await this.applyEffects(effects, actor);
       await this.wait(0.2);
+      this.faceEnemy(actor);
       this.playRest(actor);
       return;
     }
@@ -1229,7 +1233,7 @@ export class BattleDirector {
       const lane = lanes.length === 1 ? lanes[0] : 1;
 
       if (approach === 'melee') {
-        await this.moveTo(actor, this.edgePoint(actor.side, lane), 8, 0.45);
+        await this.moveTo(actor, this.edgePoint(actor.side, lane), 10.5, 0.34);
       }
       if (firstTargetId && firstTargetId !== actor.id) {
         this.faceTarget(actor, firstTargetId);
@@ -1261,7 +1265,7 @@ export class BattleDirector {
         }
       }
       if (approach === 'melee') {
-        await this.moveTo(actor, actor.home, 8, 0.45);
+        await this.moveTo(actor, actor.home, 10.5, 0.34);
       }
       this.faceEnemy(actor);
       this.playRest(actor);
@@ -1275,7 +1279,7 @@ export class BattleDirector {
     const isRanged = actorC.stats.attackRange === 'ranged';
 
     if (!isRanged) {
-      await this.moveTo(actor, this.edgePoint(actor.side, lane), 8, 0.45);
+      await this.moveTo(actor, this.edgePoint(actor.side, lane), 10.5, 0.34);
     }
     this.faceTarget(actor, ev.targetIds[0]);
 
@@ -1320,7 +1324,7 @@ export class BattleDirector {
     }
 
     if (!isRanged) {
-      await this.moveTo(actor, actor.home, 8, 0.45);
+      await this.moveTo(actor, actor.home, 10.5, 0.34);
     }
     this.faceEnemy(actor);
     this.playRest(actor);
@@ -1391,6 +1395,7 @@ export class BattleDirector {
             this.floater(t, `Spark ✚ +${e.delta}% (${e.recovery}/${e.maxRecovery})`, 'heal');
             this.burst(t.root.position, 0x4ade80, 1.0, 0.5, 1);
           }
+          this.emit({ state: this.state });
           break;
         }
         case 'revive': {
@@ -1399,6 +1404,7 @@ export class BattleDirector {
             this.floater(t, `Steht auf! ${e.hp} LP`, 'heal');
             this.burst(t.root.position, 0x4ade80, 1.3, 0.6, 1.1);
           }
+          this.emit({ state: this.state });
           break;
         }
         case 'heal': {
@@ -1407,6 +1413,7 @@ export class BattleDirector {
             this.floater(t, `+${e.amount} LP`, 'heal');
             this.burst(t.root.position, 0x4ade80, 1, 0.5, 1);
           }
+          this.emit({ state: this.state });
           break;
         }
         case 'block': {

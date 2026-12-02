@@ -75,7 +75,7 @@ export function setBattleWeaponsVisible(
  * the feet in T-pose never lifts the character off the floor or distorts height scaling.
  */
 export function computeCharacterBounds(root: THREE.Object3D): THREE.Box3 {
-  root.updateWorldMatrix(true, true);
+  root.updateMatrixWorld(true);
   const box = new THREE.Box3();
   const isWeaponNode = (obj: THREE.Object3D): boolean => {
     let cur: THREE.Object3D | null = obj;
@@ -91,8 +91,13 @@ export function computeCharacterBounds(root: THREE.Object3D): THREE.Box3 {
   const meshBox = new THREE.Box3();
   root.traverse((obj: any) => {
     if (!obj.isMesh || !obj.geometry || isWeaponNode(obj)) return;
-    if (obj.boundingBox !== undefined) {
-      // Object-level bounding box (e.g. SkinnedMesh: applies skeleton & meshopt dequantization)
+    if (obj.isSkinnedMesh) {
+      obj.skeleton?.update();
+      obj.computeBoundingBox();
+      if (!obj.boundingBox) return;
+      meshBox.copy(obj.boundingBox);
+    } else if (obj.boundingBox !== undefined) {
+      // Object-level bounding box (e.g. custom mesh / meshopt dequantization)
       if (obj.boundingBox === null) obj.computeBoundingBox();
       if (!obj.boundingBox) return;
       meshBox.copy(obj.boundingBox);
@@ -154,7 +159,8 @@ const AUTO_DETECT_ORDER: BattleClipKey[] = [
 ];
 
 const ROOT_NAME_RE = /(?:^|[:|/_])(mixamorig\d*:?)?(hips|root|pelvis|bip01|rootmotion)(?:$|[:|/_])/i;
-const REFERENCE_RUN_SPEED = 4.5;
+const REFERENCE_RUN_SPEED = 3.6;
+export const DEFAULT_COMBAT_TIME_SCALE = 1.25;
 
 export interface ClipMappingOptions {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
@@ -375,6 +381,31 @@ function saveOrigMat(mat: any): StoredOrigMat {
     } satisfies StoredOrigMat;
   }
   return mat.userData.__battleOrig as StoredOrigMat;
+}
+
+/**
+ * Normalizes GLB character/enemy materials: ensures sRGB color textures and fixes
+ * exported `alphaMode: "BLEND"` on opaque meshes (`opacity >= 0.99` without alphaMap),
+ * which otherwise causes Three.js `depthWrite = false` wireframe-like see-through artifacts.
+ */
+export function sanitizeCharacterMaterials(root: THREE.Object3D): void {
+  root.traverse((obj: any) => {
+    if (!obj.isMesh || !obj.material) return;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of mats) {
+      if (!m) continue;
+      if (m.map && m.map.colorSpace !== THREE.SRGBColorSpace) {
+        m.map.colorSpace = THREE.SRGBColorSpace;
+        m.map.needsUpdate = true;
+      }
+      const op = typeof m.opacity === 'number' ? m.opacity : 1;
+      if (m.transparent && op >= 0.99 && !m.alphaMap) {
+        m.transparent = false;
+        m.depthWrite = true;
+        m.needsUpdate = true;
+      }
+    }
+  });
 }
 
 /** Clones mesh materials once per figure instance so fades/flashes stay local. */
@@ -709,14 +740,16 @@ export class BattleAnimator {
     }
 
     let resolvedKey: BattleClipKey | null = this.getClip(key) ? key : null;
-    let timeScale = opts.timeScale ?? 1;
+    let timeScale = opts.timeScale ?? DEFAULT_COMBAT_TIME_SCALE;
     if (!resolvedKey) {
       this.warnMissingOnce(key);
       if (opts.fallbackKeys) {
         for (const fb of opts.fallbackKeys) {
           if (this.getClip(fb.key)) {
             resolvedKey = fb.key;
-            if (fb.timeScale !== undefined) timeScale = fb.timeScale;
+            if (fb.timeScale !== undefined) {
+              timeScale = fb.timeScale * (opts.timeScale ?? DEFAULT_COMBAT_TIME_SCALE);
+            }
             break;
           }
         }
@@ -757,6 +790,7 @@ export class BattleAnimator {
       if (clip) {
         const ratio = clampImpactRatio(cfg?.impactTime, this.getImpactTime('cast'));
         const duration = await this.playClipActionAndWait(clip, ratio, {
+          timeScale: DEFAULT_COMBAT_TIME_SCALE,
           fade: opts.fade,
           clampWhenFinished: true,
           onImpact: opts.onImpact,

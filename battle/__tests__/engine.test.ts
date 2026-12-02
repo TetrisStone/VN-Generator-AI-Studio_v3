@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  applyAction, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
+  actionUnavailableReason, applyAction, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
   distanceDamageFactor, endTurn, enemyPersistence, getCombatant, hasAnyValidAction, hasCover,
   previewDamage, sameGridDistance, shieldwallInterceptChance, startTurn, validateAction, validMoveTiles,
 } from '../engine';
@@ -196,6 +196,27 @@ test('Spark has 1 free (0 AP) action per turn: Heal (active or dizzy) OR Kraft d
   assert.ok(turns >= 2 && turns <= 3, `expected 2-3 turns to recover, got ${turns}`);
   assert.equal(getCombatant(s2, 'h1')!.status, 'active');
   assert.equal(getCombatant(s2, 'h1')!.hp, Math.round(100 * DIZZY_RECOVERY_HP));
+
+  // Full-HP active ally cannot be targeted by spark_heal
+  let s3 = endTurn(endTurn(s2).state).state;
+  s3 = patch(s3, 'h1', { hp: 100, status: 'active' });
+  assert.equal(actionUnavailableReason(s3, 'spark', 'spark_heal'), 'Alle Verbündeten haben volle LP.');
+  assert.equal(validateAction(s3, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' }), 'Ungültiges Ziel.');
+
+  // Injured active ally CAN be healed by spark_heal (20%-30% of maxHp)
+  s3 = patch(s3, 'h1', { hp: 50, status: 'active' });
+  assert.equal(actionUnavailableReason(s3, 'spark', 'spark_heal'), null);
+  const healRes = applyAction(s3, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' });
+  const healedHp = getCombatant(healRes.state, 'h1')!.hp;
+  assert.ok(healedHp >= 70 && healedHp <= 80, `expected active Spark heal to reach 70..80 LP, got ${healedHp}`);
+
+  // Hard-hit dizzy ally with remaining HP (>0) gets BOTH recovery AND immediate HP healing, never losing HP on wake-up
+  let s4 = endTurn(endTurn(healRes.state).state).state;
+  s4 = patch(s4, 'h1', { status: 'dizzy', hp: 55, recovery: 80 });
+  const hardHitHeal = applyAction(s4, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' });
+  const hAfter = getCombatant(hardHitHeal.state, 'h1')!;
+  assert.equal(hAfter.status, 'active');
+  assert.ok(hAfter.hp >= 75 && hAfter.hp <= 85, `expected hard-hit dizzy heal to add 20-30 LP on top of 55, got ${hAfter.hp}`);
 });
 
 test('Spark drain shapes support future row2 / row3 / cross upgrades', () => {

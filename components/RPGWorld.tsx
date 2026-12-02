@@ -309,6 +309,41 @@ export const RPGWorld: React.FC<RPGWorldProps> = ({
                   
                   ctx.restore();
 
+              } else if (spot.type === 'dungeon') {
+                  const size = (isHovered ? 16 : 12) * baseScale;
+                  ctx.save();
+                  ctx.translate(cx, cy);
+                  ctx.fillStyle = isHovered ? '#b45309' : '#7c2d12';
+                  ctx.strokeStyle = '#fde68a';
+                  ctx.lineWidth = 2.5;
+                  ctx.shadowColor = isHovered ? '#fbbf24' : 'black';
+                  ctx.shadowBlur = isHovered ? 14 : 6;
+
+                  ctx.beginPath();
+                  ctx.arc(0, 0, size, 0, Math.PI * 2);
+                  ctx.fill();
+                  ctx.stroke();
+
+                  // Arched dungeon gateway silhouette inside the badge
+                  const archW = size * 0.85;
+                  const archH = size * 0.95;
+                  const halfW = archW / 2;
+                  const bottomY = archH * 0.48;
+                  const springY = bottomY - archH * 0.52;
+                  ctx.shadowBlur = 0;
+                  ctx.fillStyle = '#1c1917';
+                  ctx.strokeStyle = '#fef3c7';
+                  ctx.lineWidth = 1.5;
+                  ctx.beginPath();
+                  ctx.moveTo(-halfW, bottomY);
+                  ctx.lineTo(-halfW, springY);
+                  ctx.arc(0, springY, halfW, Math.PI, 0, false);
+                  ctx.lineTo(halfW, bottomY);
+                  ctx.closePath();
+                  ctx.fill();
+                  ctx.stroke();
+
+                  ctx.restore();
               }
           }
 

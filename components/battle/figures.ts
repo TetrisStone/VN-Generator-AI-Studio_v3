@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { Character } from '../../types';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../../utils/gltfLoader';
-import { BattleAnimator, computeCharacterBounds, ensureUniqueMaterials, setBattleWeaponsVisible, stripRootMotion } from '../../battle/animation';
+import { BattleAnimator, computeCharacterBounds, ensureUniqueMaterials, sanitizeCharacterMaterials, setBattleWeaponsVisible, stripRootMotion } from '../../battle/animation';
 import { buildRoster, type BuildRosterOptions, type RosterEntry } from '../../battle/roster';
 import type { Tile } from '../../battle/detection';
 import { BREADCRUMB_LENGTH } from '../../battle/config';
@@ -65,6 +65,10 @@ export interface PartyFigure {
   tile: Tile;
   target: THREE.Vector3 | null;
   moving: boolean;
+  /** Grace window before switching run -> idle between chained tiles */
+  idleDelay: number;
+  /** Hidden placeholder waiting on async GLB load */
+  pendingModel?: boolean;
 }
 
 function buildFigure(
@@ -82,15 +86,9 @@ function buildFigure(
     model.traverse((o: any) => {
       if (o.isMesh) {
         o.frustumCulled = false;
-        const mats = Array.isArray(o.material) ? o.material : [o.material];
-        mats.forEach((m: any) => {
-          if (m?.map) {
-            m.map.colorSpace = THREE.SRGBColorSpace;
-            m.map.needsUpdate = true;
-          }
-        });
       }
     });
+    sanitizeCharacterMaterials(model);
     ensureUniqueMaterials(model);
 
     const box = computeCharacterBounds(model);
@@ -98,7 +96,7 @@ function buildFigure(
     const center = box.getCenter(new THREE.Vector3());
     model.position.set(-center.x, -box.min.y, -center.z);
 
-    const baseScale = size.y > 0.001 ? (entry.isSpark ? 1.2 : 1.85) / size.y : 1;
+    const baseScale = size.y > 0.001 ? 1.85 / size.y : 1;
     const userScale = character?.model3dScale ?? 1.0;
     const userOffsetY = character?.model3dOffsetY ?? 0.0;
     const userRotY = ((character?.model3dRotationY ?? 0) * Math.PI) / 180;
@@ -134,7 +132,7 @@ function buildFigure(
   shadow.position.y = 0.02;
   root.add(shadow);
   setBattleWeaponsVisible(root, false);
-  return { entry, root, inner, animator, tile: { col: 0, row: 0 }, target: null, moving: false };
+  return { entry, root, inner, animator, tile: { col: 0, row: 0 }, target: null, moving: false, idleDelay: 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -142,6 +140,7 @@ function buildFigure(
 // ---------------------------------------------------------------------------
 export class Party {
   readonly roster: RosterEntry[];
+  readonly ready: Promise<void>;
   followers: PartyFigure[] = [];
   /** Leader tiles, oldest -> newest (max BREADCRUMB_LENGTH) */
   trail: Tile[] = [];
@@ -163,6 +162,7 @@ export class Party {
     rosterOptions?: BuildRosterOptions & {
       canStep?: (from: Tile, to: Tile) => boolean;
       prebuiltRoster?: RosterEntry[];
+      hidePlaceholdersWhileLoading?: boolean;
     }
   ) {
     this.canStepFn = rosterOptions?.canStep ?? ((_from, to) => this.isWalkable(to.col, to.row));
@@ -171,10 +171,18 @@ export class Party {
       : buildRoster(characters, rosterOptions);
     this.group.name = 'PartyFollowers';
     scene.add(this.group);
-    // Placeholders immediately, GLBs replace them once loaded
-    this.followers = this.roster.slice(1).map(e => buildFigure(e, null, this.surfaceY()));
+    // Placeholders immediately (optionally hidden when real GLBs are loading), GLBs replace them once loaded
+    this.followers = this.roster.slice(1).map(e => {
+      const fig = buildFigure(e, null, this.surfaceY());
+      const char = characters.find(c => c.id === e.characterId);
+      if (rosterOptions?.hidePlaceholdersWhileLoading && char?.model3dSrc) {
+        fig.pendingModel = true;
+        fig.root.visible = false;
+      }
+      return fig;
+    });
     this.followers.forEach(f => this.group.add(f.root));
-    void this.loadModels(characters);
+    this.ready = this.loadModels(characters);
   }
 
   get leaderEntry(): RosterEntry {
@@ -186,16 +194,23 @@ export class Party {
       const f = this.followers[k];
       const char = characters.find(c => c.id === f.entry.characterId);
       const glb = await loadCharacterGlb(char);
-      if (!glb || this.disposed) continue;
+      if (this.disposed) return;
+      if (!glb) {
+        f.pendingModel = false;
+        f.root.visible = true;
+        continue;
+      }
       f.animator.dispose();
       const nf = buildFigure(f.entry, glb, this.surfaceY(), char);
       nf.tile = f.tile;
       nf.target = f.target;
       nf.moving = f.moving;
+      nf.idleDelay = f.idleDelay;
+      nf.pendingModel = false;
       nf.root.position.copy(f.root.position);
       nf.root.rotation.y = f.root.rotation.y;
-      nf.root.visible = f.root.visible;
-      if (nf.moving && nf.target) {
+      nf.root.visible = true;
+      if (nf.moving) {
         nf.animator.play('run');
       }
       this.group.remove(f.root);
@@ -234,9 +249,10 @@ export class Party {
     }
 
     // Prefer extending in a contiguous chain behind the leader (opposite of lastMoveDir first)
-    const hasDir = this.lastMoveDir.x !== 0 || this.lastMoveDir.z !== 0;
-    const backX = hasDir ? -Math.sign(this.lastMoveDir.x) : 0;
-    const backZ = hasDir ? -Math.sign(this.lastMoveDir.z) : -1;
+    const dir = this.lastMoveDir;
+    const hasDir = dir !== null && (dir.x !== 0 || dir.z !== 0);
+    const backX = hasDir ? -Math.sign(dir.x) : 0;
+    const backZ = hasDir ? -Math.sign(dir.z) : -1;
     const preferredDirs: Tile[] = [
       { col: backX, row: backZ },
       { col: -backZ, row: backX },
@@ -299,9 +315,10 @@ export class Party {
       f.tile = tiles[k];
       f.target = null;
       f.moving = false;
+      f.idleDelay = 0;
       const p = this.tileToWorld(f.tile.col, f.tile.row);
       f.root.position.set(p.x, this.surfaceY(), p.z);
-      f.root.visible = true;
+      if (!f.pendingModel) f.root.visible = true;
       f.animator.play('idle');
     });
   }
@@ -316,6 +333,7 @@ export class Party {
 
   private walkTo(f: PartyFigure, t: Tile) {
     f.tile = { ...t };
+    f.idleDelay = 0;
     const p = this.tileToWorld(t.col, t.row);
     f.target = new THREE.Vector3(p.x, 0, p.z);
   }
@@ -385,9 +403,20 @@ export class Party {
       if (!frozen) f.root.position.y = surface;
       if (!f.target || (frozen && !this.rush)) {
         if (f.moving && !f.target) {
-          f.moving = false;
-          f.inner.position.y = 0;
-          f.animator.play('idle');
+          if (frozen) {
+            f.moving = false;
+            f.idleDelay = 0;
+            f.inner.position.y = 0;
+            f.animator.play('idle');
+          } else {
+            f.idleDelay -= delta;
+            if (f.idleDelay <= 0) {
+              f.moving = false;
+              f.idleDelay = 0;
+              f.inner.position.y = 0;
+              f.animator.play('idle');
+            }
+          }
         }
         continue;
       }
@@ -403,6 +432,7 @@ export class Party {
       const step = stepSpeed * delta;
       if (!f.moving) {
         f.moving = true;
+        f.idleDelay = 0;
         f.animator.play('run', { timeScale: f.animator.runTimeScale(stepSpeed) });
       }
       if (dist > 0.001) f.root.rotation.y = Math.atan2(dx, dz);
@@ -410,6 +440,7 @@ export class Party {
         pos.x = f.target.x;
         pos.z = f.target.z;
         f.target = null;
+        f.idleDelay = 0.18;
       } else {
         pos.x += (dx / dist) * step;
         pos.z += (dz / dist) * step;

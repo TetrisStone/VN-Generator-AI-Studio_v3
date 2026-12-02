@@ -760,7 +760,9 @@ const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<
                 : { maxHp: DEFAULT_HERO_STATS.maxHp, atk: DEFAULT_HERO_STATS.atk, def: DEFAULT_HERO_STATS.def, ini: DEFAULT_HERO_STATS.ini };
         const base: BattleStats = bs ?? fallbackBase;
         const next: BattleStats = { ...base };
-        if (key === 'abilityId' || key === 'attackRange') {
+        if (key === 'abilityId') {
+            (next as any)[key] = raw; // keep '' so resolveHeroStats doesn't fall back to class default
+        } else if (key === 'attackRange') {
             (next as any)[key] = raw || undefined;
         } else {
             const v = parseFloat(raw);

@@ -16,6 +16,7 @@ import {
   defaultAbilityApproach,
   isCombatClipKey,
   resolveImpactTime,
+  sanitizeCharacterMaterials,
   setBattleWeaponsVisible,
   stripRootMotion,
 } from '../../battle/animation';
@@ -248,15 +249,9 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
       model.traverse((o: any) => {
         if (o.isMesh) {
           o.frustumCulled = false;
-          const mats = Array.isArray(o.material) ? o.material : [o.material];
-          mats.forEach((m: any) => {
-            if (m?.map) {
-              m.map.colorSpace = THREE.SRGBColorSpace;
-              m.map.needsUpdate = true;
-            }
-          });
         }
       });
+      sanitizeCharacterMaterials(model);
 
       const box = computeCharacterBounds(model);
       const size = box.getSize(new THREE.Vector3());

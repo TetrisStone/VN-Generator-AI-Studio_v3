@@ -217,7 +217,7 @@ export function resolveTargets(s: BattleState, actor: Combatant, actionId: Actio
   if (actionId === 'block') return [actor];
   if (actionId === 'move') return [actor];
   if (actionId === 'spark_heal') {
-    const pool = livingAllies.filter(c => !c.isSpark);
+    const pool = livingAllies.filter(c => !c.isSpark && (c.status === 'dizzy' || (c.status === 'active' && c.hp < c.stats.maxHp)));
     return pickOne(pool);
   }
   if (actionId === 'spark_drain') {
@@ -270,7 +270,7 @@ export function validTargets(s: BattleState, actorId: string, actionId: ActionId
   if (!actor) return [];
   if (actionId === 'normal_hit' || actionId === 'heavy_hit') return attackableTargets(s, actor.side);
   if (actionId === 'block' || actionId === 'move') return [actor];
-  if (actionId === 'spark_heal') return s.combatants.filter(c => c.side === actor.side && !c.isSpark && c.status !== 'defeated');
+  if (actionId === 'spark_heal') return s.combatants.filter(c => c.side === actor.side && !c.isSpark && (c.status === 'dizzy' || (c.status === 'active' && c.hp < c.stats.maxHp)));
   if (actionId === 'spark_drain') return enemiesOf(s).filter(e => e.status === 'active' && e.stats.maxKraft > 0);
   const ab = getAbility(actor.stats.abilityId);
   if (!ab) return [];
@@ -332,7 +332,7 @@ export function actionUnavailableReason(s: BattleState, actorId: string, actionI
     if (!isSparkAction) return 'Nur für Kämpfer.';
     if (s.sparkActionUsed) return 'Spark-Aktion in diesem Zug bereits genutzt.';
     const pool = validTargets(s, actor.id, actionId);
-    if (pool.length === 0) return 'Kein gültiges Ziel.';
+    if (pool.length === 0) return actionId === 'spark_heal' ? 'Alle Verbündeten haben volle LP.' : 'Kein gültiges Ziel.';
     return null;
   }
 
@@ -701,9 +701,15 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
         const delta = Math.round(rng.range(SPARK_HEAL_DIZZY_MIN, SPARK_HEAL_DIZZY_MAX));
         t.recovery = Math.min(DIZZY_RECOVERY_TARGET, t.recovery + delta);
         ev.push({ type: 'spark_heal', targetId: t.id, recovery: t.recovery, delta, maxRecovery: DIZZY_RECOVERY_TARGET });
+        if (t.hp > 0 && t.hp < t.stats.maxHp) {
+          const ratio = rng.range(SPARK_HEAL_ACTIVE_MIN, SPARK_HEAL_ACTIVE_MAX);
+          const before = t.hp;
+          t.hp = Math.min(t.stats.maxHp, t.hp + Math.max(1, Math.round(t.stats.maxHp * ratio)));
+          ev.push({ type: 'heal', targetId: t.id, amount: t.hp - before, hp: t.hp });
+        }
         if (t.recovery >= DIZZY_RECOVERY_TARGET) {
           t.status = 'active';
-          t.hp = Math.max(1, Math.round(t.stats.maxHp * DIZZY_RECOVERY_HP));
+          t.hp = Math.max(t.hp, Math.max(1, Math.round(t.stats.maxHp * DIZZY_RECOVERY_HP)));
           t.recovery = 0;
           t.dizzySince = null;
           ev.push({ type: 'revive', id: t.id, hp: t.hp });
