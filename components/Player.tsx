@@ -82,10 +82,18 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
   // Find current chapter
   const currentChapter = currentScene?.chapterId ? chapters.find(c => c.id === currentScene.chapterId) : undefined;
   
-  // Logic: Active characters are those present in the scene logic (for AI context)
+  // Designated player character (protagonist), if configured for this project
+  const playerCharacter = characters.find(c => c.isPlayer);
+
+  // Logic: Active NPC characters present in the scene (for AI context)
   const activeCharacters = currentScene?.characters
-    .map(sc => characters.find(c => c.id === sc.characterId))
+    .map(sc => characters.find(c => c.id === sc.characterId && !c.isPlayer))
     .filter((c): c is Character => !!c) || [];
+
+  // Characters selectable in the ComfyUI Event CG modal (NPCs + optional player character)
+  const comfySelectableCharacters = playerCharacter
+    ? [...activeCharacters, playerCharacter]
+    : activeCharacters;
 
   const populateComfyFieldsForCharacter = (char: Character | undefined) => {
     if (!char) {
@@ -156,9 +164,9 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     loadComfyModels();
 
     // Pre-select first character with trigger, LoRA or prompts
-    const charWithTrigger = activeCharacters.find(c => !!c.imagePrompts?.trigger?.trim() || !!c.imagePrompts?.loraFileName);
-    const charWithAnyPrompt = activeCharacters.find(c => !!c.imagePrompts?.face || !!c.imagePrompts?.clothes || !!c.aiImagePrompt);
-    const initialChar = charWithTrigger || charWithAnyPrompt || (activeCharacters.length > 0 ? activeCharacters[0] : undefined);
+    const charWithTrigger = comfySelectableCharacters.find(c => !!c.imagePrompts?.trigger?.trim() || !!c.imagePrompts?.loraFileName);
+    const charWithAnyPrompt = comfySelectableCharacters.find(c => !!c.imagePrompts?.face || !!c.imagePrompts?.clothes || !!c.aiImagePrompt);
+    const initialChar = charWithTrigger || charWithAnyPrompt || (comfySelectableCharacters.length > 0 ? comfySelectableCharacters[0] : undefined);
 
     populateComfyFieldsForCharacter(initialChar);
     setComfyModifiers('');
@@ -166,8 +174,17 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     setComfyParticipants('');
   };
 
+  const hasPortraitImage = (c: Character) =>
+    !!c.imageSrc || !!(c.emotions && Object.values(c.emotions).some(v => !!v));
+
   // Logic: Visible characters are strictly those with an imageSrc or any emotion image.
-  const visibleCharacters = activeCharacters.filter(c => !!c.imageSrc || (c.emotions && Object.values(c.emotions).some(v => !!v)));
+  // The player character is shown on stage only if explicitly enabled per project.
+  const visibleCharacters = [
+    ...activeCharacters.filter(hasPortraitImage),
+    ...(playerCharacter && playerCharacter.showPlayerPortraitInScene && hasPortraitImage(playerCharacter)
+      ? [playerCharacter]
+      : []),
+  ];
 
   // Derive latest emotion for each character from chat history
   const latestEmotions = React.useMemo(() => {
@@ -219,13 +236,24 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
 
     if (allFactions.length > 0 || allLocations.length > 0) {
       setIsLoreLoading(true);
-      const activeChars = currentScene.characters.map(sc => {
-        const baseChar = characters.find(c => c.id === sc.characterId);
-        return {
-          name: baseChar?.name || 'Unbekannt',
-          defaultDescription: baseChar?.defaultDescription || '',
-        };
-      });
+      const activeChars = currentScene.characters
+        .map(sc => {
+          const baseChar = characters.find(c => c.id === sc.characterId && !c.isPlayer);
+          if (!baseChar) return null;
+          return {
+            name: baseChar.name || 'Unbekannt',
+            defaultDescription: baseChar.defaultDescription || '',
+          };
+        })
+        .filter((c): c is { name: string; defaultDescription: string } => c !== null);
+
+      const playerCharForLore = characters.find(c => c.isPlayer);
+      if (playerCharForLore) {
+        activeChars.unshift({
+          name: `${playerCharForLore.name} (Spieler)`,
+          defaultDescription: playerCharForLore.defaultDescription || '',
+        });
+      }
 
       selectRelevantLore({
         sceneName: currentScene.name,
@@ -714,12 +742,9 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
           ))}
       </div>
 
-      {/* Opaque Solid Shadow Layer at bottom (verhindert Sichtbarkeit halber Charaktere) */}
-      <div className="absolute bottom-0 left-0 right-0 z-[15] h-[26vh] bg-black pointer-events-none" />
-
-      {/* Character Layer - Positioned above the background, below UI */}
+      {/* Character Layer - Full-body portraits anchored to the bottom edge */}
       {/* We use visibleCharacters map to ensure characters without portraits don't take up layout space */}
-      <div className="absolute bottom-[25vh] left-0 right-0 z-20 flex justify-center items-end px-10 h-[65vh] pointer-events-none">
+      <div className="absolute bottom-0 left-0 right-0 z-20 flex justify-center items-end px-10 h-[92vh] pointer-events-none">
         {visibleCharacters.map((char, idx) => {
            const currentEmotion = latestEmotions[char.id] || 'idle';
            let currentSrc = char.imageSrc;
@@ -730,7 +755,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
            return (
              <div 
                 key={char.id} 
-                className="relative transition-transform duration-500 transform"
+                className="relative transition-transform duration-500 transform flex items-end"
                 style={{ 
                    zIndex: 20 + idx, 
                    marginLeft: idx > 0 ? '-50px' : '0',
@@ -741,10 +766,10 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                   <AsyncImage 
                     src={currentSrc} 
                     alt={char.name} 
-                    className="max-h-[65vh] w-auto object-contain drop-shadow-2xl"
+                    className="max-h-[90vh] w-auto object-contain object-bottom drop-shadow-2xl"
                   />
                 )}
-               <div className="absolute bottom-2 left-0 right-0 text-center">
+               <div className="absolute bottom-[27vh] left-0 right-0 text-center">
                   <span className="bg-black/60 text-white px-2 py-0.5 rounded text-xs md:text-sm backdrop-blur-sm">{char.name}</span>
                </div>
              </div>
@@ -769,9 +794,9 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
         </div>
       )}
 
-      {/* UI Layer - Chat Box (Höhe reduziert auf 26vh) */}
-      <div className="absolute bottom-0 left-0 right-0 z-30 p-2 md:p-4 pt-10 md:pt-14 bg-gradient-to-t from-black via-black via-80% to-transparent">
-        <div className="max-w-4xl mx-auto bg-black/85 border border-gray-700/80 rounded-xl backdrop-blur-md shadow-2xl overflow-hidden flex flex-col h-[26vh] md:h-[26vh]">
+      {/* UI Layer - Transparent Chat Box (full-body portraits stay visible behind it) */}
+      <div className="absolute bottom-0 left-0 right-0 z-30 p-2 md:p-4 pointer-events-none">
+        <div className="max-w-4xl mx-auto bg-transparent border border-white/40 rounded-xl shadow-2xl overflow-hidden flex flex-col h-[26vh] md:h-[26vh] pointer-events-auto">
           
           {/* Chat History */}
           <div ref={scrollRef} className="flex-1 overflow-y-auto p-2 md:p-4 space-y-3 md:space-y-4">
@@ -781,8 +806,10 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
               const isSystem = msg.sender === 'system';
               
               if (isSystem) return (
-                <div key={i} className="text-center text-yellow-500 italic text-xs md:text-sm my-2 md:my-4 px-4 md:px-8">
-                  {msg.text}
+                <div key={i} className="text-center my-2 md:my-3 px-4 md:px-8">
+                  <span className="inline-block bg-black/65 text-yellow-400 italic text-xs md:text-sm px-3 py-1 rounded-lg shadow">
+                    {msg.text}
+                  </span>
                 </div>
               );
 
@@ -798,11 +825,11 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
 
               return (
                 <div key={i} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-                   <div className="text-[10px] md:text-xs text-gray-400 mb-0.5 md:mb-1 px-1">
-                     {isUser ? 'You' : (char?.name || 'Unknown')}
+                   <div className="text-[10px] md:text-xs text-gray-200 mb-0.5 md:mb-1 px-1.5 py-0.5 rounded bg-black/55 font-medium shadow-sm">
+                     {isUser ? (playerCharacter?.name || 'You') : (char?.name || 'Unknown')}
                    </div>
                    <div 
-                      className={`px-3 py-1.5 md:px-4 md:py-2 rounded-lg max-w-[90%] md:max-w-[85%] text-xs md:text-sm leading-relaxed ${
+                      className={`px-3 py-1.5 md:px-4 md:py-2 rounded-lg max-w-[90%] md:max-w-[85%] text-xs md:text-sm leading-relaxed shadow-md ${
                         isUser 
                           ? 'bg-emerald-600 text-white rounded-br-none' 
                           : 'bg-gray-800 text-white rounded-bl-none border border-gray-700'
@@ -815,7 +842,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
               );
             })}
             {state.isProcessing && (
-              <div className="flex items-center gap-1.5 text-gray-500 text-xs md:text-sm px-2 md:px-4">
+              <div className="inline-flex items-center gap-1.5 text-gray-200 bg-black/60 rounded-full px-3 py-1 text-xs md:text-sm">
                 <RefreshCw className="animate-spin" size={12} /> AI is thinking...
               </div>
             )}
@@ -823,7 +850,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
             {/* System Message inside chat when goal reached */}
             {goalReached && (
                 <div className="text-center my-2 md:my-4 animate-in fade-in zoom-in duration-300">
-                    <span className="bg-emerald-900/50 text-emerald-300 border border-emerald-600/50 px-2 py-1 md:px-3 rounded-full text-[10px] md:text-xs font-bold">
+                    <span className="bg-emerald-900/85 text-emerald-200 border border-emerald-500/70 px-2.5 py-1 md:px-3 rounded-full text-[10px] md:text-xs font-bold shadow">
                         ★ Objective Complete
                     </span>
                 </div>
@@ -831,9 +858,9 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
           </div>
 
           {/* Input Area */}
-          <div className="p-2 md:p-4 border-t border-gray-700 bg-gray-900/50 flex flex-col gap-1.5">
+          <div className="p-2 md:p-3 border-t border-white/25 bg-transparent flex flex-col gap-1.5">
              {isLoreLoading && (
-                <div className="flex items-center gap-1.5 text-yellow-400 text-[11px] px-1 animate-pulse">
+                <div className="inline-flex items-center gap-1.5 text-yellow-300 bg-black/60 rounded px-2 py-0.5 text-[11px] self-start animate-pulse">
                    <Loader2 size={12} className="animate-spin" /> Lore wird geladen...
                 </div>
              )}
@@ -842,7 +869,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                   id="save-btn"
                   onClick={handleSaveGame} 
                   disabled={isSaving}
-                  className="bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-gray-300 p-2 md:p-3 rounded-lg transition-colors flex items-center justify-center min-w-[40px] md:min-w-[50px]"
+                  className="bg-gray-800/85 hover:bg-gray-700 disabled:opacity-50 text-gray-200 p-2 md:p-3 rounded-lg border border-white/20 transition-colors flex items-center justify-center min-w-[40px] md:min-w-[50px]"
                   title="Save Current Progress"
                 >
                   {!isSaving && <Save size={16} />}
@@ -850,7 +877,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                 
                 <input
                   type="text"
-                  className="flex-1 bg-gray-800 border border-gray-600 rounded-lg px-3 py-2 md:px-4 md:py-3 text-xs md:text-sm text-white focus:border-emerald-500 outline-none transition-colors"
+                  className="flex-1 bg-gray-900/75 border border-white/30 rounded-lg px-3 py-2 md:px-4 md:py-3 text-xs md:text-sm text-white placeholder-gray-300 focus:border-emerald-400 outline-none transition-colors"
                   placeholder={goalReached ? "Keep chatting or leave..." : isLoreLoading ? "Lore wird geladen..." : "What do you say/do?"}
                   value={userInput}
                   onChange={(e) => setUserInput(e.target.value)}
@@ -898,19 +925,19 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                           <select
                               value={comfySelectedCharId}
                               onChange={(e) => {
-                                  const selected = activeCharacters.find(c => c.id === e.target.value);
+                                  const selected = comfySelectableCharacters.find(c => c.id === e.target.value);
                                   populateComfyFieldsForCharacter(selected);
                               }}
                               disabled={isComfyGenerating}
                               className="w-full bg-gray-900 border border-gray-700 rounded-lg p-2.5 text-white text-xs md:text-sm focus:border-purple-500 outline-none"
                           >
                               <option value="">-- Kein Charakter (Standard / Freitext) --</option>
-                              {activeCharacters.map(char => {
+                              {comfySelectableCharacters.map(char => {
                                   const hasTrigger = !!char.imagePrompts?.trigger?.trim();
                                   const triggerText = hasTrigger ? ` [LoRA: ${char.imagePrompts?.trigger}]` : '';
                                   return (
                                       <option key={char.id} value={char.id}>
-                                          {char.name}{triggerText}
+                                          {char.name}{char.isPlayer ? ' (Spieler)' : ''}{triggerText}
                                       </option>
                                   );
                               })}

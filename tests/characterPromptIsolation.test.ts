@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createCharacterAliasMap,
   formatActiveCharactersPrompt,
+  formatPlayerPrompt,
   validateAndSanitizeGameTurnResponse,
 } from '../services/geminiService';
 
@@ -103,5 +104,24 @@ describe('Character alias mapping and prompt isolation', () => {
     expect(validated!.relationshipUpdates).toEqual([
       { characterId: '11111111-1111-1111-1111-111111111111', change: 5, reason: 'Freundliche Begrüßung' },
     ]);
+  });
+
+  it('formats a dedicated <player> prompt block and returns empty string when unset', () => {
+    expect(formatPlayerPrompt(null)).toBe('');
+    expect(formatPlayerPrompt(undefined)).toBe('');
+    expect(formatPlayerPrompt({ name: '   ', defaultDescription: 'x' })).toBe('');
+
+    const block = formatPlayerPrompt({
+      name: 'Spark',
+      defaultDescription: 'Ein geheimnisvoller Wanderer.',
+      lore: 'Trägt ein blaues Amulett.',
+    });
+
+    expect(block).toContain('<player name="Spark">');
+    expect(block).toContain('</player>');
+    expect(block).toContain('"Player", "Spieler", "User", or "Spark"');
+    expect(block).toContain('<description>\n    Ein geheimnisvoller Wanderer.\n  </description>');
+    expect(block).toContain('<lore>\n    Trägt ein blaues Amulett.\n  </lore>');
+    expect(block).toContain('NEVER generate dialogue, thoughts, or characterResponses on behalf of "Spark"');
   });
 });

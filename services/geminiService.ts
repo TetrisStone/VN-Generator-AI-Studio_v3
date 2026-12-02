@@ -147,6 +147,27 @@ export function formatActiveCharactersPrompt(chars: ReadonlyArray<PromptCharacte
   return `<active_characters>\n${blocks.join('\n\n')}\n</active_characters>`;
 }
 
+export function formatPlayerPrompt(playerChar?: Pick<Character, 'name' | 'defaultDescription' | 'lore'> | null): string {
+  if (!playerChar || !playerChar.name?.trim()) return '';
+  const name = playerChar.name.trim();
+  const safeName = escapeXmlAttr(name);
+  const sections: string[] = [
+    `  The user controls and plays as "${name}". Any mention of "Player", "Spieler", "User", or "${name}" in lore, scenes, or character descriptions refers to this same player character.`,
+  ];
+
+  if (playerChar.defaultDescription && playerChar.defaultDescription.trim()) {
+    sections.push(`  <description>\n${indentBlock(playerChar.defaultDescription, 4)}\n  </description>`);
+  }
+  if (playerChar.lore && playerChar.lore.trim()) {
+    sections.push(`  <lore>\n${indentBlock(playerChar.lore, 4)}\n  </lore>`);
+  }
+  sections.push(
+    `  CRITICAL: NEVER generate dialogue, thoughts, or characterResponses on behalf of "${name}". Only portray the NPCs listed in <active_characters> (or "narrator").`
+  );
+
+  return `PLAYER CHARACTER (Controlled by the User):\n<player name="${safeName}">\n${sections.join('\n')}\n</player>\n`;
+}
+
 function buildResponseSchema(activeCharacterIds: string[]): Schema {
   // 'narrator' and 'system' always allowed for narration and system messages
   const allowedCharacterIds = Array.from(new Set([...activeCharacterIds, 'narrator', 'system']));
@@ -663,17 +684,20 @@ export const generateSceneSummary = async (
     history: ChatMessage[],
     worldInfo?: WorldInfo
 ): Promise<SceneSummaryResult> => {
-    // Identify characters by ID & name for the prompt
+    const playerChar = characters.find(c => c.isPlayer);
+    const playerLabel = playerChar?.name?.trim() ? `${playerChar.name.trim()} (Player)` : 'Player';
+
+    // Identify NPC characters by ID & name for the prompt
     const sceneCharsWithIds = scene.characters
         .map(sc => {
-            const char = characters.find(c => c.id === sc.characterId);
+            const char = characters.find(c => c.id === sc.characterId && !c.isPlayer);
             return char ? `[ID: ${char.id}] ${char.name}` : null;
         })
         .filter(Boolean)
         .join(", ");
 
     const chatLog = history.map(msg => {
-        const senderName = msg.sender === 'user' ? 'Player' : 
+        const senderName = msg.sender === 'user' ? playerLabel : 
                            msg.sender === 'system' ? 'System' : 
                            characters.find(c => c.id === msg.characterId)?.name || 'Unknown';
         return `${senderName}: ${msg.text}`;
@@ -683,6 +707,7 @@ export const generateSceneSummary = async (
         Task: Summarize the following Visual Novel scene for a persistent Story Log.
         Scene Name: ${scene.name}
         Location: ${scene.locationName || 'Unknown'}
+        ${playerChar?.name?.trim() ? `Player Character: ${playerChar.name.trim()}` : ''}
         Characters Present: ${sceneCharsWithIds}
 
         Conversation History:
@@ -738,7 +763,12 @@ export const generateAutoScene = async (
     customPrompt?: string,
     assets?: AssetItem[]
 ): Promise<Partial<Scene> & { suggestedBackgroundSrc?: string }> => {
-    const charList = allCharacters.map(c => `ID: ${c.id} | Name: ${c.name} | Role: ${c.defaultDescription}${c.aiInstructions?.trim() ? ` | AI Instructions: ${c.aiInstructions.trim()}` : ''}`).join('\n');
+    const playerChar = allCharacters.find(c => c.isPlayer);
+    const npcCharacters = allCharacters.filter(c => !c.isPlayer);
+    const charList = npcCharacters.map(c => `ID: ${c.id} | Name: ${c.name} | Role: ${c.defaultDescription}${c.aiInstructions?.trim() ? ` | AI Instructions: ${c.aiInstructions.trim()}` : ''}`).join('\n');
+    const playerBlock = playerChar
+      ? `\n        PLAYER CHARACTER (Protagonist controlled by the user — do NOT include in the "characters" output array):\n        Name: ${playerChar.name} | Description: ${playerChar.defaultDescription || 'None'}\n`
+      : '';
     
     const recentEvents = storyLog.slice(-5).map(e => `[${e.sceneName}] ${e.summary}`).join('\n');
 
@@ -752,8 +782,8 @@ export const generateAutoScene = async (
         
         WORLD SETTING:
         ${worldInfo.description}
-        
-        AVAILABLE CHARACTERS:
+        ${playerBlock}
+        AVAILABLE NPC CHARACTERS:
         ${charList}
 
         AVAILABLE SCENE BACKGROUND ASSETS IN LIBRARY:
@@ -766,8 +796,8 @@ export const generateAutoScene = async (
 
         INSTRUCTIONS:
         1. Design a scene that logically follows the recent events OR creates a "Quality of Life" bonding moment / side quest.
-        2. DO NOT invent new characters. Use ONLY the IDs provided in the list above.
-        3. Pick 1-3 characters to include.
+        2. DO NOT invent new characters. Use ONLY the NPC IDs provided in the list above.
+        3. Pick 1-3 NPC characters to include.
         4. Define a clear location, description, and goal.
         5. If a background asset from the AVAILABLE SCENE BACKGROUND ASSETS IN LIBRARY matches the scene location/setting, set "suggestedBackgroundSrc" to its exact Asset ID.
         6. Provide hidden AI instructions on how the characters should behave in this specific context.
@@ -776,7 +806,7 @@ export const generateAutoScene = async (
     `;
 
     try {
-        const allCharacterIds = allCharacters.map(c => c.id);
+        const allCharacterIds = npcCharacters.map(c => c.id);
         const sceneGenSchema = buildSceneGenSchema(allCharacterIds);
 
         const { json } = await callLLM(worldInfo, prompt, sceneGenSchema, "gemini-3.6-flash", true);
@@ -1088,9 +1118,10 @@ export const generateGameTurn = async (
   prefetchedLoreIds?: string[]
 ): Promise<AIResponse> => {
   // 1. Construct the Context
+  const playerChar = allCharacters.find(c => c.isPlayer) || null;
   const activeChars = scene.characters.map(sc => {
     const baseChar = allCharacters.find(c => c.id === sc.characterId);
-    if (!baseChar) return null;
+    if (!baseChar || baseChar.isPlayer) return null;
 
     // --- Format Relationship Logic if enabled ---
     let relContext = '';
@@ -1371,6 +1402,8 @@ export const generateGameTurn = async (
   }));
 
   const activeCharactersBlock = formatActiveCharactersPrompt(promptCharacters);
+  const playerContextBlock = formatPlayerPrompt(playerChar);
+  const playerDisplayLabel = playerChar?.name?.trim() ? `${playerChar.name.trim()} (Player)` : 'Player';
 
   const systemPrompt = `
     You are the Game Master and Engine for a Visual Novel.
@@ -1390,8 +1423,9 @@ export const generateGameTurn = async (
     ${aiEnvironmentLayout}
 
     ${goalInstruction}
-    
-    ACTIVE CHARACTERS IN SCENE:
+
+    ${playerContextBlock}
+    ACTIVE CHARACTERS IN SCENE (NPCs portrayed by you):
     ${activeCharactersBlock}
     
     INSTRUCTIONS:
@@ -1406,7 +1440,7 @@ export const generateGameTurn = async (
 
   // 2. Format History for Gemini
   const recentHistory = history.slice(-10).map(msg => {
-    if (msg.sender === 'user') return `Player: ${msg.text}`;
+    if (msg.sender === 'user') return `${playerDisplayLabel}: ${msg.text}`;
     const speaker = allCharacters.find(c => c.id === msg.characterId);
     if (!speaker) return `Narrator: ${msg.text}`;
     const alias = aliasMap.idToAlias.get(speaker.id);
@@ -1423,7 +1457,7 @@ export const generateGameTurn = async (
 
   const currentSituationBlock = `CURRENT SITUATION (most important – always respect this):
     - Location: ${scene.locationName || 'Unknown Location'} – ${locationSummary}
-    - Characters present: ${charactersPresentText || 'None'}
+    ${playerChar?.name?.trim() ? `- Player character: ${playerChar.name.trim()}\n    ` : ''}- NPCs present: ${charactersPresentText || 'None'}
     - Scene goal: ${sceneGoalText}`;
 
   const fullPrompt = `
@@ -1434,7 +1468,7 @@ export const generateGameTurn = async (
 
     ${currentSituationBlock}
 
-    CURRENT PLAYER INPUT:
+    CURRENT PLAYER INPUT (${playerDisplayLabel}):
     "${currentInput}"
   `;
 

@@ -864,6 +864,11 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 <div>
                      <div className="flex items-center gap-2 flex-wrap">
                        <h3 className="text-xl font-bold text-white">{character.name}</h3>
+                       {character.isPlayer && (
+                         <span className="text-xs px-2.5 py-0.5 rounded border bg-indigo-950/90 border-indigo-500/70 text-indigo-200 font-semibold flex items-center gap-1 shadow-sm">
+                           🎮 Spieler-Charakter
+                         </span>
+                       )}
                        <span className={`text-xs px-2.5 py-0.5 rounded border ${charGroup.badgeBg} ${charGroup.badgeBorder} ${charGroup.textColor} font-semibold flex items-center gap-1.5 shadow-sm`}>
                          <span>{charGroup.icon}</span> {charGroup.label}
                        </span>
@@ -885,6 +890,41 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                         <input className="w-full bg-gray-800 border border-gray-700 rounded p-2 text-white" value={character.rpgColor} onChange={e => onChange({ rpgColor: e.target.value })} />
                     </div>
                 </div>
+            </div>
+
+            {/* Player Character Designation */}
+            <div className={`p-3.5 rounded-xl border space-y-2.5 transition-colors ${character.isPlayer ? 'bg-indigo-950/40 border-indigo-500/60' : 'bg-gray-950/80 border-gray-800'}`}>
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                        type="checkbox"
+                        className="mt-0.5 accent-indigo-500"
+                        checked={!!character.isPlayer}
+                        onChange={e => onChange({ isPlayer: e.target.checked })}
+                    />
+                    <div className="text-xs">
+                        <div className="font-bold text-indigo-300">🎮 Als Spieler-Charakter (Protagonist) markieren</div>
+                        <p className="text-[11px] text-gray-400 mt-0.5 leading-relaxed">
+                            Maximal ein Charakter pro Projekt. Wird im VN-Chat als Spielername angezeigt und dem KI-Spielleiter automatisch als deine Spielfigur übergeben (die KI spricht niemals für ihn).
+                        </p>
+                    </div>
+                </label>
+
+                {character.isPlayer && (
+                    <label className="flex items-start gap-2.5 pl-6 pt-2 border-t border-indigo-800/40 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            className="mt-0.5 accent-indigo-500"
+                            checked={!!character.showPlayerPortraitInScene}
+                            onChange={e => onChange({ showPlayerPortraitInScene: e.target.checked })}
+                        />
+                        <div className="text-xs">
+                            <div className="font-semibold text-gray-200">Portrait auf der Bühne in VN-Szenen anzeigen</div>
+                            <p className="text-[11px] text-gray-400 mt-0.5">
+                                Aus = klassische Ich-Perspektive ohne eigenes Portrait. An = Portrait wird in VN-Szenen mit eingeblendet (sofern ein Bild hinterlegt ist).
+                            </p>
+                        </div>
+                    </label>
+                )}
             </div>
 
             {/* Structure & Categorization */}
@@ -919,20 +959,22 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 <textarea className="w-full bg-gray-800 border border-gray-700 rounded p-2 h-24 text-white" value={character.defaultDescription} onChange={e => onChange({ defaultDescription: e.target.value })} />
             </div>
 
-            <div className="bg-gray-950/70 p-3.5 rounded-lg border border-emerald-900/40 space-y-1.5">
-                <label className="text-xs font-bold text-emerald-400 uppercase flex items-center gap-1.5">
-                    <Terminal size={13} /> KI-Spielanweisungen (AI Instructions)
-                </label>
-                <textarea
-                    className="w-full bg-gray-900 border border-gray-700 rounded p-2 h-24 text-xs text-emerald-200 font-mono focus:border-emerald-500 outline-none"
-                    placeholder="Anweisungen an die KI, wie dieser Charakter gespielt werden soll (z.B. Sprachstil, Ticks, Geheimnisse, Grenzen, typische Reaktionen)..."
-                    value={character.aiInstructions || ''}
-                    onChange={e => onChange({ aiInstructions: e.target.value })}
-                />
-                <p className="text-[11px] text-gray-400">
-                    Wird dem KI-Spielleiter als verbindliche Spielanweisung für diesen Charakter übergeben (für Spieler unsichtbar).
-                </p>
-            </div>
+            {!character.isPlayer && (
+                <div className="bg-gray-950/70 p-3.5 rounded-lg border border-emerald-900/40 space-y-1.5">
+                    <label className="text-xs font-bold text-emerald-400 uppercase flex items-center gap-1.5">
+                        <Terminal size={13} /> KI-Spielanweisungen (AI Instructions)
+                    </label>
+                    <textarea
+                        className="w-full bg-gray-900 border border-gray-700 rounded p-2 h-24 text-xs text-emerald-200 font-mono focus:border-emerald-500 outline-none"
+                        placeholder="Anweisungen an die KI, wie dieser Charakter gespielt werden soll (z.B. Sprachstil, Ticks, Geheimnisse, Grenzen, typische Reaktionen)..."
+                        value={character.aiInstructions || ''}
+                        onChange={e => onChange({ aiInstructions: e.target.value })}
+                    />
+                    <p className="text-[11px] text-gray-400">
+                        Wird dem KI-Spielleiter als verbindliche Spielanweisung für diesen Charakter übergeben (für Spieler unsichtbar).
+                    </p>
+                </div>
+            )}
 
             {/* STRUCTURED IMAGE PROMPTS (COMFYUI / LORA) */}
             <div className="bg-gray-800/90 p-4 rounded-lg border border-purple-900/40 space-y-3 shadow-inner">
@@ -1321,7 +1363,8 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 </div>
             </div>
 
-            {/* RELATIONSHIP SYSTEM EDITOR */}
+            {/* RELATIONSHIP SYSTEM EDITOR (NPCs only) */}
+            {!character.isPlayer && (
             <div className="bg-gray-800 p-4 rounded border border-gray-700">
                 <div className="flex justify-between items-center mb-4">
                      <h4 className="font-bold text-pink-400 flex items-center gap-2"><Heart size={16}/> Relationship System</h4>
@@ -1521,6 +1564,7 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                     </div>
                 )}
             </div>
+            )}
             
             {/* Battle stats (new battle system, stage 1) */}
             <BattleStatsEditor character={character} onChange={onChange} />
@@ -1693,9 +1737,18 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
 
             <div className="bg-gray-800 p-4 rounded-xl border border-gray-700">
                 <label className="flex items-center gap-2 text-sm font-bold text-emerald-400 mb-4"><Users size={18} /> CHARACTERS & ROLES</label>
+                {(() => {
+                    const playerChar = characters.find(c => c.isPlayer);
+                    if (!playerChar) return null;
+                    return (
+                        <div className="mb-4 px-3 py-2 rounded-lg bg-indigo-950/50 border border-indigo-500/40 text-xs text-indigo-200 flex items-center justify-between gap-2">
+                            <span>🎮 <b>Spieler-Charakter: {playerChar.name}</b> — nimmt automatisch als Spieler teil (wird nicht von der KI gesteuert).</span>
+                        </div>
+                    );
+                })()}
                 <div className="space-y-4">
                     {CHARACTER_GROUPS.map(group => {
-                        const groupChars = characters.filter(c => getCharacterGroupKey(c) === group.id);
+                        const groupChars = characters.filter(c => !c.isPlayer && getCharacterGroupKey(c) === group.id);
                         if (groupChars.length === 0) return null;
                         return (
                             <div key={group.id} className="space-y-1.5">
@@ -2956,9 +3009,16 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                                                             <div className="min-w-0 flex-1">
                                                                                 <div className="flex items-center justify-between gap-1">
                                                                                     <span className="font-bold text-white truncate">{c.name}</span>
-                                                                                    <span className={`text-[9px] px-1.5 py-0.2 rounded border ${charGroup.badgeBg} ${charGroup.badgeBorder} ${charGroup.textColor} font-semibold flex-shrink-0`}>
-                                                                                        {charGroup.shortLabel}
-                                                                                    </span>
+                                                                                    <div className="flex items-center gap-1 flex-shrink-0">
+                                                                                        {c.isPlayer && (
+                                                                                            <span className="text-[9px] px-1.5 py-0.2 rounded border bg-indigo-950/90 border-indigo-500/70 text-indigo-200 font-semibold">
+                                                                                                🎮 Spieler
+                                                                                            </span>
+                                                                                        )}
+                                                                                        <span className={`text-[9px] px-1.5 py-0.2 rounded border ${charGroup.badgeBg} ${charGroup.badgeBorder} ${charGroup.textColor} font-semibold`}>
+                                                                                            {charGroup.shortLabel}
+                                                                                        </span>
+                                                                                    </div>
                                                                                 </div>
                                                                                 <div className="text-[10px] text-gray-400 truncate mt-0.5">{c.defaultDescription || 'Keine Beschreibung'}</div>
                                                                             </div>
@@ -2990,7 +3050,13 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                         key={selectedId}
                                         character={props.characters.find(c => c.id === selectedId)!}
                                         assets={props.assets}
-                                        onChange={(u) => props.onUpdateCharacters(props.characters.map(x => x.id === selectedId ? { ...x, ...u } : x))}
+                                        onChange={(u) => {
+                                            props.onUpdateCharacters(props.characters.map(x => {
+                                                if (x.id === selectedId) return { ...x, ...u };
+                                                if (u.isPlayer === true && x.isPlayer) return { ...x, isPlayer: false };
+                                                return x;
+                                            }));
+                                        }}
                                         onDelete={() => {
                                             props.onUpdateCharacters(props.characters.filter(x => x.id !== selectedId));
                                             setSelectedId(null);

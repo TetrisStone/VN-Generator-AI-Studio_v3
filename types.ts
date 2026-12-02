@@ -100,6 +100,10 @@ export interface Character {
   // Categorization & Structure
   importance?: CharacterImportance;
   alignment?: CharacterAlignment;
+  /** Marks this character as the player's own character (protagonist, max 1 per project) */
+  isPlayer?: boolean;
+  /** Optional: show the player character's portrait on stage during VN scenes */
+  showPlayerPortraitInScene?: boolean;
   
   // Visuals
   rpgColor: string;
