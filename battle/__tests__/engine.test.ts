@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import {
   actionUnavailableReason, applyAction, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
   distanceDamageFactor, endTurn, enemyPersistence, getCombatant, hasAnyValidAction, hasCover,
-  previewDamage, sameGridDistance, shieldwallInterceptChance, startTurn, validateAction, validMoveTiles,
+  previewDamage, resolvePostBattlePartyState, sameGridDistance, shieldwallInterceptChance, startTurn, validateAction, validMoveTiles,
 } from '../engine';
 import { decideEnemyAction, laneWeightFor, targetWeights } from '../ai';
 import {
   AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET,
-  SPARK_DRAIN, STRATEGIST_MAX_CARRYOVER,
+  SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE, SPARK_HEAL_COST, SPARK_POST_BATTLE_REVIVE_COST,
+  STRATEGIST_MAX_CARRYOVER,
 } from '../config';
 import { Rng } from '../rng';
 import { enemy, hero, patch, spark, standardBattle } from './helpers';
@@ -212,7 +213,7 @@ test('Spark has 1 free (0 AP) action per turn: Heal (active or dizzy) OR Kraft d
 
   // Hard-hit dizzy ally with remaining HP (>0) gets BOTH recovery AND immediate HP healing, never losing HP on wake-up
   let s4 = endTurn(endTurn(healRes.state).state).state;
-  s4 = patch(s4, 'h1', { status: 'dizzy', hp: 55, recovery: 80 });
+  s4 = patch(patch(s4, 'spark', { kraft: 100 }), 'h1', { status: 'dizzy', hp: 55, recovery: 80 });
   const hardHitHeal = applyAction(s4, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' });
   const hAfter = getCombatant(hardHitHeal.state, 'h1')!;
   assert.equal(hAfter.status, 'active');
@@ -456,3 +457,109 @@ test('pure heal ability (mend) excludes full-HP allies and enemy AI skips warcry
   const dCryFirst = decideEnemyAction(startTurn(sCryFirst).state, 'eCryFirst');
   assert.equal(dCryFirst.action?.actionId, 'ability');
 });
+
+// ---------------------------------------------------------------- Spark Kraft economy
+test('Spark Kraft drains on heal & active drain, blocks when empty, and recharges on free finisher', () => {
+  const s0 = createBattle(
+    [hero('h1', 0), spark(), enemy('e1', 0), enemy('e2', 1)],
+    'hero',
+    21
+  );
+  let s = startTurn(s0).state;
+  const maxK = getCombatant(s, 'spark')!.stats.maxKraft;
+  assert.equal(getCombatant(s, 'spark')!.kraft, maxK);
+  assert.ok(maxK >= 100);
+
+  // 1. Heal costs SPARK_HEAL_COST and emits spark_kraft
+  s = patch(s, 'h1', { hp: 50 });
+  const rHeal = applyAction(s, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' });
+  assert.equal(getCombatant(rHeal.state, 'spark')!.kraft, maxK - SPARK_HEAL_COST);
+  assert.ok(rHeal.events.some(e => e.type === 'spark_kraft' && e.delta === -SPARK_HEAL_COST));
+
+  // 2. Drain on active enemy costs SPARK_DRAIN_COST and emits spark_kraft
+  let s2 = endTurn(endTurn(rHeal.state).state).state;
+  const beforeDrain = getCombatant(s2, 'spark')!.kraft;
+  const rDrain = applyAction(s2, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' });
+  assert.equal(getCombatant(rDrain.state, 'spark')!.kraft, beforeDrain - SPARK_DRAIN_COST);
+  assert.ok(rDrain.events.some(e => e.type === 'spark_kraft' && e.delta === -SPARK_DRAIN_COST));
+
+  // 3. When Spark Kraft is 0: heal & active drain are blocked, Spark does NOT become dizzy
+  let sEmpty = endTurn(endTurn(rDrain.state).state).state;
+  sEmpty = patch(patch(sEmpty, 'spark', { kraft: 0 }), 'h1', { hp: 50 });
+  assert.equal(getCombatant(sEmpty, 'spark')!.status, 'active');
+  assert.match(actionUnavailableReason(sEmpty, 'spark', 'spark_heal')!, /Nicht genug Kraft/);
+  assert.match(actionUnavailableReason(sEmpty, 'spark', 'spark_drain')!, /Nicht genug Kraft/);
+  assert.match(validateAction(sEmpty, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' })!, /Nicht genug Kraft/);
+  assert.match(validateAction(sEmpty, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' })!, /Nicht genug Kraft/);
+
+  // At 0 AP with 0 Spark Kraft and no dizzy enemies -> hasAnyValidAction is false (no turn deadlock)
+  const sNoAp = { ...sEmpty, ap: 0 };
+  assert.equal(hasAnyValidAction(sNoAp), false);
+
+  // 4. Even at 0 Spark Kraft, finishing a dizzy enemy is FREE and recharges +SPARK_FINISHER_RECHARGE
+  const sFin = patch(sNoAp, 'e1', { status: 'dizzy', hp: 0 });
+  assert.equal(hasAnyValidAction(sFin), true);
+  assert.equal(actionUnavailableReason(sFin, 'spark', 'spark_drain'), null);
+  // Active e2 is still NOT valid at 0 Kraft, only dizzy e1 is
+  assert.match(validateAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e2' })!, /Nicht genug Kraft/);
+  assert.equal(validateAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' }), null);
+
+  const rFin = applyAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' });
+  assert.ok(rFin.events.some(e => e.type === 'coup_de_grace' && e.targetId === 'e1'));
+  assert.ok(rFin.events.some(e => e.type === 'spark_kraft' && e.delta === SPARK_FINISHER_RECHARGE));
+  assert.equal(getCombatant(rFin.state, 'spark')!.kraft, SPARK_FINISHER_RECHARGE);
+
+  // 5. Finisher recharge is capped at maxKraft
+  let sCap = endTurn(endTurn(rFin.state).state).state;
+  sCap = patch(patch(sCap, 'spark', { kraft: maxK - 10 }), 'e2', { status: 'dizzy', hp: 0 });
+  const rCap = applyAction(sCap, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e2' });
+  assert.equal(getCombatant(rCap.state, 'spark')!.kraft, maxK);
+  assert.ok(rCap.events.some(e => e.type === 'spark_kraft' && e.delta === 10));
+});
+
+test('post-battle party state: Victory auto-revives fallen companions using Spark Kraft; Defeat respawns all with 0 Kraft', () => {
+  const s0 = createBattle(
+    [hero('h1', 0), hero('h2', 1), hero('h3', 2), spark(), enemy('e1', 0)],
+    'hero',
+    31
+  );
+  // 1. Victory with 2 defeated companions and enough Kraft for only 1 (30 Kraft, cost = 25 each)
+  let sPartial = patch(patch(patch(s0, 'spark', { kraft: SPARK_POST_BATTLE_REVIVE_COST + 5 }), 'h1', { status: 'defeated', hp: 0 }), 'h2', { status: 'defeated', hp: 0 });
+  const postPartial = resolvePostBattlePartyState(sPartial, 'victory');
+  assert.deepEqual(postPartial.revivedHeroIds, ['h1']);
+  assert.deepEqual(postPartial.defeatedHeroIds, ['h2']);
+  assert.equal(postPartial.reviveCostTotal, SPARK_POST_BATTLE_REVIVE_COST);
+  assert.equal(postPartial.sparkKraft, 5);
+
+  // 2. Victory with plenty of Kraft revives both fallen companions
+  const sFull = patch(sPartial, 'spark', { kraft: SPARK_POST_BATTLE_REVIVE_COST * 2 + 10 });
+  const postFull = resolvePostBattlePartyState(sFull, 'victory');
+  assert.deepEqual(postFull.revivedHeroIds, ['h1', 'h2']);
+  assert.deepEqual(postFull.defeatedHeroIds, []);
+  assert.equal(postFull.reviveCostTotal, SPARK_POST_BATTLE_REVIVE_COST * 2);
+  assert.equal(postFull.sparkKraft, 10);
+
+  // 3. Unrevived companion carries into the next battle via initialStatus: 'defeated' and persisted Spark Kraft
+  const sNext = createBattle(
+    [
+      hero('h1', 0),
+      { ...hero('h2', 1), initialStatus: 'defeated' },
+      { ...spark(), kraft: postPartial.sparkKraft },
+      enemy('eNext', 0),
+    ],
+    'hero',
+    32
+  );
+  assert.equal(getCombatant(sNext, 'h2')!.status, 'defeated');
+  assert.equal(getCombatant(sNext, 'h2')!.hp, 0);
+  assert.equal(getCombatant(sNext, 'spark')!.kraft, 5);
+
+  // 4. Defeat (Spark KO): full party respawn ALWAYS revives everyone, and Spark Kraft resets to 0
+  const sDefeat = patch(patch(s0, 'spark', { status: 'defeated', hp: 0, kraft: 80 }), 'h1', { status: 'defeated', hp: 0 });
+  const postDefeat = resolvePostBattlePartyState(sDefeat, 'defeat');
+  assert.equal(postDefeat.sparkKraft, 0);
+  assert.deepEqual(postDefeat.defeatedHeroIds, []);
+  assert.deepEqual(postDefeat.revivedHeroIds, []);
+  assert.equal(postDefeat.reviveCostTotal, 0);
+});
+

@@ -28,8 +28,12 @@ export const SHIELDWALL_CHANCE_BY_DIST: Record<number, number> = {
   4: 0.45,
 };
 
-/** Spark 0-AP active actions (1 per player turn) */
+/** Spark 0-AP active actions (1 per player turn) & Spark Kraft economy */
 export const SPARK_DRAIN = 30;
+export const SPARK_HEAL_COST = 20;
+export const SPARK_DRAIN_COST = 15;
+export const SPARK_POST_BATTLE_REVIVE_COST = 25;
+export const SPARK_FINISHER_RECHARGE = 35;
 export const SPARK_HEAL_ACTIVE_MIN = 0.2;
 export const SPARK_HEAL_ACTIVE_MAX = 0.3;
 export const SPARK_HEAL_DIZZY_MIN = 35;
@@ -69,5 +73,5 @@ export const ACTION_AP: Record<'normal_hit' | 'heavy_hit' | 'block' | 'move' | '
 
 /** Default stats — used whenever class / values are missing */
 export const DEFAULT_HERO_STATS = { maxHp: 100, atk: 20, def: 18, ini: 4, critChance: CRIT_BASE_CHANCE } as const;
-export const DEFAULT_SPARK_STATS = { maxHp: 80, atk: 0, def: 30, ini: 0, critChance: 0 } as const;
+export const DEFAULT_SPARK_STATS = { maxHp: 80, atk: 0, def: 30, ini: 0, critChance: 0, maxKraft: 100 } as const;
 export const DEFAULT_ENEMY_STATS = { maxHp: 85, atk: 17, def: 14, ini: 3, maxKraft: 100, kraftResist: 0, critChance: CRIT_BASE_CHANCE } as const;

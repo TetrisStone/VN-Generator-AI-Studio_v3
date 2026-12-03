@@ -8,7 +8,8 @@ import { chooseRespawnTile, detectEncounter, hasLineOfSight, selectEnemyGroup, t
 import { chunksCanCross, gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
 import {
   abilityOf, actionUnavailableReason, actorHasOptions, applyAction, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
-  hasAnyValidAction, needsSingleTarget, startTurn, validMoveTiles, validTargets, enemyPersistence,
+  hasAnyValidAction, needsSingleTarget, resolvePostBattlePartyState, startTurn, validMoveTiles, validTargets, enemyPersistence,
+  type PostBattlePartyState,
 } from '../../battle/engine';
 import { decideEnemyAction } from '../../battle/ai';
 import { resolveEnemyStats } from '../../battle/stats';
@@ -80,6 +81,10 @@ export interface BattleBridge {
   leaderSync(tile: Tile, facing: number): void;
   enemyState(): EnemyStateMap;
   persistEnemyState(patch: EnemyStateMap): void;
+  /** Dungeon-run Spark Kraft & unrevived companions */
+  sparkKraft?: () => number | undefined;
+  defeatedHeroIds?: () => ReadonlySet<string>;
+  persistPartyState?: (post: PostBattlePartyState) => void;
   onFinished(): void;
 }
 
@@ -462,11 +467,17 @@ export class BattleDirector {
     // --- engine state
     const es = this.b.enemyState();
     const did = this.b.dungeonId();
+    const persistedSparkKraft = this.b.sparkKraft?.();
+    const defeatedHeroes = this.b.defeatedHeroIds?.();
     const inits: CombatantInit[] = [];
     for (const h of heroOrder) {
+      const heroKey = h.entry.characterId ?? h.entry.id;
+      const preDefeated = !h.entry.isSpark && !!defeatedHeroes?.has(heroKey);
       inits.push({
         id: h.entry.id, name: h.entry.name, side: 'hero', isSpark: h.entry.isSpark, stats: h.entry.stats,
         pos: heroPos.get(h.entry.id) ?? { row: 2, lane: 1 }, characterId: h.entry.characterId,
+        kraft: h.entry.isSpark ? persistedSparkKraft : undefined,
+        initialStatus: preDefeated ? 'defeated' : 'active',
       });
     }
     this.involvedEnemyOrigins = [];
@@ -489,10 +500,13 @@ export class BattleDirector {
       const fol = party.followers.find(f => f.entry.id === h.entry.id);
       const root = isLeader ? leaderRoot : fol?.root;
       if (!root) continue;
+      const cState = getCombatant(this.state, h.entry.id);
+      const startsDefeated = cState?.status === 'defeated';
       ensureUniqueMaterials(root);
-      setObjectOpacity(root, 1);
+      setObjectOpacity(root, startsDefeated ? 0 : 1);
       setObjectRedEmissive(root, 0);
-      setBattleWeaponsVisible(root, true);
+      setBattleWeaponsVisible(root, !startsDefeated);
+      root.visible = !startsDefeated;
       const { stars, shield } = this.makeStatusFx();
       const animator = isLeader
         ? leaderAnimator
@@ -500,7 +514,8 @@ export class BattleDirector {
       this.fighters.set(h.entry.id, {
         id: h.entry.id, side: 'hero', isLeader, persistentAnimator: !isLeader, root, baseY: root.position.y,
         anim: () => animator,
-        home: this.gridWorld('hero', heroPos.get(h.entry.id)!), stars, shield, shownStatus: 'active',
+        home: this.gridWorld('hero', heroPos.get(h.entry.id)!), stars, shield,
+        shownStatus: startsDefeated ? 'defeated' : 'active',
       });
     }
     const chars = this.b.characters();
@@ -591,9 +606,15 @@ export class BattleDirector {
     await this.cameraToArena(0.6);
     this.buildGrid();
     const walks: Promise<void>[] = [this.fadeGrid(1, 0.3)];
-    for (const f of this.fighters.values()) walks.push(this.moveTo(f, f.home, 7, 0.6));
+    for (const f of this.fighters.values()) {
+      if (f.shownStatus === 'defeated') continue;
+      walks.push(this.moveTo(f, f.home, 7, 0.6));
+    }
     await Promise.all(walks);
-    for (const f of this.fighters.values()) this.faceEnemy(f);
+    for (const f of this.fighters.values()) {
+      if (f.shownStatus === 'defeated') continue;
+      this.faceEnemy(f);
+    }
     this.computeAnchors();
     // Enemies that enter with 0 Kraft are dizzy from the start
     this.syncStatusVisuals();
@@ -1461,6 +1482,15 @@ export class BattleDirector {
           if (t) this.floater(t, `−${e.amount} Kraft`, 'kraft');
           break;
         }
+        case 'spark_kraft': {
+          const sp = this.fighters.get(e.sparkId);
+          if (sp) {
+            const label = e.delta > 0 ? `+${e.delta} Kraft` : `−${Math.abs(e.delta)} Kraft`;
+            this.floater(sp, label, e.delta > 0 ? 'heal' : 'kraft');
+          }
+          this.emit({ state: this.state });
+          break;
+        }
         case 'status_applied': {
           const t = this.fighters.get(e.targetId);
           if (t) {
@@ -1608,10 +1638,13 @@ export class BattleDirector {
   }
 
   // ------------------------------------------------------------- end
-  private restoreHeroes() {
+  private restoreHeroes(defeatedIds?: ReadonlySet<string>) {
+    const leaderId = this.b.party()?.roster[0]?.id;
     for (const f of this.fighters.values()) {
       if (f.side !== 'hero') continue;
-      f.root.visible = true;
+      const heroKey = (this.state ? getCombatant(this.state, f.id)?.characterId : undefined) ?? f.id;
+      const staysHidden = !!defeatedIds && f.id !== leaderId && defeatedIds.has(heroKey);
+      f.root.visible = !staysHidden;
       f.root.position.y = f.baseY;
       f.root.rotation.x = 0;
       setObjectOpacity(f.root, 1);
@@ -1658,6 +1691,7 @@ export class BattleDirector {
     const s = this.state!;
     const did = this.b.dungeonId();
     const party = this.b.party();
+    const postParty = resolvePostBattlePartyState(s, outcome);
     if (outcome === 'victory') {
       this.emit({ banner: { text: 'Sieg!', tone: 'victory' } });
 
@@ -1681,9 +1715,10 @@ export class BattleDirector {
       const patch: EnemyStateMap = {};
       for (const [pid, v] of Object.entries(enemyPersistence(s, 'victory'))) patch[`${did}:${pid}`] = { kraft: v.kraft, defeated: true };
       this.b.persistEnemyState(patch);
+      this.b.persistPartyState?.(postParty);
       for (const f of this.fighters.values()) if (f.side === 'enemy') f.root.visible = false;
       await this.fadeGrid(0, 0.3);
-      this.restoreHeroes();
+      this.restoreHeroes(new Set(postParty.defeatedHeroIds));
       const lt = this.gridTileOfLeader();
       if (lt) this.b.leaderSync(lt.tile, lt.facing);
       this.cleanupScene();
@@ -1697,7 +1732,7 @@ export class BattleDirector {
       this.emit({
         banner: null,
         defeatText: hasSpark
-          ? 'Spark verglüht, um euch zu retten … Die Gruppe erwacht an einem sicheren Ort.'
+          ? 'Spark verglüht, um euch zu retten … Die Gruppe erwacht an einem sicheren Ort (Sparks Kraft ist leer).'
           : 'Die Gruppe wurde überwältigt und zieht sich an einen sicheren Ort zurück.',
       });
       await this.wait(1.6);
@@ -1705,6 +1740,7 @@ export class BattleDirector {
       const patch: EnemyStateMap = {};
       for (const [pid, v] of Object.entries(enemyPersistence(s, 'defeat'))) patch[`${did}:${pid}`] = { kraft: v.kraft, defeated: v.defeated || undefined };
       this.b.persistEnemyState(patch);
+      this.b.persistPartyState?.(postParty);
       for (const f of this.fighters.values()) {
         if (f.side !== 'enemy' || !f.origin) continue;
         const defeated = this.statusOf(f.id) === 'defeated';

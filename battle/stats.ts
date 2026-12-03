@@ -53,7 +53,7 @@ export function resolveSparkStats(bs?: BattleStatsLike | null): ResolvedStats {
     ini: Math.max(0, num(bs?.ini, DEFAULT_SPARK_STATS.ini)),
     attackRange: 'ranged',
     critChance: 0,
-    maxKraft: 0,
+    maxKraft: Math.max(1, num(bs?.maxKraft, DEFAULT_SPARK_STATS.maxKraft)),
     kraftResist: 0,
   };
 }

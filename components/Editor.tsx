@@ -753,11 +753,13 @@ const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<
     };
 
     const setStat = (key: keyof BattleStats, raw: string) => {
-        const fallbackBase: BattleStats = clsDef
-            ? { ...clsDef.baseStats, combatClass: clsDef.id, attackRange: clsDef.attackRange, critChance: clsDef.critChance }
-            : isStoryEnemy
-                ? { maxHp: DEFAULT_ENEMY_STATS.maxHp, atk: DEFAULT_ENEMY_STATS.atk, def: DEFAULT_ENEMY_STATS.def, ini: DEFAULT_ENEMY_STATS.ini, maxKraft: DEFAULT_ENEMY_STATS.maxKraft }
-                : { maxHp: DEFAULT_HERO_STATS.maxHp, atk: DEFAULT_HERO_STATS.atk, def: DEFAULT_HERO_STATS.def, ini: DEFAULT_HERO_STATS.ini };
+        const fallbackBase: BattleStats = isPassiveSpark
+            ? { maxHp: DEFAULT_SPARK_STATS.maxHp, atk: 0, def: DEFAULT_SPARK_STATS.def, ini: DEFAULT_SPARK_STATS.ini, maxKraft: DEFAULT_SPARK_STATS.maxKraft }
+            : clsDef
+                ? { ...clsDef.baseStats, combatClass: clsDef.id, attackRange: clsDef.attackRange, critChance: clsDef.critChance }
+                : isStoryEnemy
+                    ? { maxHp: DEFAULT_ENEMY_STATS.maxHp, atk: DEFAULT_ENEMY_STATS.atk, def: DEFAULT_ENEMY_STATS.def, ini: DEFAULT_ENEMY_STATS.ini, maxKraft: DEFAULT_ENEMY_STATS.maxKraft }
+                    : { maxHp: DEFAULT_HERO_STATS.maxHp, atk: DEFAULT_HERO_STATS.atk, def: DEFAULT_HERO_STATS.def, ini: DEFAULT_HERO_STATS.ini };
         const base: BattleStats = bs ?? fallbackBase;
         const next: BattleStats = { ...base };
         if (key === 'abilityId') {
@@ -808,7 +810,7 @@ const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<
 
             {isPassiveSpark ? (
                 <div className="text-xs text-amber-200/90 bg-amber-950/35 border border-amber-700/50 rounded-lg p-2.5">
-                    <b>The Last Spark:</b> Führt im Spielerzug 1 kostenlose Aktion (0 AP) aus: <b>Heilen</b> (LP oder Dizzy stabilisieren) oder <b>Kraft entziehen</b>. Fällt Spark auf 0 LP, ist der Kampf verloren.
+                    <b>The Last Spark:</b> Führt im Spielerzug 1 kostenlose Aktion (0 AP) aus: <b>Heilen</b> (kostet Kraft), <b>Kraft entziehen</b> (kostet Kraft) oder <b>Gnadenstoß</b> an einem wankenden Gegner (kostenlos, lädt Sparks Kraft wieder auf). Auch automatisches Wiederbeleben nach dem Kampf kostet Kraft. Fällt Spark auf 0 LP, respawnt die gesamte Gruppe — Sparks Kraft ist danach leer.
                 </div>
             ) : !isStoryEnemy ? (
                 <div className="space-y-2">
@@ -889,11 +891,12 @@ const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<
                 </div>
             )}
 
-            <div className={`grid ${isPassiveSpark ? 'grid-cols-3' : 'grid-cols-4'} gap-2`}>
+            <div className="grid grid-cols-4 gap-2">
                 {field('maxHp', 'Max LP', 'Maximale Lebenspunkte', 1, defaults.maxHp)}
                 {!isPassiveSpark && field('atk', 'ATK', 'Angriff', 1, defaults.atk)}
                 {field('def', 'DEF', 'Verteidigung', 1, defaults.def)}
                 {field('ini', 'INI (Sicht)', 'Initiative = Sichtweite in Sub-Tiles', 1, defaults.ini)}
+                {isPassiveSpark && field('maxKraft', 'Max Kraft', 'Maximale Spark-Kraft für Heilen, Entziehen & Wiederbeleben', 5, DEFAULT_SPARK_STATS.maxKraft)}
             </div>
 
             {!isPassiveSpark && (

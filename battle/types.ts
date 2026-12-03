@@ -111,6 +111,7 @@ export type BattleEvent =
   | { type: 'guard_set'; guardianId: string; targetId: string; chance: number }
   | { type: 'intercept'; guardianId: string; protectedId: string; attackerId: string; success: boolean; chance: number }
   | { type: 'spark_heal'; targetId: string; recovery: number; delta: number; maxRecovery: number }
+  | { type: 'spark_kraft'; sparkId: string; delta: number; kraft: number; maxKraft: number }
   | { type: 'revive'; id: string; hp: number }
   | { type: 'kraft'; targetId: string; amount: number; kraft: number }
   | { type: 'action'; actorId: string; actionId: ActionId; abilityId?: string; targetIds: string[]; animation: string }
@@ -139,8 +140,10 @@ export interface CombatantInit {
   isSpark?: boolean;
   stats: ResolvedStats;
   pos: GridPos;
-  /** Enemies: starting Kraft (persisted between fights). Default maxKraft */
+  /** Enemies & Spark: starting Kraft (persisted across fights in a dungeon run). Default maxKraft */
   kraft?: number;
+  /** Optional initial status for companions who stayed defeated when Spark lacked revive Kraft */
+  initialStatus?: 'active' | 'defeated';
   placementId?: string;
   characterId?: string;
   enemyTemplateId?: string;

@@ -5,8 +5,9 @@ import {
   ACTION_AP, AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, CRIT_MULT, DEF_CONSTANT,
   DEFAULT_ENEMY_COOLDOWN, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET, HARD_HIT_DIZZY_RATIO,
   HEAVY_MULT, MAX_AP_WITH_CARRYOVER, MELEE_FALLOFF_PER_TILE, MELEE_MIN_FACTOR, NORMAL_MULT,
-  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_HEAL_ACTIVE_MAX, SPARK_HEAL_ACTIVE_MIN,
-  SPARK_HEAL_DIZZY_MAX, SPARK_HEAL_DIZZY_MIN, STRATEGIST_MAX_CARRYOVER, VARIANCE,
+  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE,
+  SPARK_HEAL_ACTIVE_MAX, SPARK_HEAL_ACTIVE_MIN, SPARK_HEAL_COST, SPARK_HEAL_DIZZY_MAX,
+  SPARK_HEAL_DIZZY_MIN, SPARK_POST_BATTLE_REVIVE_COST, STRATEGIST_MAX_CARRYOVER, VARIANCE,
   WIPE_MIN_KRAFT_FLAT, WIPE_MIN_KRAFT_RATIO,
 } from './config';
 import { resolveAbility, type AbilityDef } from './abilities';
@@ -71,12 +72,21 @@ export function shieldwallInterceptChance(tankPos: GridPos, allyPos: GridPos): n
   return SHIELDWALL_CHANCE_BY_DIST[d] ?? 0.45;
 }
 
-const isSparkDrainable = (e: Combatant): boolean =>
-  e.status === 'dizzy' || (e.status === 'active' && e.stats.maxKraft > 0);
+export function canSparkAfford(spark: Pick<Combatant, 'kraft' | 'stats'>, cost: number): boolean {
+  if (cost <= 0 || spark.stats.maxKraft <= 0) return true;
+  return spark.kraft >= cost;
+}
+
+const isSparkDrainable = (e: Combatant, canDrainActive = true): boolean =>
+  e.status === 'dizzy' || (canDrainActive && e.status === 'active' && e.stats.maxKraft > 0);
 
 /** Resolves all drainable/finishable enemy targets covered by Spark's kraft drain tile shape. */
-export function resolveSparkDrainTargets(s: BattleState, primaryTarget: Combatant): Combatant[] {
-  const candidates = enemiesOf(s).filter(isSparkDrainable);
+export function resolveSparkDrainTargets(
+  s: BattleState,
+  primaryTarget: Combatant,
+  canDrainActive = true
+): Combatant[] {
+  const candidates = enemiesOf(s).filter(e => isSparkDrainable(e, canDrainActive));
   const byPos = (row: number, lane: number) =>
     candidates.find(e => e.pos.row === row && e.pos.lane === lane);
 
@@ -86,7 +96,7 @@ export function resolveSparkDrainTargets(s: BattleState, primaryTarget: Combatan
     if (c && !picked.some(x => x.id === c.id)) picked.push(c);
   };
 
-  add(isSparkDrainable(primaryTarget) ? primaryTarget : undefined);
+  add(isSparkDrainable(primaryTarget, canDrainActive) ? primaryTarget : undefined);
   if (shape === 'single') return picked;
 
   const { row, lane } = primaryTarget.pos;
@@ -110,17 +120,18 @@ export function resolveSparkDrainTargets(s: BattleState, primaryTarget: Combatan
 
 export function createCombatant(init: CombatantInit): Combatant {
   const isSpark = !!init.isSpark;
-  const maxKraft = init.side === 'enemy' ? init.stats.maxKraft : 0;
-  const kraft = init.side === 'enemy' ? Math.max(0, Math.min(maxKraft, init.kraft ?? maxKraft)) : 0;
+  const maxKraft = init.side === 'enemy' || isSpark ? init.stats.maxKraft : 0;
+  const kraft = maxKraft > 0 ? Math.max(0, Math.min(maxKraft, init.kraft ?? maxKraft)) : 0;
+  const preDefeated = !isSpark && init.initialStatus === 'defeated';
   return {
     id: init.id,
     name: init.name,
     side: init.side,
     isSpark,
     stats: { ...init.stats, maxKraft },
-    hp: init.stats.maxHp,
+    hp: preDefeated ? 0 : init.stats.maxHp,
     kraft,
-    status: init.side === 'enemy' && maxKraft > 0 && kraft <= 0 ? 'dizzy' : 'active',
+    status: preDefeated ? 'defeated' : (init.side === 'enemy' && maxKraft > 0 && kraft <= 0 ? 'dizzy' : 'active'),
     pos: { ...init.pos },
     damageFactor: 1,
     guardingTargetId: null,
@@ -229,14 +240,16 @@ export function resolveTargets(s: BattleState, actor: Combatant, actionId: Actio
   if (actionId === 'block') return [actor];
   if (actionId === 'move') return [actor];
   if (actionId === 'spark_heal') {
+    if (!canSparkAfford(actor, SPARK_HEAL_COST)) return null;
     const pool = livingAllies.filter(c => !c.isSpark && (c.status === 'dizzy' || (c.status === 'active' && c.hp < c.stats.maxHp)));
     return pickOne(pool);
   }
   if (actionId === 'spark_drain') {
-    const drainable = enemiesOf(s).filter(isSparkDrainable);
+    const canDrainActive = canSparkAfford(actor, SPARK_DRAIN_COST);
+    const drainable = enemiesOf(s).filter(e => isSparkDrainable(e, canDrainActive));
     const primary = drainable.find(e => e.id === targetId);
     if (!primary) return null;
-    const targets = resolveSparkDrainTargets(s, primary);
+    const targets = resolveSparkDrainTargets(s, primary, canDrainActive);
     return targets.length > 0 ? targets : null;
   }
 
@@ -289,8 +302,14 @@ export function validTargets(s: BattleState, actorId: string, actionId: ActionId
   if (!actor) return [];
   if (actionId === 'normal_hit' || actionId === 'heavy_hit') return attackableTargets(s, actor.side);
   if (actionId === 'block' || actionId === 'move') return [actor];
-  if (actionId === 'spark_heal') return s.combatants.filter(c => c.side === actor.side && !c.isSpark && (c.status === 'dizzy' || (c.status === 'active' && c.hp < c.stats.maxHp)));
-  if (actionId === 'spark_drain') return enemiesOf(s).filter(isSparkDrainable);
+  if (actionId === 'spark_heal') {
+    if (!canSparkAfford(actor, SPARK_HEAL_COST)) return [];
+    return s.combatants.filter(c => c.side === actor.side && !c.isSpark && (c.status === 'dizzy' || (c.status === 'active' && c.hp < c.stats.maxHp)));
+  }
+  if (actionId === 'spark_drain') {
+    const canDrainActive = canSparkAfford(actor, SPARK_DRAIN_COST);
+    return enemiesOf(s).filter(e => isSparkDrainable(e, canDrainActive));
+  }
   const ab = abilityOf(actor);
   if (!ab) return [];
   if (ab.target === 'enemy') return attackableTargets(s, actor.side);
@@ -315,6 +334,15 @@ export function validateAction(s: BattleState, action: BattleAction): string | n
   if (actor.isSpark) {
     if (!isSparkAction) return 'Spark kann nur Heilen oder Kraft entziehen.';
     if (s.sparkActionUsed) return 'Spark hat in diesem Zug bereits gehandelt.';
+    if (action.actionId === 'spark_heal' && !canSparkAfford(actor, SPARK_HEAL_COST)) {
+      return `Nicht genug Kraft (${actor.kraft}/${SPARK_HEAL_COST}) — wankende Gegner finishen zum Aufladen.`;
+    }
+    if (action.actionId === 'spark_drain' && !canSparkAfford(actor, SPARK_DRAIN_COST)) {
+      const t = action.targetId ? getCombatant(s, action.targetId) : undefined;
+      if (!t || t.status !== 'dizzy') {
+        return `Nicht genug Kraft (${actor.kraft}/${SPARK_DRAIN_COST}) — nur wankende Gegner können gefinished werden.`;
+      }
+    }
     if (!resolveTargets(s, actor, action.actionId, action.targetId)) return 'Ungültiges Ziel.';
     return null;
   }
@@ -354,8 +382,17 @@ export function actionUnavailableReason(s: BattleState, actorId: string, actionI
   if (actor.isSpark) {
     if (!isSparkAction) return 'Nur für Kämpfer.';
     if (s.sparkActionUsed) return 'Spark-Aktion in diesem Zug bereits genutzt.';
+    if (actionId === 'spark_heal' && !canSparkAfford(actor, SPARK_HEAL_COST)) {
+      return `Nicht genug Kraft (${actor.kraft}/${SPARK_HEAL_COST}) — Gegner finishen lädt auf.`;
+    }
     const pool = validTargets(s, actor.id, actionId);
-    if (pool.length === 0) return actionId === 'spark_heal' ? 'Alle Verbündeten haben volle LP.' : 'Kein gültiges Ziel.';
+    if (pool.length === 0) {
+      if (actionId === 'spark_heal') return 'Alle Verbündeten haben volle LP.';
+      if (!canSparkAfford(actor, SPARK_DRAIN_COST)) {
+        return `Nicht genug Kraft (${actor.kraft}/${SPARK_DRAIN_COST}) — wankende Gegner finishen zum Aufladen.`;
+      }
+      return 'Kein gültiges Ziel.';
+    }
     return null;
   }
 
@@ -808,6 +845,19 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
     });
 
     if (action.actionId === 'spark_heal') {
+      if (actor.stats.maxKraft > 0) {
+        const beforeK = actor.kraft;
+        actor.kraft = Math.max(0, actor.kraft - SPARK_HEAL_COST);
+        if (actor.kraft !== beforeK) {
+          ev.push({
+            type: 'spark_kraft',
+            sparkId: actor.id,
+            delta: actor.kraft - beforeK,
+            kraft: actor.kraft,
+            maxKraft: actor.stats.maxKraft,
+          });
+        }
+      }
       const t = targets[0];
       if (t.status === 'dizzy') {
         const delta = Math.round(rng.range(SPARK_HEAL_DIZZY_MIN, SPARK_HEAL_DIZZY_MAX));
@@ -833,13 +883,30 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
         ev.push({ type: 'heal', targetId: t.id, amount: t.hp - before, hp: t.hp });
       }
     } else {
+      const beforeK = actor.kraft;
+      const drainsActive = targets.some(e => e.status !== 'dizzy');
+      if (drainsActive && actor.stats.maxKraft > 0) {
+        actor.kraft = Math.max(0, actor.kraft - SPARK_DRAIN_COST);
+      }
       for (const e of targets) {
         if (e.status === 'dizzy') {
           ev.push({ type: 'coup_de_grace', targetId: e.id, sourceId: actor.id });
           setDefeated(e, ev);
+          if (actor.stats.maxKraft > 0) {
+            actor.kraft = Math.min(actor.stats.maxKraft, actor.kraft + SPARK_FINISHER_RECHARGE);
+          }
         } else {
           drainKraft(s, e, SPARK_DRAIN, ev);
         }
+      }
+      if (actor.stats.maxKraft > 0 && actor.kraft !== beforeK) {
+        ev.push({
+          type: 'spark_kraft',
+          sparkId: actor.id,
+          delta: actor.kraft - beforeK,
+          kraft: actor.kraft,
+          maxKraft: actor.stats.maxKraft,
+        });
       }
     }
 
@@ -912,6 +979,55 @@ export function enemyPersistence(
     out[e.placementId] = { kraft, defeated };
   }
   return out;
+}
+
+export interface PostBattlePartyState {
+  /** Remaining Spark Kraft for the current dungeon run (undefined if Spark is not in party) */
+  sparkKraft: number | undefined;
+  /** Companion characterIds (or combatant ids) who stay defeated because Spark lacked Kraft to revive them */
+  defeatedHeroIds: string[];
+  /** Companions automatically revived by Spark after victory */
+  revivedHeroIds: string[];
+  /** Total Spark Kraft spent on automatic post-battle revivals */
+  reviveCostTotal: number;
+}
+
+/**
+ * Resolves Spark's remaining Kraft and fallen companion status after a fight:
+ * - Defeat (Spark died -> full party respawn): ALWAYS revives all companions; Spark's Kraft is reset to 0.
+ * - Victory: Spark automatically spends `SPARK_POST_BATTLE_REVIVE_COST` per defeated companion.
+ *   Companions that cannot be paid for remain defeated until Spark recharges Kraft (or full respawn / dungeon exit).
+ */
+export function resolvePostBattlePartyState(
+  s: BattleState,
+  outcome: Outcome = s.outcome
+): PostBattlePartyState {
+  const spark = sparkOf(s);
+  if (!spark) {
+    return { sparkKraft: undefined, defeatedHeroIds: [], revivedHeroIds: [], reviveCostTotal: 0 };
+  }
+  if (outcome === 'defeat') {
+    return { sparkKraft: 0, defeatedHeroIds: [], revivedHeroIds: [], reviveCostTotal: 0 };
+  }
+  let kraft = spark.kraft;
+  const revivedHeroIds: string[] = [];
+  const defeatedHeroIds: string[] = [];
+  let reviveCostTotal = 0;
+
+  for (const h of heroesOf(s)) {
+    if (h.status !== 'defeated') continue;
+    const key = h.characterId ?? h.id;
+    if (spark.stats.maxKraft <= 0 || kraft >= SPARK_POST_BATTLE_REVIVE_COST) {
+      if (spark.stats.maxKraft > 0) {
+        kraft = Math.max(0, kraft - SPARK_POST_BATTLE_REVIVE_COST);
+        reviveCostTotal += SPARK_POST_BATTLE_REVIVE_COST;
+      }
+      revivedHeroIds.push(key);
+    } else {
+      defeatedHeroIds.push(key);
+    }
+  }
+  return { sparkKraft: kraft, defeatedHeroIds, revivedHeroIds, reviveCostTotal };
 }
 
 /** Draws a float from the state RNG (for the AI); returns the new state */

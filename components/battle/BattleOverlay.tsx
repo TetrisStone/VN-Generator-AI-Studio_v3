@@ -6,7 +6,10 @@ import {
   abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
   previewDamage, shieldwallInterceptChance,
 } from '../../battle/engine';
-import { AP_PER_TURN, DIZZY_RECOVERY_TARGET, SPARK_DRAIN, STRATEGIST_MAX_CARRYOVER } from '../../battle/config';
+import {
+  AP_PER_TURN, DIZZY_RECOVERY_TARGET, SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE,
+  SPARK_HEAL_COST, STRATEGIST_MAX_CARRYOVER,
+} from '../../battle/config';
 import type { ActionId, ActiveStatus, BattleState, Combatant, StatusKind } from '../../battle/types';
 import type { BattleApi, BattleUi } from './useBattleScene';
 
@@ -105,10 +108,10 @@ function Nameplate({ c, s, x, y, isTarget, isSelected, preview, onEnter, onLeave
         <Bar value={c.hp} max={c.stats.maxHp} color={c.status === 'dizzy' ? '#a3a3a3' : enemy ? '#ef4444' : '#22c55e'} />
         <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.hp}/{c.stats.maxHp}</span>
       </div>
-      {enemy && c.stats.maxKraft > 0 && (
+      {(enemy || c.isSpark) && c.stats.maxKraft > 0 && (
         <div className="flex items-center gap-1 mt-0.5">
-          <Zap size={9} className="text-amber-300 shrink-0" />
-          <Bar value={c.kraft} max={c.stats.maxKraft} color="#f59e0b" height={5} />
+          <Zap size={9} className={c.isSpark && c.kraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
+          <Bar value={c.kraft} max={c.stats.maxKraft} color={c.isSpark && c.kraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={5} />
           <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.kraft}/{c.stats.maxKraft}</span>
         </div>
       )}
@@ -132,15 +135,15 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
   if (actionId === 'spark_heal') {
     if (target.status === 'dizzy') {
       return target.hp <= 0
-        ? 'Stabilisieren (+35–60 % bis Aufstehen) · 0 AP'
-        : 'Heilen (20–30 % LP) + Stabilisieren · 0 AP';
+        ? `Stabilisieren (+35–60 % bis Aufstehen) · −${SPARK_HEAL_COST} Kraft`
+        : `Heilen (20–30 % LP) + Stabilisieren · −${SPARK_HEAL_COST} Kraft`;
     }
-    return 'Heilen (20–30 % LP) · 0 AP';
+    return `Heilen (20–30 % LP) · −${SPARK_HEAL_COST} Kraft`;
   }
   if (actionId === 'spark_drain') {
-    if (target.status === 'dizzy') return 'GNADENSTOSS · 0 AP';
+    if (target.status === 'dizzy') return `GNADENSTOSS (+${SPARK_FINISHER_RECHARGE} Kraft) · 0 AP`;
     const real = Math.max(0, Math.round(SPARK_DRAIN * (1 - target.stats.kraftResist)));
-    return `−${real} Kraft · 0 AP`;
+    return `−${real} Kraft (Spark −${SPARK_DRAIN_COST}) · 0 AP`;
   }
 
   const ab = actionId === 'ability' ? abilityOf(actor) : undefined;
@@ -307,11 +310,18 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     ? 'bg-amber-950/90 border-amber-400 text-amber-100 hover:bg-amber-900 cursor-pointer'
                     : 'bg-gray-950/80 border-gray-700 text-gray-400 cursor-default'
                 }`}
-                title="Spark hat 1 kostenlose Aktion (0 AP) pro Zug: Heilen oder Kraft entziehen"
+                title="Spark hat 1 kostenlose Aktion (0 AP) pro Zug: Heilen (kostet Kraft), Kraft entziehen (kostet Kraft) oder Gnadenstoß an wankendem Gegner (lädt Kraft auf)."
               >
                 <Sparkles size={13} className={!s.sparkActionUsed && playerTurn ? 'text-amber-300 animate-pulse' : 'text-gray-500'} />
                 Spark: {!s.sparkActionUsed ? 'Aktion frei (0 AP)' : 'genutzt'}
                 <span className="text-gray-300 font-semibold ml-1">{spark.hp}/{spark.stats.maxHp} LP</span>
+                {spark.stats.maxKraft > 0 && (
+                  <span className={`font-semibold ml-1 flex items-center gap-0.5 ${spark.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-300'}`}>
+                    <Zap size={11} />
+                    {spark.kraft}/{spark.stats.maxKraft} Kraft
+                    {spark.kraft < SPARK_DRAIN_COST && <span className="text-[10px] text-rose-400 font-normal ml-0.5">(Finisher lädt auf)</span>}
+                  </span>
+                )}
               </button>
             )}
           </div>
@@ -343,9 +353,18 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     <StatusTag c={h} s={s} />
                   </div>
                   <div className="flex items-center gap-1.5 mt-1">
-                    <Bar value={h.hp} max={h.stats.maxHp} color={h.status === 'dizzy' ? '#a3a3a3' : h.isSpark ? '#fbbf24' : '#22c55e'} height={7} />
+                    <Bar value={h.hp} max={h.stats.maxHp} color={h.status === 'dizzy' ? '#a3a3a3' : h.isSpark ? '#22c55e' : '#22c55e'} height={7} />
                     <span className="text-[10px] text-gray-300 tabular-nums w-14 text-right">{h.hp}/{h.stats.maxHp}</span>
                   </div>
+                  {h.isSpark && h.stats.maxKraft > 0 && (
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <Zap size={10} className={h.kraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
+                      <Bar value={h.kraft} max={h.stats.maxKraft} color={h.kraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={5} />
+                      <span className={`text-[10px] tabular-nums w-14 text-right ${h.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
+                        {h.kraft}/{h.stats.maxKraft}
+                      </span>
+                    </div>
+                  )}
                   <StatusBadges statuses={h.statuses} />
                   {targetPreview && (
                     <div className="mt-1 text-center text-[10px] font-extrabold rounded px-1 py-0.5 leading-tight bg-yellow-400 text-black">
@@ -381,7 +400,12 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                   <div className="text-xs text-gray-300 truncate">
                     {actor ? (
                       actor.isSpark ? (
-                        <>Aktiv: <b className="text-amber-200">✦ {actor.name}</b> <span className="text-amber-400/80">(1 freie Aktion · 0 AP)</span></>
+                        <>
+                          Aktiv: <b className="text-amber-200">✦ {actor.name}</b>{' '}
+                          <span className={actor.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-300/90'}>
+                            (⚡ {actor.kraft}/{actor.stats.maxKraft} Kraft · 0 AP)
+                          </span>
+                        </>
                       ) : (
                         <>
                           Aktiv: <b className="text-sky-200">{actor.name}</b>{' '}
@@ -402,13 +426,23 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                       : ACTION_META[id];
                     const cost = actor ? actionApCost(actor, id) : id === 'heavy_hit' ? 2 : 1;
                     const chosen = ui.actionId === id;
+                    const subLabel =
+                      id === 'spark_heal'
+                        ? `−${SPARK_HEAL_COST} Kraft · [${meta.key}]`
+                        : id === 'spark_drain'
+                          ? `−${SPARK_DRAIN_COST} Kraft / Finisher +${SPARK_FINISHER_RECHARGE} · [${meta.key}]`
+                          : `${cost} AP · [${meta.key}]${actor?.usedActions.includes(id) ? ' · benutzt' : ''}`;
                     const title = reason
                       ? `${meta.label}: ${reason}`
                       : id === 'ability' && ability
                         ? `${ability.name}: ${ability.description}`
                         : id === 'move'
                           ? 'Bewegen (1 AP): 1 Feld auf dem 3×3-Grid bewegen oder Platz mit Verbündetem tauschen.'
-                          : meta.label;
+                          : id === 'spark_heal'
+                            ? `Heilen (0 AP, −${SPARK_HEAL_COST} Spark-Kraft): Heilt Verbündeten oder stabilisiert wankenden Gefährten.`
+                            : id === 'spark_drain'
+                              ? `Kraft entziehen (0 AP): Kostet ${SPARK_DRAIN_COST} Kraft bei aktivem Gegner. Gegen wankenden Gegner: kostenloser Gnadenstoß (+${SPARK_FINISHER_RECHARGE} Kraft).`
+                              : meta.label;
                     return (
                       <button
                         key={id}
@@ -420,7 +454,7 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                       >
                         <div className="flex items-center gap-1.5 text-xs font-bold">{meta.icon}{meta.label}</div>
                         <div className="text-[10px] mt-0.5 opacity-80">
-                          {cost} AP · [{meta.key}]{actor?.usedActions.includes(id) ? ' · benutzt' : ''}
+                          {subLabel}
                         </div>
                       </button>
                     );

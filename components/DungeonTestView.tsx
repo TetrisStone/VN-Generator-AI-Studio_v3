@@ -5,7 +5,7 @@ import {
   ArrowLeft, RotateCcw, Upload, Compass, Shield, User, 
   ChevronDown, ChevronUp, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
-  Users, Swords, Eye, Skull
+  Users, Swords, Eye, Skull, Zap
 } from 'lucide-react';
 import { AbilityAnimConfig, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB } from '../types';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
@@ -13,8 +13,8 @@ import { Party } from './battle/figures';
 import { Model3dAnimationModal, type AnimationConfigPatch } from './battle/CharacterModel3dAnimations';
 import { BattleAnimator, autoMapClipNames, computeCharacterBounds, ensureUniqueMaterials, sanitizeCharacterMaterials, setBattleWeaponsVisible, stripRootMotion } from '../battle/animation';
 import { buildPartyRoster, resolveLeaderModel } from '../battle/roster';
-import { resolveEnemyStats } from '../battle/stats';
-import { ENEMY_GROUP_RADIUS } from '../battle/config';
+import { resolveEnemyStats, resolveSparkStats } from '../battle/stats';
+import { ENEMY_GROUP_RADIUS, SPARK_DRAIN_COST } from '../battle/config';
 import { hasLineOfSight, tileDist } from '../battle/detection';
 import { hasArenaSpaceAtTile } from '../battle/arena';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
@@ -655,6 +655,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const partyRef = useRef<Party | null>(null);
   const { ui: battleUi, api: battleApi, attach: attachBattle, detach: detachBattle, directorRef: battleRef } = useBattleScene();
   const enemyStateRef = useRef<EnemyStateMap>(enemyState ?? {});
+  /** Dungeon-run persistence for Spark's Kraft bar and companions that couldn't be revived after a victory. Resets when leaving the dungeon. */
+  const sparkKraftRef = useRef<number | undefined>(undefined);
+  const defeatedHeroIdsRef = useRef<Set<string>>(new Set());
+  const [sparkRunHud, setSparkRunHud] = useState<{ kraft: number; maxKraft: number; defeatedCount: number } | null>(null);
   const onEnemyStateChangeRef = useRef(onEnemyStateChange);
   useEffect(() => {
     onEnemyStateChangeRef.current = onEnemyStateChange;
@@ -4789,6 +4793,19 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       );
       partyRef.current = party;
       party.resetAround(currentTileRef.current);
+      // Initialize Spark dungeon-run HUD (full Kraft at start of dungeon run)
+      const sparkRosterEntry = party.roster.find(r => r.isSpark);
+      const sparkChar = sparkRosterEntry?.characterId
+        ? charactersRef.current.find(c => c.id === sparkRosterEntry.characterId)
+        : undefined;
+      const sparkMaxKraft = sparkRosterEntry ? resolveSparkStats(sparkChar?.battleStats).maxKraft : 0;
+      if (sparkRosterEntry && sparkMaxKraft > 0) {
+        const initialKraft = sparkKraftRef.current ?? sparkMaxKraft;
+        sparkKraftRef.current = initialKraft;
+        setSparkRunHud({ kraft: initialKraft, maxKraft: sparkMaxKraft, defeatedCount: defeatedHeroIdsRef.current.size });
+      } else {
+        setSparkRunHud(null);
+      }
       void Promise.all([charReady, envReady, party.ready]).finally(() => {
         if (disposed) return;
         party.resetAround(currentTileRef.current);
@@ -4872,6 +4889,42 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         persistEnemyState: (patch) => {
           enemyStateRef.current = { ...enemyStateRef.current, ...patch };
           onEnemyStateChangeRef.current?.(patch);
+        },
+        sparkKraft: () => sparkKraftRef.current,
+        defeatedHeroIds: () => defeatedHeroIdsRef.current,
+        persistPartyState: (post) => {
+          sparkKraftRef.current = post.sparkKraft;
+          defeatedHeroIdsRef.current = new Set(post.defeatedHeroIds);
+          if (sparkMaxKraft > 0 && post.sparkKraft !== undefined) {
+            setSparkRunHud({
+              kraft: post.sparkKraft,
+              maxKraft: sparkMaxKraft,
+              defeatedCount: post.defeatedHeroIds.length,
+            });
+          }
+          // Hide unrevived follower models during exploration; restore revived followers
+          const p = partyRef.current;
+          if (p) {
+            for (const f of p.followers) {
+              if (!f.pendingModel) {
+                const key = f.entry.characterId ?? f.entry.id;
+                f.root.visible = !defeatedHeroIdsRef.current.has(key);
+              }
+            }
+          }
+          if (post.revivedHeroIds.length > 0 && post.defeatedHeroIds.length > 0) {
+            showPortalHint(
+              `Spark belebt ${post.revivedHeroIds.length} Gefährten wieder (−${post.reviveCostTotal} Kraft) — ${post.defeatedHeroIds.length} bleiben ausgefallen (Kraft leer).`
+            );
+          } else if (post.revivedHeroIds.length > 0) {
+            showPortalHint(
+              `Spark belebt ${post.revivedHeroIds.length} Gefährten wieder (−${post.reviveCostTotal} Kraft).`
+            );
+          } else if (post.defeatedHeroIds.length > 0) {
+            showPortalHint(
+              `Sparks Kraft reicht nicht aus: ${post.defeatedHeroIds.length} Gefährten bleiben ausgefallen (Finisher lädt Kraft auf).`
+            );
+          }
         },
         onFinished: () => {
           setAnimState('IDLE');
@@ -5246,6 +5299,42 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               : 'Zurück zum Editor'}
           </span>
         </button>
+
+        {/* PLAY MODE: Spark Kraft bar (persists across battles for this dungeon run) */}
+        {playMode && !battleUi.active && sparkRunHud && (
+          <div
+            className={`pointer-events-auto flex items-center gap-2.5 px-3 py-1.5 bg-gray-950/90 border rounded-2xl text-xs shadow-xl backdrop-blur-md ${
+              sparkRunHud.kraft < SPARK_DRAIN_COST ? 'border-rose-500/70' : 'border-amber-500/60'
+            }`}
+            title="Sparks Kraft für diesen Dungeon-Durchlauf: sinkt bei Heilen, Kraft entziehen & Wiederbeleben. Lädt durch eigene Finisher wieder auf. Verlassen des Dungeons stellt alles wieder her."
+          >
+            <div className="flex items-center gap-1 font-bold text-amber-200">
+              <Sparkles size={13} className={sparkRunHud.kraft < SPARK_DRAIN_COST ? 'text-rose-400' : 'text-amber-300'} />
+              <span>Spark</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Zap size={12} className={sparkRunHud.kraft < SPARK_DRAIN_COST ? 'text-rose-400' : 'text-amber-300'} />
+              <div className="w-24 h-2 bg-black/70 rounded-full overflow-hidden border border-white/10">
+                <div
+                  className="h-full rounded-full transition-all duration-300"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, (sparkRunHud.kraft / Math.max(1, sparkRunHud.maxKraft)) * 100))}%`,
+                    background: sparkRunHud.kraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b',
+                  }}
+                />
+              </div>
+              <span className={`font-mono text-[11px] font-bold tabular-nums ${sparkRunHud.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
+                {sparkRunHud.kraft}/{sparkRunHud.maxKraft}
+              </span>
+            </div>
+            {sparkRunHud.defeatedCount > 0 && (
+              <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-600/60 text-rose-200 text-[10px] font-bold">
+                <Skull size={10} />
+                {sparkRunHud.defeatedCount} ausgefallen
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Central 3-Asset Badges (Click to switch tab in dock) — builder only */}
         {!playMode && (
