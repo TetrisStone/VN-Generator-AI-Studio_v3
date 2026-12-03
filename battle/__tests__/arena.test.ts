@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chunkOfTile, gridToLocal, gridToWorldTile, localOf, localToGrid, placeSide, selectArena, type Chunk } from '../arena';
-import { bresenhamLine, chooseRespawnTile, detectEncounter, hasLineOfSight, selectEnemyGroup } from '../detection';
+import {
+  chunkOfTile, chunksCanCross, gridToLocal, gridToWorldTile, hasArenaSpaceAtTile,
+  localOf, localToGrid, placeSide, selectArena, type Chunk,
+} from '../arena';
+import {
+  bresenhamLine, chooseRespawnTile, detectEncounter, enemySeesHeroes, hasLineOfSight, selectEnemyGroup,
+} from '../detection';
+import { buildBlockedEdges } from '../../utils/dungeonPathfinding';
 
 const fitsSet = (list: Array<[number, number]>) => {
   const s = new Set(list.map(([x, z]) => `${x},${z}`));
@@ -79,6 +85,40 @@ test('arena: forced fallback never fails and warns', () => {
   assert.ok(warned.length > 0);
 });
 
+test('arena: wall between chunk A and B prevents crossing and falls back to open chunk pair', () => {
+  // Wall on East edge of (0,0) -> blocks (0,0) <-> (1,0) even though both chunks are walkable
+  const blocked = buildBlockedEdges([{ type: 'wall', cellX: 0, cellZ: 0, rotationY: 270, sectionId: 'root' }], 'root');
+  assert.equal(chunksCanCross({ cx: 0, cz: 0 }, { cx: 1, cz: 0 }, blocked), false);
+  assert.equal(chunksCanCross({ cx: 0, cz: 0 }, { cx: 0, cz: 1 }, blocked), true);
+
+  const a = selectArena({
+    leaderTile: { col: 0, row: 0 },
+    enemyTile: { col: 4, row: 2 },
+    fits: fitsSet([[0, 0], [1, 0], [0, 1]]),
+    canCross: (c1, c2) => chunksCanCross(c1, c2, blocked),
+  });
+  assert.equal(a.method, 'other_axis');
+  assert.deepEqual(a.b, { cx: 0, cz: 1 }, 'must not cross the east wall into (1,0)');
+});
+
+test('builder helper hasArenaSpaceAtTile rejects 1-chunk rooms boxed in by walls', () => {
+  const blocked = buildBlockedEdges([
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 0, sectionId: 'root' },
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 90, sectionId: 'root' },
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 180, sectionId: 'root' },
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 270, sectionId: 'root' },
+  ], 'root');
+  const allFit = fitsSet([[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]);
+  assert.equal(hasArenaSpaceAtTile({ col: 0, row: 0 }, allFit, blocked), false);
+
+  const openSouth = buildBlockedEdges([
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 0, sectionId: 'root' },
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 90, sectionId: 'root' },
+    { type: 'wall', cellX: 0, cellZ: 0, rotationY: 270, sectionId: 'root' },
+  ], 'root');
+  assert.equal(hasArenaSpaceAtTile({ col: 0, row: 0 }, allFit, openSouth), true);
+});
+
 // ---------------------------------------------------------------- placement
 test('placement: follows the walking order (front walker stands in front)', () => {
   const arena = selectArena({ leaderTile: { col: 1, row: 0 }, enemyTile: { col: 4, row: 0 }, fits: () => true, warn: noWarn });
@@ -139,7 +179,18 @@ test('bresenham line endpoints and line of sight', () => {
   assert.equal(hasLineOfSight({ col: 0, row: 1 }, { col: 3, row: 1 }, walk), true);
 });
 
-test('detection: first strike / ambush / tie resolution', () => {
+test('enemySeesHeroes checks all party members (no wall blindspot from closer blocked ally)', () => {
+  // Wall on East edge of (0,0) blocks col 1 <-> col 2 across rows -1..1
+  const blocked = buildBlockedEdges([{ type: 'wall', cellX: 0, cellZ: 0, rotationY: 270, sectionId: 'root' }], 'root');
+  const walk = () => true;
+  const enemyPos = { col: 2, row: 0 };
+  const closerBehindWall = { col: 1, row: 0 }; // dist 1, blocked by wall
+  const furtherInSight = { col: 4, row: 0 };   // dist 2, open line of sight
+  assert.equal(enemySeesHeroes(enemyPos, 3, [closerBehindWall], walk, blocked), false);
+  assert.equal(enemySeesHeroes(enemyPos, 3, [closerBehindWall, furtherInSight], walk, blocked), true);
+});
+
+test('detection: first strike / ambush / tie resolution / fast distant scout ambush', () => {
   const walk = () => true;
   const base = { leader: { col: 0, row: 0 }, members: [{ col: 0, row: 0 }, { col: 0, row: -1 }], walkable: walk };
   // Hero INI 4 sees enemy at dist 4; enemy INI 3 doesn't
@@ -152,17 +203,34 @@ test('detection: first strike / ambush / tie resolution', () => {
   assert.equal(detectEncounter({ ...base, leaderIni: 3, enemies: [{ id: 'e', col: 2, row: 0, ini: 5 }] })!.initiative, 'enemy');
   assert.equal(detectEncounter({ ...base, leaderIni: 5, enemies: [{ id: 'e', col: 2, row: 0, ini: 5 }] })!.initiative, 'hero');
   assert.equal(detectEncounter({ ...base, leaderIni: 4, enemies: [{ id: 'e', col: 9, row: 0, ini: 3 }] }), null);
+
+  // Closer slow guard (seen by hero, INI 2) must NOT override a faster scout (INI 6) spotting the party
+  const ambush = detectEncounter({
+    ...base,
+    leaderIni: 4,
+    enemies: [
+      { id: 'guard', col: 3, row: 0, ini: 2 },
+      { id: 'scout', col: 5, row: 0, ini: 6 },
+    ],
+  });
+  assert.deepEqual(ambush, { triggerId: 'scout', initiative: 'enemy', kind: 'ambush' });
 });
 
-test('enemy group: groupId vs radius, capped at 6, nearest first', () => {
+test('enemy group: pure radius + wall-aware LOS, capped at 6, nearest first', () => {
   const pool = [
     { id: 't', col: 0, row: 0, ini: 3 },
     { id: 'near', col: 2, row: 0, ini: 3 },
     { id: 'far', col: 9, row: 0, ini: 3 },
   ];
   assert.deepEqual(selectEnemyGroup(pool[0], pool).map(e => e.id), ['t', 'near']);
-  const g = pool.map(p => ({ ...p, groupId: p.id === 'near' ? undefined : 'g' }));
-  assert.deepEqual(selectEnemyGroup(g[0], g).map(e => e.id), ['t', 'far']);
+
+  // Wall between col 1 and col 2 prevents pulling 'near' through the wall
+  const blocked = buildBlockedEdges([{ type: 'wall', cellX: 0, cellZ: 0, rotationY: 270, sectionId: 'root' }], 'root');
+  assert.deepEqual(
+    selectEnemyGroup(pool[0], pool, { walkable: () => true, blockedEdges: blocked }).map(e => e.id),
+    ['t']
+  );
+
   const many = Array.from({ length: 9 }, (_, k) => ({ id: `e${k}`, col: k % 3, row: Math.floor(k / 3), ini: 3 }));
   assert.equal(selectEnemyGroup(many[0], many).length, 6);
 });

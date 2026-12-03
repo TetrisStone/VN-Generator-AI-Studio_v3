@@ -3,7 +3,7 @@
 // the real AI. Prints the average number of rounds.
 //
 //   npx tsx scripts/simulateBattles.ts [count] [seed]
-import { applyAction, createBattle, endTurn, enemyTurnOrder, hasAnyValidAction, heroesOf, needsSingleTarget, resolveTargets, startTurn, validTargets, validateAction } from '../battle/engine';
+import { applyAction, createBattle, endTurn, enemyTurnOrder, hasAnyValidAction, heroesOf, needsSingleTarget, resolveTargets, sparkOf, startTurn, validTargets, validateAction } from '../battle/engine';
 import { decideEnemyAction } from '../battle/ai';
 import { resolveEnemyStats, resolveHeroStats, resolveSparkStats } from '../battle/stats';
 import { Rng } from '../battle/rng';
@@ -26,9 +26,18 @@ function setup(seed: number, initiative: Side): BattleState {
   return startTurn(createBattle(inits, initiative, seed)).state;
 }
 
-/** All currently valid player actions */
+/** All currently valid player actions (including Spark's 0-AP actions) */
 function playerOptions(s: BattleState): BattleAction[] {
   const out: BattleAction[] = [];
+  const sp = sparkOf(s);
+  if (sp && sp.status === 'active' && !s.sparkActionUsed) {
+    for (const a of ['spark_heal', 'spark_drain'] as const) {
+      for (const t of validTargets(s, sp.id, a)) {
+        const act: BattleAction = { actorId: sp.id, actionId: a, targetId: t.id };
+        if (!validateAction(s, act)) out.push(act);
+      }
+    }
+  }
   const ids: ActionId[] = ['normal_hit', 'heavy_hit', 'block', 'ability'];
   for (const h of heroesOf(s)) {
     for (const a of ids) {
@@ -53,6 +62,7 @@ function runOne(seed: number): { rounds: number; outcome: string } {
     if (s.turn === 'hero') {
       while (s.outcome === 'ongoing' && hasAnyValidAction(s)) {
         const opts = playerOptions(s);
+        if (opts.length === 0) break;
         // Random but not suicidal: blocks only rarely
         const attacks = opts.filter(o => o.actionId !== 'block');
         const pool = attacks.length > 0 && pick.chance(0.9) ? attacks : opts;

@@ -122,7 +122,7 @@ export const BATTLE_CLIP_LABELS_DE: Record<BattleClipKey, string> = {
   attack: 'Normaler Hit (attack)',
   attack_heavy: 'Starker Hit (attack_heavy)',
   block: 'Block (block)',
-  cast: 'Fähigkeit / Zauber (cast)',
+  cast: 'Spezial-Animation (Fallback)',
   hit: 'Treffer (hit)',
   dizzy: 'Wanken (dizzy)',
   defeat: 'Besiegt (defeat)',
@@ -782,8 +782,22 @@ export class BattleAnimator {
    */
   async playAbilityOnceAndWait(
     abilityId: string | undefined,
-    opts: { onImpact?: () => Promise<void> | void; fade?: number } = {}
+    opts: { onImpact?: () => Promise<void> | void; fade?: number; clipOverride?: string } = {}
   ): Promise<PlayOnceResult> {
+    if (!this.disposed && this.mixer && opts.clipOverride) {
+      const overrideClip = this.clips.find((c) => c.name === opts.clipOverride);
+      if (overrideClip) {
+        const duration = await this.playClipActionAndWait(overrideClip, this.getImpactTime('cast'), {
+          timeScale: DEFAULT_COMBAT_TIME_SCALE,
+          fade: opts.fade,
+          clampWhenFinished: true,
+          onImpact: opts.onImpact,
+        });
+        if (duration > 0) {
+          return { played: true, duration, resolvedKey: 'cast' };
+        }
+      }
+    }
     if (!this.disposed && this.mixer && abilityId) {
       const cfg = this.abilityAnims[abilityId];
       const clip = this.getAbilityClip(abilityId);

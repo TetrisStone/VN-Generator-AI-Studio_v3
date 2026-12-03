@@ -1,5 +1,5 @@
 // Battle system v2 — pure data model (no React / Three.js)
-import type { AttackRange, HeroCombatClass } from '../types';
+import type { AttackRange, CustomAbility, HeroCombatClass } from '../types';
 
 export type Side = 'hero' | 'enemy';
 export type CombatantStatus = 'active' | 'dizzy' | 'defeated';
@@ -9,6 +9,14 @@ export type ActionId = StandardActionId | 'ability' | SparkActionId;
 export type Outcome = 'ongoing' | 'victory' | 'defeat';
 export type SparkDrainShape = 'single' | 'row2' | 'row3' | 'cross';
 export type DizzyReason = 'hp' | 'kraft' | 'hard_hit';
+export type StatusKind = 'poison' | 'burn' | 'weaken' | 'expose' | 'empower_next';
+
+export interface ActiveStatus {
+  kind: StatusKind;
+  turns: number;
+  /** Fraction: DoT % of maxHP (0.08/0.12), ATK/DEF reduction (0.20/0.25), or next-attack bonus (0.35) */
+  value: number;
+}
 
 /** Resolved, complete stats of one combatant */
 export interface ResolvedStats {
@@ -21,6 +29,7 @@ export interface ResolvedStats {
   maxKraft: number; // 0 for heroes / Spark
   kraftResist: number; // 0..1
   abilityId?: string;
+  customAbility?: CustomAbility;
   combatClass?: HeroCombatClass;
   strategist?: boolean;
 }
@@ -47,6 +56,8 @@ export interface Combatant {
   guardingTargetId: string | null;
   /** Additive ATK bonus (0.3 = +30 %). Expires at the end of the own turn */
   atkBuff: number;
+  /** Active modular status effects (poison, burn, weaken, expose, empower_next) */
+  statuses: ActiveStatus[];
   /** Monotonic order stamp when the combatant started to be dizzy */
   dizzySince: number | null;
   /** Spark heal recovery progress (0..100) while dizzy */
@@ -95,6 +106,7 @@ export type BattleEvent =
   | { type: 'turn_start'; side: Side; round: number }
   | { type: 'turn_end'; side: Side }
   | { type: 'ap_carryover'; amount: number }
+  | { type: 'ap_gain'; actorId: string; amount: number; ap: number }
   | { type: 'move'; actorId: string; from: GridPos; to: GridPos; swappedId?: string }
   | { type: 'guard_set'; guardianId: string; targetId: string; chance: number }
   | { type: 'intercept'; guardianId: string; protectedId: string; attackerId: string; success: boolean; chance: number }
@@ -107,6 +119,8 @@ export type BattleEvent =
   | { type: 'heal'; targetId: string; amount: number; hp: number }
   | { type: 'block'; targetId: string; factor: number }
   | { type: 'buff'; targetId: string; percent: number }
+  | { type: 'status_applied'; targetId: string; kind: StatusKind; turns: number; value: number }
+  | { type: 'status_tick'; targetId: string; kind: 'poison' | 'burn'; amount: number; hp: number }
   | { type: 'dizzy'; id: string; reason: DizzyReason }
   | { type: 'defeated'; id: string }
   | { type: 'ap'; ap: number }

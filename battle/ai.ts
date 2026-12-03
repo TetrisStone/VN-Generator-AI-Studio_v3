@@ -5,9 +5,8 @@ import {
   AI_HEAVY_CHANCE, AI_LANE_WEIGHTS_CENTER, AI_LANE_WEIGHTS_EDGE,
   AI_LOW_HP_BLOCK_CHANCE, AI_LOW_HP_RATIO, AI_ROW_WEIGHTS,
 } from './config';
-import { getAbility } from './abilities';
 import { Rng } from './rng';
-import { attackableTargets, getCombatant, needsSingleTarget, resolveTargets, validTargets } from './engine';
+import { abilityOf, attackableTargets, enemyTurnOrder, getCombatant, needsSingleTarget, resolveTargets, validTargets } from './engine';
 import type { BattleAction, BattleState, Combatant } from './types';
 
 export interface WeightedTarget {
@@ -75,18 +74,40 @@ export function decideEnemyAction(input: BattleState, enemyId: string): { action
     return done({ actorId: me.id, actionId: 'block' });
   }
 
-  // 2. Ability ready
-  const ab = getAbility(me.stats.abilityId);
+  // 2. Ability ready (works for both legacy presets and Modular CustomAbility)
+  const ab = abilityOf(me);
   if (ab && me.abilityCooldown <= 0) {
-    if (needsSingleTarget(me, 'ability')) {
-      const pool = validTargets(input, me.id, 'ability');
-      const offensive = ab.target === 'enemy';
-      const t = offensive
-        ? pickWeightedTarget(rng, me, pool)
-        : [...pool].sort((a, b) => a.hp / a.stats.maxHp - b.hp / b.stats.maxHp)[0];
-      if (t) return done({ actorId: me.id, actionId: 'ability', targetId: t.id });
-    } else if (resolveTargets(input, me, 'ability')) {
-      return done({ actorId: me.id, actionId: 'ability' });
+    const isPureTurnAtkBuff = ab.effects.length > 0 && ab.effects.every(e => e.type === 'atk_buff');
+    const order = isPureTurnAtkBuff ? enemyTurnOrder(input) : [];
+    const myIdx = isPureTurnAtkBuff ? order.indexOf(me.id) : -1;
+    const hasFollowerThisTurn = !isPureTurnAtkBuff || (myIdx >= 0 && myIdx < order.length - 1);
+
+    const isPureDebuff = ab.effects.length > 0 && ab.effects.every(e => e.type === 'status') && ab.target !== 'self' && ab.target !== 'ally' && ab.target !== 'all_allies';
+    const debuffKinds = isPureDebuff
+      ? ab.effects.filter(e => e.type === 'status').map(e => e.kind)
+      : [];
+
+    if (hasFollowerThisTurn) {
+      if (needsSingleTarget(me, 'ability')) {
+        let pool = validTargets(input, me.id, 'ability');
+        const offensive = ab.target === 'enemy';
+        if (offensive && isPureDebuff) {
+          // Prefer active heroes not yet afflicted by all debuffs of this ability
+          const fresh = pool.filter(
+            c => c.status === 'active' && debuffKinds.some(k => !c.statuses.some(st => st.kind === k))
+          );
+          pool = fresh;
+        }
+        const t = offensive
+          ? pickWeightedTarget(rng, me, pool)
+          : [...pool].sort((a, b) => a.hp / a.stats.maxHp - b.hp / b.stats.maxHp)[0];
+        if (t) return done({ actorId: me.id, actionId: 'ability', targetId: t.id });
+      } else {
+        const targets = resolveTargets(input, me, 'ability');
+        if (targets && (!isPureDebuff || targets.some(c => c.status === 'active' && debuffKinds.some(k => !c.statuses.some(st => st.kind === k))))) {
+          return done({ actorId: me.id, actionId: 'ability' });
+        }
+      }
     }
   }
 

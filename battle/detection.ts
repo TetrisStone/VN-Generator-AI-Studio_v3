@@ -95,7 +95,7 @@ export function heroesSeeEnemy(
   return tileDist(leader, enemy) <= leaderIni && hasLineOfSight(leader, enemy, walkable, blockedEdges);
 }
 
-/** Distance is measured to the NEAREST party member (ambush from behind) */
+/** True when ANY party member is within `enemyIni` and has unobstructed line of sight */
 export function enemySeesHeroes(
   enemy: Tile,
   enemyIni: number,
@@ -103,17 +103,9 @@ export function enemySeesHeroes(
   walkable: WalkableFn,
   blockedEdges?: ReadonlySet<string>
 ): boolean {
-  if (members.length === 0) return false;
-  let nearest = members[0];
-  let best = Infinity;
-  for (const m of members) {
-    const d = tileDist(enemy, m);
-    if (d < best) {
-      best = d;
-      nearest = m;
-    }
-  }
-  return best <= enemyIni && hasLineOfSight(enemy, nearest, walkable, blockedEdges);
+  return members.some(
+    m => tileDist(enemy, m) <= enemyIni && hasLineOfSight(enemy, m, walkable, blockedEdges)
+  );
 }
 
 export interface EncounterInput {
@@ -154,27 +146,51 @@ export function detectEncounter(input: EncounterInput): Encounter | null {
   if (seenByHeroes.length === 0) {
     return { triggerId: nearest(seeingHeroes).id, initiative: 'enemy', kind: 'ambush' };
   }
-  // Both sides see each other in the same step: higher INI wins, ties -> players
-  const union = [...new Map([...seenByHeroes, ...seeingHeroes].map(e => [e.id, e])).values()];
-  const trigger = nearest(union);
-  const heroesWin = leaderIni >= trigger.ini;
+  // Both sides see enemies in the same step: compare leaderIni against the fastest enemy
+  // that actually spotted the party (ties -> players win first strike).
+  const fastestAmbusher = [...seeingHeroes].sort(
+    (a, b) => b.ini - a.ini || tileDist(leader, a) - tileDist(leader, b) || a.id.localeCompare(b.id)
+  )[0];
+  const heroesWin = leaderIni >= fastestAmbusher.ini;
+  if (heroesWin) {
+    return {
+      triggerId: nearest(seenByHeroes).id,
+      initiative: 'hero',
+      kind: 'first_strike',
+    };
+  }
   return {
-    triggerId: trigger.id,
-    initiative: heroesWin ? 'hero' : 'enemy',
-    kind: heroesWin ? 'first_strike' : 'ambush',
+    triggerId: fastestAmbusher.id,
+    initiative: 'enemy',
+    kind: 'ambush',
   };
+}
+
+export interface EnemyGroupOptions {
+  walkable?: WalkableFn;
+  blockedEdges?: ReadonlySet<string>;
 }
 
 /**
  * Section 2.4: participating enemies. `pool` = enemies of the same section
- * that are not defeated. Result is sorted nearest-to-trigger first and
- * capped at MAX_ENEMIES (the trigger is always included).
+ * that are not defeated. Always radius-based (`ENEMY_GROUP_RADIUS`) with
+ * optional wall/LOS check so enemies behind walls are never pulled in.
+ * Result is sorted nearest-to-trigger first and capped at MAX_ENEMIES.
  */
-export function selectEnemyGroup(trigger: EnemyCandidate, pool: EnemyCandidate[]): EnemyCandidate[] {
+export function selectEnemyGroup(
+  trigger: EnemyCandidate,
+  pool: EnemyCandidate[],
+  options?: EnemyGroupOptions
+): EnemyCandidate[] {
   const all = pool.some(p => p.id === trigger.id) ? pool : [trigger, ...pool];
-  const members = trigger.groupId
-    ? all.filter(e => e.groupId === trigger.groupId)
-    : all.filter(e => e.id === trigger.id || tileDist(e, trigger) <= ENEMY_GROUP_RADIUS);
+  const members = all.filter(e => {
+    if (e.id === trigger.id) return true;
+    if (tileDist(e, trigger) > ENEMY_GROUP_RADIUS) return false;
+    if (options?.walkable) {
+      return hasLineOfSight(trigger, e, options.walkable, options.blockedEdges);
+    }
+    return true;
+  });
   return members
     .sort((a, b) => tileDist(a, trigger) - tileDist(b, trigger) || a.id.localeCompare(b.id))
     .slice(0, MAX_ENEMIES);

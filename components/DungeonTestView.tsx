@@ -15,7 +15,8 @@ import { BattleAnimator, autoMapClipNames, computeCharacterBounds, ensureUniqueM
 import { buildPartyRoster, resolveLeaderModel } from '../battle/roster';
 import { resolveEnemyStats } from '../battle/stats';
 import { ENEMY_GROUP_RADIUS } from '../battle/config';
-import { tileDist } from '../battle/detection';
+import { hasLineOfSight, tileDist } from '../battle/detection';
+import { hasArenaSpaceAtTile } from '../battle/arena';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
 import { BattleOverlay } from './battle/BattleOverlay';
 import { saveAsset } from '../utils/assetStore';
@@ -759,18 +760,23 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const restoredInitRef = useRef<boolean>(false);
 
   // Phase 3: pick the interactable figure — nearest placed figure (same
-  // section) within ~1.5 sub-tiles of where the character just stopped
+  // section) within ~1.5 sub-tiles with unobstructed line of sight
   const updateInteractable = useCallback(() => {
     if (!playModeRef.current) return;
     const cur = currentTileRef.current;
     const sect = activeSectionRef.current;
+    const walkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
+    const blocked = blockedEdgesRef.current;
     let best: PlacedNpcInstance | null = null;
     let bestD = Infinity;
     for (const n of placedNpcsRef.current) {
       if ((n.sectionId ?? 'root') !== sect) continue;
       if (isEnemyGone(n) || battleRef.current?.active) continue;
       const d = Math.hypot(n.col - cur.col, n.row - cur.row);
-      if (d <= 1.5 && d < bestD) { bestD = d; best = n; }
+      if (d <= 1.5 && d < bestD && hasLineOfSight(cur, { col: n.col, row: n.row }, walkable, blocked)) {
+        bestD = d;
+        best = n;
+      }
     }
     if (!best) {
       if (interactTargetRef.current) {
@@ -781,8 +787,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     }
     if (interactTargetRef.current?.id === best.id) return;
     interactTargetRef.current = best;
-    const name = charactersRef.current.find(c => c.id === best.characterId)?.name
-      ?? npcLibraryRef.current.find(e => e.id === best.libraryId)?.fileName
+    const name =
+      (best.enemyTemplateId ? enemiesRef.current.find(e => e.id === best.enemyTemplateId)?.name : undefined)
+      ?? charactersRef.current.find(c => c.id === best.characterId)?.name
+      ?? npcLibraryRef.current.find(e => e.id === best.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
       ?? 'Figur';
     setInteractTargetLabel({ id: best.id, kind: best.kind, name });
   }, []);
@@ -1008,14 +1016,6 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     setPlacedNpcs(next);
     setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc scene save failed:', err));
     if (interactTargetRef.current?.id === npcId) updateInteractableRef.current();
-  }, []);
-  const applyNpcGroup = useCallback((npcId: string, groupId: string) => {
-    const g = groupId.trim() || undefined;
-    const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, groupId: g } : p));
-    placedNpcsRef.current = next;
-    setPlacedNpcs(next);
-    setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc group save failed:', err));
-    refreshBalanceOverlayRef.current();
   }, []);
   const applyNpcEnemyTemplate = useCallback((npcId: string, enemyTemplateId: string | undefined) => {
     const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, enemyTemplateId } : p));
@@ -3536,8 +3536,22 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       return true;
     };
 
+    // Enemies need a walkable 3x3 chunk with at least one wall-free walkable neighbour chunk
+    // so both 3x3 battle grids always fit without walls cutting through or between them
+    const isChunkWalkable = (c: { cx: number; cz: number }): boolean => {
+      for (let i = -1; i <= 1; i++) {
+        for (let j = -1; j <= 1; j++) {
+          if (!walkableKeysRef.current.has(`${c.cx * 3 + i},${c.cz * 3 + j}`)) return false;
+        }
+      }
+      return true;
+    };
+    const hasEnemyArenaSpace = (col: number, row: number): boolean =>
+      hasArenaSpaceAtTile({ col, row }, isChunkWalkable, blockedEdgesRef.current);
+
     const canPlaceAt = (t: PlacementType, cx: number, cz: number, rotY: number): boolean => {
-      if (t === 'npc' || t === 'enemy') return isNpcCellFree(cx, cz);
+      if (t === 'npc') return isNpcCellFree(cx, cz);
+      if (t === 'enemy') return isNpcCellFree(cx, cz) && hasEnemyArenaSpace(cx, cz);
       const sectionEmpty = !placedChunksRef.current.some(p => sectOf(p) === activeSectionRef.current);
       const noAnchor = activeSectionRef.current !== 'root' || !hasBaseAnchor();
       return !isCellOccupied(t, cx, cz, rotY) &&
@@ -4497,12 +4511,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             setPlacedChunks(nextList);
             setItem(CHUNK_PLACEMENTS_KEY, nextList).catch(err => console.warn('placement save failed:', err));
             moveSession = null;
-            // New floor chunk extends the walkable dungeon grid immediately
+            // New floor chunk extends the walkable dungeon grid immediately; walls/doors update blocked edges
             if (placement.type === 'floor') refreshWalkableTiles();
+            else refreshBlockedEdges();
+            refreshBalanceOverlayRef.current();
             repaintGhost();
             playTactileSfx('success');
             }
           } else {
+            if (placement?.type === 'enemy' && isNpcCellFree(lastGhostCell.x, lastGhostCell.z) && !hasEnemyArenaSpace(lastGhostCell.x, lastGhostCell.z)) {
+              showPortalHint('Zu wenig Platz fürs Kampffeld: Gegner brauchen mindestens 2 offene Boden-Chunks ohne Wand dazwischen.');
+            }
             playTactileSfx('hover');
           }
         }
@@ -4903,13 +4922,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         return resolveEnemyStats(ch?.battleStats);
       };
 
+      const walkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
+      const blocked = blockedEdgesRef.current;
+      const groupRadiusWorld = ENEMY_GROUP_RADIUS * BLENDER_TILE_SIZE;
+
       const worldPosOf = new Map<string, THREE.Vector3>();
       for (const e of secEnemies) {
         const wp = getTileWorldPosRef.current(e.col, e.row);
         worldPosOf.set(e.id, wp);
         const st = statsOf(e);
         const radius = Math.max(0.5, st.ini * BLENDER_TILE_SIZE);
-        // Subtle orange fill disc + crisp perimeter ring for INI sight range
+        // Subtle orange/rose fill disc + crisp perimeter ring for INI sight range
         const ringGeo = new THREE.RingGeometry(Math.max(0.1, radius - 0.12), radius, 48);
         const ringMat = new THREE.MeshBasicMaterial({
           color: st.ini >= 5 ? 0xf43f5e : 0xf59e0b,
@@ -4935,16 +4958,29 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         disc.rotation.x = -Math.PI / 2;
         disc.position.set(wp.x, surfaceY - 0.01, wp.z);
         balanceOverlayGroup.add(disc);
+
+        // Colored perimeter ring for ENEMY_GROUP_RADIUS (enemies inside without a wall fight together)
+        const grpGeo = new THREE.RingGeometry(Math.max(0.1, groupRadiusWorld - 0.08), groupRadiusWorld, 48);
+        const grpMat = new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.45,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const grpRing = new THREE.Mesh(grpGeo, grpMat);
+        grpRing.rotation.x = -Math.PI / 2;
+        grpRing.position.set(wp.x, surfaceY + 0.02, wp.z);
+        balanceOverlayGroup.add(grpRing);
       }
 
-      // Draw group links (same groupId, or ungrouped enemies within ENEMY_GROUP_RADIUS)
+      // Draw wall-aware radius group links (matches selectEnemyGroup 1:1)
       for (let i = 0; i < secEnemies.length; i++) {
         for (let j = i + 1; j < secEnemies.length; j++) {
           const a = secEnemies[i];
           const b = secEnemies[j];
-          const sameExplicitGroup = !!(a.groupId && b.groupId && a.groupId === b.groupId);
-          const sameRadiusGroup = !a.groupId && !b.groupId && tileDist(a, b) <= ENEMY_GROUP_RADIUS;
-          if (!sameExplicitGroup && !sameRadiusGroup) continue;
+          if (tileDist(a, b) > ENEMY_GROUP_RADIUS) continue;
+          if (!hasLineOfSight(a, b, walkable, blocked)) continue;
           const pa = worldPosOf.get(a.id)!;
           const pb = worldPosOf.get(b.id)!;
           const lineGeo = new THREE.BufferGeometry().setFromPoints([
@@ -4952,7 +4988,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             new THREE.Vector3(pb.x, surfaceY + 0.12, pb.z),
           ]);
           const lineMat = new THREE.LineBasicMaterial({
-            color: sameExplicitGroup ? 0x38bdf8 : 0xfacc15,
+            color: 0x38bdf8,
             transparent: true,
             opacity: 0.85,
           });
@@ -5515,32 +5551,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           const ch = n.characterId ? characters.find(c => c.id === n.characterId) : undefined;
           return resolveEnemyStats(ch?.battleStats);
         };
-        // Partition enemies into connected encounter groups (explicit groupId or ENEMY_GROUP_RADIUS)
+        // Partition enemies into connected encounter groups by ENEMY_GROUP_RADIUS (wall-aware)
+        const walkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
+        const blocked = blockedEdgesRef.current;
         const visited = new Set<string>();
         const groups: Array<{ label: string; members: PlacedNpcInstance[] }> = [];
         for (const e of secEnemies) {
           if (visited.has(e.id)) continue;
-          if (e.groupId) {
-            const members = secEnemies.filter(x => x.groupId === e.groupId);
-            members.forEach(m => visited.add(m.id));
-            groups.push({ label: `Gruppe „${e.groupId}“`, members });
-          } else {
-            const comp: PlacedNpcInstance[] = [];
-            const queue = [e];
-            visited.add(e.id);
-            while (queue.length > 0) {
-              const cur = queue.shift()!;
-              comp.push(cur);
-              for (const other of secEnemies) {
-                if (visited.has(other.id) || other.groupId) continue;
-                if (tileDist(cur, other) <= ENEMY_GROUP_RADIUS) {
-                  visited.add(other.id);
-                  queue.push(other);
-                }
+          const comp: PlacedNpcInstance[] = [];
+          const queue = [e];
+          visited.add(e.id);
+          while (queue.length > 0) {
+            const cur = queue.shift()!;
+            comp.push(cur);
+            for (const other of secEnemies) {
+              if (visited.has(other.id)) continue;
+              if (tileDist(cur, other) <= ENEMY_GROUP_RADIUS && hasLineOfSight(cur, other, walkable, blocked)) {
+                visited.add(other.id);
+                queue.push(other);
               }
             }
-            groups.push({ label: comp.length > 1 ? `Radius-Gruppe (${comp.length})` : 'Einzelgegner', members: comp });
           }
+          groups.push({ label: comp.length > 1 ? `Radius-Gruppe (${comp.length})` : 'Einzelgegner', members: comp });
         }
         return (
           <div className="absolute top-20 right-4 z-30 pointer-events-auto w-72 bg-gray-950/92 backdrop-blur-md border border-amber-500/50 rounded-xl p-3 shadow-2xl text-xs space-y-2">
@@ -5553,7 +5585,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             <div className="text-[10px] text-gray-400 flex items-center gap-2">
               <span className="text-amber-300">● INI &lt; 5</span>
               <span className="text-rose-400">● Späher (INI ≥ 5)</span>
-              <span className="text-sky-300">— Gruppe</span>
+              <span className="text-sky-300">◯ Radius ({ENEMY_GROUP_RADIUS})</span>
             </div>
             {groups.length === 0 ? (
               <div className="text-[11px] text-gray-500 py-1">Keine Gegner in diesem Abschnitt platziert.</div>
@@ -5608,7 +5640,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       {/* BATTLE HUD (v2) */}
       {playMode && <BattleOverlay ui={battleUi} api={battleApi} />}
 
-      {/* BUILDER: quick settings for a clicked figure (link enemy template / group / scene / remove) */}
+      {/* BUILDER: quick settings for a clicked figure (link enemy template / scene / remove) */}
       {!playMode && selectedNpc && (
         <div className="absolute bottom-32 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
           <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-3.5 py-3 shadow-2xl flex flex-wrap items-center gap-3 max-w-[94vw]">
@@ -5627,28 +5659,19 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               </div>
             </div>
             {selectedNpc.kind === 'enemy' && (
-              <>
-                <select
-                  value={selectedNpc.enemyTemplateId ?? ''}
-                  onChange={(e) => applyNpcEnemyTemplate(selectedNpc.id, e.target.value || undefined)}
-                  className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-rose-200 border-rose-700/60 max-w-[200px]"
-                  title="Gegner-Vorlage aus dem Bestiarium (Kampfwerte, INI & Kraft)"
-                >
-                  <option value="">— Bestiarium-Vorlage —</option>
-                  {enemies.map(en => (
-                    <option key={en.id} value={en.id}>
-                      {en.name} (INI {en.battleStats.ini} · LP {en.battleStats.maxHp})
-                    </option>
-                  ))}
-                </select>
-                <input
-                  value={selectedNpc.groupId ?? ''}
-                  onChange={(e) => applyNpcGroup(selectedNpc.id, e.target.value)}
-                  placeholder="Gruppe (groupId)"
-                  className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 w-[130px]"
-                  title="Gegner mit derselben Gruppe kämpfen gemeinsam. Leer = alle Gegner im Umkreis von 4 Feldern."
-                />
-              </>
+              <select
+                value={selectedNpc.enemyTemplateId ?? ''}
+                onChange={(e) => applyNpcEnemyTemplate(selectedNpc.id, e.target.value || undefined)}
+                className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-rose-200 border-rose-700/60 max-w-[200px]"
+                title="Gegner-Vorlage aus dem Bestiarium (Kampfwerte, INI & Kraft)"
+              >
+                <option value="">— Bestiarium-Vorlage —</option>
+                {enemies.map(en => (
+                  <option key={en.id} value={en.id}>
+                    {en.name} (INI {en.battleStats.ini} · LP {en.battleStats.maxHp})
+                  </option>
+                ))}
+              </select>
             )}
             <select
               value={selectedNpc.sceneId ?? ''}

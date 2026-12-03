@@ -47,7 +47,7 @@ const SHORT_LABELS: Record<BattleClipKey, { title: string; hint: string }> = {
   attack: { title: 'Normaler Hit', hint: 'Standard-Nahkampfangriff (1 AP)' },
   attack_heavy: { title: 'Starker Hit', hint: 'Schwerer Angriff (2 AP)' },
   block: { title: 'Block / Schutz', hint: 'Schleife, solange Block/Schildwall aktiv ist' },
-  cast: { title: 'Standard-Zauber (Fallback)', hint: 'Wenn für eine Fähigkeit unten kein eigener Clip gewählt ist' },
+  cast: { title: 'Spezial-Animation (Fallback)', hint: 'Standard-Animation für die Spezialfähigkeit, falls kein eigener Clip gewählt ist' },
   hit: { title: 'Trefferreaktion', hint: 'Wenn diese Figur Schaden erleidet' },
   dizzy: { title: 'Wanken (Dizzy)', hint: 'Endlosschleife bei 0 LP/Kraft vor dem Gnadenstoß' },
   defeat: { title: 'Besiegt', hint: 'Spielt einmal ab, hält den letzten Frame, blendet aus' },

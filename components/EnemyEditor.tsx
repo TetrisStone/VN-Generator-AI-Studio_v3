@@ -3,11 +3,12 @@ import {
   Box, Copy, Eye, Film, Plus, Shield, Skull, Sparkles, Swords, Trash2, Upload, Zap,
 } from 'lucide-react';
 import type { AttackRange, BattleStats, EnemyArchetype, EnemyTemplate } from '../types';
-import { ABILITIES } from '../battle/abilities';
 import { ENEMY_ARCHETYPES, buildEnemyStatsForTier, getEnemyArchetypeDef } from '../battle/classes';
+import { SPARK_DRAIN } from '../battle/config';
 import { saveAsset } from '../utils/assetStore';
 import { optimizeGlbBlob } from '../utils/optimizeGlb';
 import { Model3dAnimationModal } from './battle/CharacterModel3dAnimations';
+import { AbilityBuilder } from './AbilityBuilder';
 
 interface EnemyEditorProps {
   enemies: EnemyTemplate[];
@@ -371,34 +372,34 @@ export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, onUpdateEnemi
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 {statNumber('critChance', 'Crit %', 'Kritische Trefferchance (×1,5 Schaden)', { min: 0, max: 100, isPercent: true })}
-                <div className="sm:col-span-2">
-                  <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Spezialfähigkeit</label>
-                  <select
-                    value={selected.battleStats.abilityId ?? ''}
-                    onChange={e => updateStats({ abilityId: e.target.value || undefined })}
-                    className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-sm text-white focus:border-rose-500 outline-none"
-                  >
-                    <option value="">— keine Spezialfähigkeit —</option>
-                    {ABILITIES.filter(a => a.id !== 'shieldwall').map(a => (
-                      <option key={a.id} value={a.id}>
-                        {a.name} – {a.description}
-                      </option>
-                    ))}
-                  </select>
-                </div>
               </div>
+
+              <AbilityBuilder
+                customAbility={selected.battleStats.customAbility}
+                legacyAbilityId={selected.battleStats.abilityId}
+                isEnemy
+                onChange={next => updateStats({ customAbility: next, abilityId: undefined })}
+              />
 
               {/* Spark Drain Attempt Estimator */}
               {(() => {
                 const maxK = selected.battleStats.maxKraft ?? 100;
-                const res = selected.battleStats.kraftResist ?? 0;
-                const perTurn = Math.max(1, Math.round(30 * (1 - res)));
-                const turnsToBreak = maxK > 0 ? Math.ceil(maxK / perTurn) : 0;
+                const res = Math.max(0, Math.min(1, selected.battleStats.kraftResist ?? 0));
+                const perTurn = Math.max(0, Math.round(SPARK_DRAIN * (1 - res)));
+                const turnsToBreak = maxK > 0 && perTurn > 0 ? Math.ceil(maxK / perTurn) : 0;
                 return maxK > 0 ? (
                   <div className="text-[11px] text-amber-200/90 bg-amber-950/30 border border-amber-800/50 rounded-lg px-3 py-2 flex items-center gap-2">
                     <Zap size={13} className="text-amber-400 flex-shrink-0" />
                     <span>
-                      <b>Balance-Check:</b> Spark entzieht diesem Gegner <b>{perTurn} Kraft/Zug</b> → Kraftbruch nach ca. <b>{turnsToBreak} Spark-Zügen</b>.
+                      {perTurn > 0 ? (
+                        <>
+                          <b>Balance-Check:</b> Spark entzieht diesem Gegner <b>{perTurn} Kraft/Zug</b> → Kraftbruch nach ca. <b>{turnsToBreak} Spark-Zügen</b>.
+                        </>
+                      ) : (
+                        <>
+                          <b>Balance-Check:</b> Spark entzieht diesem Gegner <b>0 Kraft/Zug</b> → <b>immun gegen Kraftbruch</b>.
+                        </>
+                      )}
                     </span>
                   </div>
                 ) : null;

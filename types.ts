@@ -50,6 +50,32 @@ export type AttackRange = 'melee' | 'ranged';
 export type HeroCombatClass = 'tank' | 'fighter' | 'scout' | 'mage' | 'strategist';
 export type EnemyArchetype = 'scout' | 'brawler' | 'guard' | 'ranged' | 'elite' | 'boss';
 
+export type CustomAbilityCategory = 'melee_attack' | 'ranged_attack' | 'ally_buff' | 'enemy_debuff';
+export type CustomAbilityTargetScope = 'single' | 'front_row' | 'all' | 'self' | 'ally' | 'all_allies';
+export type CustomAbilityPowerTier = 'light' | 'medium' | 'heavy';
+export type AbilityElement = 'none' | 'fire' | 'ice' | 'lightning' | 'shadow' | 'poison';
+export type CustomAbilityModuleId =
+  | 'poison'
+  | 'burn'
+  | 'weaken'
+  | 'expose'
+  | 'heal'
+  | 'empower_next'
+  | 'atk_buff'
+  | 'shieldwall'
+  | 'gain_ap';
+
+export interface CustomAbility {
+  name: string;
+  category: CustomAbilityCategory;
+  targetScope: CustomAbilityTargetScope;
+  powerTier?: CustomAbilityPowerTier;
+  element?: AbilityElement;
+  modules: CustomAbilityModuleId[];
+  /** Optional GLB clip name override (falls back to character's special animation / 'cast') */
+  animClip?: string;
+}
+
 export interface FormationSlotPos {
   row: number;  // 0 = Front (Reihe 1), 1 = Mitte (Reihe 2), 2 = Hinten (Reihe 3)
   lane: number; // 0 = Links, 1 = Mitte, 2 = Rechts
@@ -70,6 +96,7 @@ export interface BattleStats {
   maxKraft?: number;    // enemies only
   kraftResist?: number; // 0..1, enemies only (e.g. bosses 0.4)
   abilityId?: string;
+  customAbility?: CustomAbility;
 }
 
 /** Dedicated enemy template managed in the Editor's Bestiary / Enemies tab */

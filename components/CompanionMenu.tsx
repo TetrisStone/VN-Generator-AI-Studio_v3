@@ -14,7 +14,7 @@ import {
   Grid3x3,
 } from 'lucide-react';
 import type { Character, CompanionStateEntry, FormationSlotPos } from '../types';
-import { getAbility } from '../battle/abilities';
+import { resolveAbility } from '../battle/abilities';
 import { getHeroClassDef } from '../battle/classes';
 import { resolveHeroStats, resolveSparkStats } from '../battle/stats';
 import {
@@ -160,7 +160,7 @@ export const CompanionMenu: React.FC<CompanionMenuProps> = ({
       ? resolveSparkStats(selectedChar.battleStats)
       : resolveHeroStats(selectedChar.battleStats)
     : null;
-  const ability = resolvedStats?.abilityId ? getAbility(resolvedStats.abilityId) : undefined;
+  const ability = resolveAbility(resolvedStats);
 
   const activeRelationshipThreshold = useMemo(() => {
     if (!selectedChar?.relationship?.enabled) return null;

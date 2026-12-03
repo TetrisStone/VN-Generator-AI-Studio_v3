@@ -50,7 +50,6 @@ export const HERO_CLASSES: HeroClassDef[] = [
     attackRange: 'melee',
     allowRangeToggle: true,
     critChance: 0.2,
-    defaultAbilityId: 'exhaust',
     baseStats: { maxHp: 75, atk: 21, def: 10, ini: 7 },
   },
   {
@@ -60,7 +59,6 @@ export const HERO_CLASSES: HeroClassDef[] = [
     description: 'Fernkampf ohne Distanzverlust über alle Kacheln, aber verwundbar im Nahbereich.',
     attackRange: 'ranged',
     critChance: 0.1,
-    defaultAbilityId: 'exhaust',
     baseStats: { maxHp: 80, atk: 19, def: 12, ini: 4 },
   },
   {
@@ -131,7 +129,6 @@ export const ENEMY_ARCHETYPES: EnemyArchetypeDef[] = [
     description: 'Fernkämpfer ohne Distanzverlust — gefährlich für hintere Reihen.',
     attackRange: 'ranged',
     critChance: 0.12,
-    defaultAbilityId: 'exhaust',
     tier1: { maxHp: 70, atk: 17, def: 10, ini: 4, maxKraft: 90, kraftResist: 0.05 },
   },
   {

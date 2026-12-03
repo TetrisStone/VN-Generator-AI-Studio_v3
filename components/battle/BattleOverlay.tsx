@@ -2,13 +2,12 @@
 // 3x3 Move/Swap, Shieldwall intercept % preview, distance/cover/hard-hit preview, floaters.
 import React, { useEffect } from 'react';
 import { Shield, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move } from 'lucide-react';
-import { getAbility } from '../../battle/abilities';
 import {
-  actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
+  abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
   previewDamage, shieldwallInterceptChance,
 } from '../../battle/engine';
 import { AP_PER_TURN, DIZZY_RECOVERY_TARGET, SPARK_DRAIN, STRATEGIST_MAX_CARRYOVER } from '../../battle/config';
-import type { ActionId, BattleState, Combatant } from '../../battle/types';
+import type { ActionId, ActiveStatus, BattleState, Combatant, StatusKind } from '../../battle/types';
 import type { BattleApi, BattleUi } from './useBattleScene';
 
 const ACTION_META: Record<Exclude<ActionId, 'ability'>, { label: string; icon: React.ReactNode; key: string }> = {
@@ -19,6 +18,34 @@ const ACTION_META: Record<Exclude<ActionId, 'ability'>, { label: string; icon: R
   spark_heal: { label: 'Heilen', icon: <Heart size={15} />, key: '1' },
   spark_drain: { label: 'Kraft entziehen', icon: <Zap size={15} />, key: '2' },
 };
+
+const STATUS_BADGE: Record<StatusKind, { label: string; cls: string }> = {
+  poison: { label: 'Gift', cls: 'bg-emerald-950/90 border-emerald-500/70 text-emerald-300' },
+  burn: { label: 'Brand', cls: 'bg-orange-950/90 border-orange-500/70 text-orange-300' },
+  weaken: { label: '−ATK', cls: 'bg-purple-950/90 border-purple-500/70 text-purple-300' },
+  expose: { label: '−DEF', cls: 'bg-rose-950/90 border-rose-500/70 text-rose-300' },
+  empower_next: { label: '+35%', cls: 'bg-amber-950/90 border-amber-400/70 text-amber-200' },
+};
+
+function StatusBadges({ statuses }: { statuses?: ActiveStatus[] }) {
+  if (!statuses || statuses.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-0.5 mt-0.5">
+      {statuses.map(st => {
+        const b = STATUS_BADGE[st.kind];
+        return (
+          <span
+            key={st.kind}
+            className={`text-[8px] font-bold px-1 py-0 rounded border leading-tight ${b.cls}`}
+            title={`${b.label} (${st.turns} ${st.turns === 1 ? 'Zug' : 'Züge'})`}
+          >
+            {b.label}·{st.turns}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
 
 const pct = (v: number, max: number) => `${Math.max(0, Math.min(100, (v / Math.max(1, max)) * 100))}%`;
 
@@ -64,7 +91,7 @@ function Nameplate({ c, s, x, y, isTarget, isSelected, preview, onEnter, onLeave
   return (
     <div
       className={`absolute -translate-x-1/2 -translate-y-full pointer-events-auto cursor-pointer select-none bg-gray-950/85 backdrop-blur-sm border rounded-lg px-2 py-1 shadow-lg ${ring}`}
-      style={{ left: x, top: y, width: 132 }}
+      style={{ left: x, top: y, width: 136 }}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       onClick={onClick}
@@ -85,6 +112,7 @@ function Nameplate({ c, s, x, y, isTarget, isSelected, preview, onEnter, onLeave
           <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.kraft}/{c.stats.maxKraft}</span>
         </div>
       )}
+      <StatusBadges statuses={c.statuses} />
       {preview && (
         <div className={`mt-1 text-center text-[10px] font-extrabold rounded px-1 py-0.5 leading-tight ${preview.startsWith('GNADEN') ? 'bg-rose-600 text-white' : 'bg-yellow-400 text-black'}`}>
           {preview}
@@ -110,28 +138,44 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
     return 'Heilen (20–30 % LP) · 0 AP';
   }
   if (actionId === 'spark_drain') {
+    if (target.status === 'dizzy') return 'GNADENSTOSS · 0 AP';
     const real = Math.max(0, Math.round(SPARK_DRAIN * (1 - target.stats.kraftResist)));
     return `−${real} Kraft · 0 AP`;
   }
 
+  const ab = actionId === 'ability' ? abilityOf(actor) : undefined;
   const mult = actionMultiplier(actor, actionId);
   if (mult === null || target.side === actor.side) {
-    const ab = actionId === 'ability' ? getAbility(actor.stats.abilityId) : undefined;
     if (ab?.effects.some(e => e.type === 'intercept_guard')) {
       const chance = Math.round(shieldwallInterceptChance(actor.pos, target.pos) * 100);
       return `Schildwall (${chance} %) · ${ap} AP`;
     }
+    const healEff = ab?.effects.find(e => e.type === 'heal');
+    if (healEff && healEff.type === 'heal') {
+      const amt = Math.round((target.stats.maxHp * healEff.percentMaxHp) / 100);
+      return `+${amt} LP · ${ap} AP`;
+    }
+    const statusTags = (ab?.effects ?? [])
+      .filter((e): e is Extract<typeof e, { type: 'status' }> => e.type === 'status')
+      .map(e => STATUS_BADGE[e.kind].label);
+    if (statusTags.length > 0) {
+      return `${statusTags.join(' + ')} · ${ap} AP`;
+    }
     return `${ab?.name ?? 'Aktion'} · ${ap} AP`;
   }
 
-  const p = previewDamage(s, actorId, targetId, mult);
+  const effectiveRange = actionId === 'ability' ? (ab?.approach ?? actor.stats.attackRange) : actor.stats.attackRange;
+  const p = previewDamage(s, actorId, targetId, mult, effectiveRange);
   if (!p) return null;
   if (p.coupDeGrace) return `GNADENSTOSS · ${ap} AP`;
   const dmg = p.min === p.max ? `${p.min}` : `${p.min}–${p.max}`;
   const notes: string[] = [];
-  if (actor.stats.attackRange === 'melee' && p.distance > 0) notes.push(`D${p.distance}`);
+  if (effectiveRange === 'melee' && p.distance > 0) notes.push(`D${p.distance}`);
   if (p.covered) notes.push('Deckung');
   if (p.hardHitRisk) notes.push('Wank!');
+  for (const eff of ab?.effects ?? []) {
+    if (eff.type === 'status') notes.push(STATUS_BADGE[eff.kind].label);
+  }
   const extra = notes.length ? ` [${notes.join('·')}]` : '';
   return `${dmg} Sch.${extra} · ${ap} AP`;
 }
@@ -140,7 +184,7 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
   const s = ui.state;
   const heroes = s ? s.combatants.filter(c => c.side === 'hero') : [];
   const actor = s && ui.selectedId ? getCombatant(s, ui.selectedId) : undefined;
-  const ability = actor && !actor.isSpark ? getAbility(actor.stats.abilityId) : undefined;
+  const ability = actor && !actor.isSpark ? abilityOf(actor) : undefined;
   const playerTurn = s?.turn === 'hero';
   const spark = heroes.find(h => h.isSpark);
   const hasStrategist = heroes.some(h => !h.isSpark && h.status === 'active' && h.stats.strategist);
@@ -302,6 +346,7 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     <Bar value={h.hp} max={h.stats.maxHp} color={h.status === 'dizzy' ? '#a3a3a3' : h.isSpark ? '#fbbf24' : '#22c55e'} height={7} />
                     <span className="text-[10px] text-gray-300 tabular-nums w-14 text-right">{h.hp}/{h.stats.maxHp}</span>
                   </div>
+                  <StatusBadges statuses={h.statuses} />
                   {targetPreview && (
                     <div className="mt-1 text-center text-[10px] font-extrabold rounded px-1 py-0.5 leading-tight bg-yellow-400 text-black">
                       {targetPreview}

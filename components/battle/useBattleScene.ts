@@ -4,16 +4,16 @@
 import * as THREE from 'three';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { AbilityAnimConfig, BattleClipKey, Character, EnemyTemplate, FormationSlotPos } from '../../types';
-import { chooseRespawnTile, detectEncounter, selectEnemyGroup, tileDist, type EnemyCandidate, type Encounter, type Tile } from '../../battle/detection';
-import { gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
+import { chooseRespawnTile, detectEncounter, hasLineOfSight, selectEnemyGroup, tileDist, type EnemyCandidate, type Encounter, type Tile } from '../../battle/detection';
+import { chunksCanCross, gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
 import {
-  actionUnavailableReason, actorHasOptions, applyAction, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
+  abilityOf, actionUnavailableReason, actorHasOptions, applyAction, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
   hasAnyValidAction, needsSingleTarget, startTurn, validMoveTiles, validTargets, enemyPersistence,
 } from '../../battle/engine';
 import { decideEnemyAction } from '../../battle/ai';
 import { resolveEnemyStats } from '../../battle/stats';
 import { randomSeed } from '../../battle/rng';
-import { getAbility } from '../../battle/abilities';
+import { elementColorHex } from '../../battle/abilities';
 import {
   BattleAnimator,
   BattleEventQueue,
@@ -197,6 +197,7 @@ export class BattleDirector {
   private disposed = false;
   private raycaster = new THREE.Raycaster();
   private involvedEnemyOrigins: Array<Tile & { ini: number }> = [];
+  private preBattleLeaderTile: Tile | null = null;
   private queue = new BattleEventQueue();
   private onResize = () => this.computeAnchors();
 
@@ -404,13 +405,17 @@ export class BattleDirector {
     this.b.leaderStop();
     party.hurry();
 
-    const group = selectEnemyGroup(trigger, pool) as Array<EnemyCandidate & { fig: PlacedFigureLike }>;
+    const blockedEdges = this.b.blockedEdges?.();
+    const walkable = (c: number, r: number) => this.b.isWalkable(c, r);
+    const group = selectEnemyGroup(trigger, pool, { walkable, blockedEdges }) as Array<EnemyCandidate & { fig: PlacedFigureLike }>;
     const leaderTile = this.b.leaderTile();
+    this.preBattleLeaderTile = { ...leaderTile };
     const arena = selectArena({
       leaderTile,
       enemyTile: trigger,
       lastMoveDir: party.lastMoveDir,
       fits: c => this.chunkFits(c),
+      canCross: (a, b) => chunksCanCross(a, b, blockedEdges),
     });
     this.arena = arena;
 
@@ -1037,6 +1042,20 @@ export class BattleDirector {
           await this.choreograph(ev, effects);
           break;
         }
+        case 'status_tick': {
+          const tf = this.fighters.get(ev.targetId);
+          if (tf) {
+            const label = ev.kind === 'poison' ? `−${ev.amount} Gift` : `−${ev.amount} Brand`;
+            const color = ev.kind === 'poison' ? 0x22c55e : 0xf97316;
+            this.burst(tf.root.position, color, 0.9, 0.4, 1.0);
+            this.floater(tf, label, 'damage');
+            this.hitReaction(tf);
+          }
+          this.emit({ state: this.state });
+          this.syncStatusVisuals();
+          await this.wait(0.28);
+          break;
+        }
         case 'dizzy':
         case 'defeated':
           this.emit({ state: this.state });
@@ -1169,7 +1188,7 @@ export class BattleDirector {
       await this.applyEffects(effects, null);
       return;
     }
-    const ab = ev.abilityId ? getAbility(ev.abilityId) : undefined;
+    const ab = ev.actionId === 'ability' ? abilityOf(actorC) : undefined;
     const anim = actor.anim();
 
     // 0. Grid Move / Ally Swap (1 AP)
@@ -1194,9 +1213,10 @@ export class BattleDirector {
       return;
     }
 
-    // 0b. Active Spark 0-AP Actions (Heal or Kraft Drain)
+    // 0b. Active Spark 0-AP Actions (Heal or Kraft Drain / Finisher)
     if (ev.actionId === 'spark_heal' || ev.actionId === 'spark_drain') {
-      const color = ev.actionId === 'spark_heal' ? 0x4ade80 : 0xfbbf24;
+      const isFinisher = effects.some(e => e.type === 'coup_de_grace');
+      const color = ev.actionId === 'spark_heal' ? 0x4ade80 : isFinisher ? 0xf43f5e : 0xfbbf24;
       if (ev.targetIds[0]) this.faceTarget(actor, ev.targetIds[0]);
       anim.play('cast');
       this.burst(actor.root.position, color, 1.15, 0.5, 1.35);
@@ -1223,12 +1243,15 @@ export class BattleDirector {
       return;
     }
 
-    // 2. Ability (per-ability clip + impactTime + configurable melee/ranged approach)
+    // 2. Ability (modular & preset: per-ability clip + element color + melee/ranged approach)
     if (ev.actionId === 'ability') {
       const firstTargetId = ev.targetIds[0];
       const firstTargetC = firstTargetId ? getCombatant(s, firstTargetId) : undefined;
       const isOffensive = !!firstTargetC && firstTargetC.side !== actorC.side;
-      const approach = isOffensive ? anim.getAbilityApproach(ev.abilityId) : 'ranged';
+      const approach = isOffensive
+        ? (ab?.approach ?? anim.getAbilityApproach(ev.abilityId))
+        : 'ranged';
+      const fxColor = isOffensive ? elementColorHex(ab?.element) : 0x86efac;
       const lanes = ev.targetIds.map(id => getCombatant(s, id)?.pos.lane ?? 1);
       const lane = lanes.length === 1 ? lanes[0] : 1;
 
@@ -1240,13 +1263,16 @@ export class BattleDirector {
       } else {
         this.faceEnemy(actor);
       }
-      this.burst(actor.root.position, isOffensive ? 0xc084fc : 0x86efac, 1.0, 0.5, 1.35);
+      this.burst(actor.root.position, fxColor, 1.0, 0.5, 1.35);
 
       const onCastImpact = async () => {
         if (isOffensive) {
           for (const id of ev.targetIds) {
             const tf = this.fighters.get(id);
-            if (tf) this.burst(tf.root.position, 0xc084fc, 1.25, 0.45, 1.1);
+            if (tf) {
+              if (approach === 'ranged') this.beam(actor.root.position, tf.root.position, fxColor, 0.45);
+              this.burst(tf.root.position, fxColor, 1.25, 0.45, 1.1);
+            }
           }
         }
         await this.applyEffects(effects, actor);
@@ -1254,6 +1280,7 @@ export class BattleDirector {
 
       const res = await anim.playAbilityOnceAndWait(ev.abilityId, {
         onImpact: onCastImpact,
+        clipOverride: ab?.animClip,
       });
       if (!res.played) {
         if (approach === 'melee') {
@@ -1434,6 +1461,26 @@ export class BattleDirector {
           if (t) this.floater(t, `−${e.amount} Kraft`, 'kraft');
           break;
         }
+        case 'status_applied': {
+          const t = this.fighters.get(e.targetId);
+          if (t) {
+            const labels: Record<typeof e.kind, string> = {
+              poison: 'Vergiftet',
+              burn: 'Brennt',
+              weaken: `−${Math.round(e.value * 100)} % ATK`,
+              expose: `−${Math.round(e.value * 100)} % DEF`,
+              empower_next: `Aufgeladen +${Math.round(e.value * 100)} %`,
+            };
+            this.floater(t, labels[e.kind], e.kind === 'empower_next' ? 'heal' : 'info');
+          }
+          break;
+        }
+        case 'ap_gain': {
+          const f = this.fighters.get(e.actorId);
+          if (f) this.floater(f, `+${e.amount} AP`, 'heal');
+          this.emit({ state: this.state });
+          break;
+        }
         default:
           break;
       }
@@ -1595,7 +1642,15 @@ export class BattleDirector {
     const c = getCombatant(s, party.roster[0].id);
     if (!c) return null;
     const d = this.arena.d;
-    return { tile: gridToWorldTile(this.arena, 'hero', c.pos), facing: Math.atan2(d.x, d.z) };
+    const facing = Math.atan2(d.x, d.z);
+    const candidate = gridToWorldTile(this.arena, 'hero', c.pos);
+    const walkable = (col: number, row: number) => this.b.isWalkable(col, row);
+    const blocked = this.b.blockedEdges?.();
+    const safeCandidate =
+      walkable(candidate.col, candidate.row) &&
+      (!this.preBattleLeaderTile || hasLineOfSight(this.preBattleLeaderTile, candidate, walkable, blocked));
+    const tile = safeCandidate ? candidate : (this.preBattleLeaderTile ?? candidate);
+    return { tile, facing };
   }
 
   private async finish(outcome: Outcome) {
@@ -1638,7 +1693,13 @@ export class BattleDirector {
       const root = this.b.leaderRoot();
       await this.cameraBack(0.6, root ? root.position : this.b.camTarget);
     } else {
-      this.emit({ banner: null, defeatText: 'Spark verglüht, um euch zu retten … Die Gruppe erwacht an einem sicheren Ort.' });
+      const hasSpark = s.combatants.some(c => c.isSpark);
+      this.emit({
+        banner: null,
+        defeatText: hasSpark
+          ? 'Spark verglüht, um euch zu retten … Die Gruppe erwacht an einem sicheren Ort.'
+          : 'Die Gruppe wurde überwältigt und zieht sich an einen sicheren Ort zurück.',
+      });
       await this.wait(1.6);
       // Defeated enemies stay gone; surviving enemies at 0 Kraft recover residual Kraft
       const patch: EnemyStateMap = {};
@@ -1671,6 +1732,7 @@ export class BattleDirector {
     this.fighters.clear();
     this.state = null;
     this.arena = null;
+    this.preBattleLeaderTile = null;
     this.b.onFinished();
   }
 }

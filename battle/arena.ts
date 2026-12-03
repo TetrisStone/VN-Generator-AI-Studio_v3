@@ -6,6 +6,7 @@
 // Same for row / cellZ / j.
 import type { GridPos, Side } from './types';
 import type { Tile } from './detection';
+import { edgeKey } from '../utils/dungeonPathfinding';
 
 export interface Chunk {
   cx: number;
@@ -45,6 +46,59 @@ const sign = (n: number) => (n > 0 ? 1 : n < 0 ? -1 : 0);
 const add = (c: Chunk, d: Dir): Chunk => ({ cx: c.cx + d.x, cz: c.cz + d.z });
 const sub = (c: Chunk, d: Dir): Chunk => ({ cx: c.cx - d.x, cz: c.cz - d.z });
 
+/**
+ * True when two orthogonally adjacent 3x3 chunks have no wall/door edge between them.
+ * Checks all 3 sub-tile transitions along the shared chunk border.
+ */
+export function chunksCanCross(a: Chunk, b: Chunk, blockedEdges?: ReadonlySet<string>): boolean {
+  const dx = b.cx - a.cx;
+  const dz = b.cz - a.cz;
+  if (Math.abs(dx) + Math.abs(dz) !== 1) return false;
+  if (!blockedEdges || blockedEdges.size === 0) return true;
+
+  if (dx !== 0) {
+    const colA = a.cx * 3 + (dx > 0 ? 1 : -1);
+    const colB = colA + dx;
+    for (let j = -1; j <= 1; j++) {
+      const row = a.cz * 3 + j;
+      if (blockedEdges.has(edgeKey({ col: colA, row }, { col: colB, row }))) return false;
+    }
+    return true;
+  }
+
+  const rowA = a.cz * 3 + (dz > 0 ? 1 : -1);
+  const rowB = rowA + dz;
+  for (let i = -1; i <= 1; i++) {
+    const col = a.cx * 3 + i;
+    if (blockedEdges.has(edgeKey({ col, row: rowA }, { col, row: rowB }))) return false;
+  }
+  return true;
+}
+
+const CARDINAL_CHUNK_DIRS: ReadonlyArray<Dir> = [
+  { x: 1, z: 0 },
+  { x: -1, z: 0 },
+  { x: 0, z: 1 },
+  { x: 0, z: -1 },
+];
+
+/**
+ * Builder helper: true when the 3x3 chunk containing `tile` is walkable and shares an open,
+ * wall-free border with at least one walkable neighbouring 3x3 chunk (room for both battle grids).
+ */
+export function hasArenaSpaceAtTile(
+  tile: Tile,
+  fits: (c: Chunk) => boolean,
+  blockedEdges?: ReadonlySet<string>
+): boolean {
+  const c = chunkOfTile(tile);
+  if (!fits(c)) return false;
+  return CARDINAL_CHUNK_DIRS.some(d => {
+    const nb = add(c, d);
+    return fits(nb) && chunksCanCross(c, nb, blockedEdges);
+  });
+}
+
 export interface ArenaInput {
   leaderTile: Tile;
   enemyTile: Tile;
@@ -52,6 +106,8 @@ export interface ArenaInput {
   lastMoveDir?: Dir | null;
   /** Arena suitability: floor chunk of the current section with all 9 sub-tiles walkable */
   fits: (c: Chunk) => boolean;
+  /** Optional wall/door barrier predicate between two adjacent chunks (default: always open) */
+  canCross?: (a: Chunk, b: Chunk) => boolean;
   /** Optional logger for the forced fallback */
   warn?: (msg: string) => void;
 }
@@ -76,11 +132,11 @@ export function primaryDirection(v: Dir, lastMove?: Dir | null): Dir {
 const chunkCenterTile = (c: Chunk): Tile => ({ col: c.cx * 3, row: c.cz * 3 });
 
 export function selectArena(input: ArenaInput): Arena {
-  const { leaderTile, enemyTile, lastMoveDir, fits } = input;
+  const { leaderTile, enemyTile, lastMoveDir, fits, canCross } = input;
   const A = chunkOfTile(leaderTile);
   const v: Dir = { x: enemyTile.col - leaderTile.col, z: enemyTile.row - leaderTile.row };
   const d = primaryDirection(v, lastMoveDir);
-  const pairOk = (a: Chunk, b: Chunk) => fits(a) && fits(b);
+  const pairOk = (a: Chunk, b: Chunk) => fits(a) && fits(b) && (canCross ? canCross(a, b) : true);
 
   // 1. B = A + d
   if (pairOk(A, add(A, d))) return { a: A, b: add(A, d), d, method: 'direct' };
@@ -95,10 +151,9 @@ export function selectArena(input: ArenaInput): Arena {
   if (pairOk(sub(A, d), A)) return { a: sub(A, d), b: A, d, method: 'retreat' };
 
   // 4. Any suitable neighbour pair containing A; B closest to the enemy
-  const dirs: Dir[] = [{ x: 1, z: 0 }, { x: -1, z: 0 }, { x: 0, z: 1 }, { x: 0, z: -1 }];
   let best: Arena | null = null;
   let bestDist = Infinity;
-  for (const e of dirs) {
+  for (const e of CARDINAL_CHUNK_DIRS) {
     const pairs: Array<[Chunk, Chunk]> = [[A, add(A, e)], [sub(A, e), A]];
     for (const [a, b] of pairs) {
       if (!pairOk(a, b)) continue;

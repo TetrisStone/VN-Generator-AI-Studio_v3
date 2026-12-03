@@ -5,9 +5,9 @@ import { Sidebar } from './layout/Sidebar';
 import { HomeView, ProjectSummary } from './HomeView';
 import { SettingsView } from './SettingsView';
 import { EnemyEditor } from './EnemyEditor';
+import { AbilityBuilder } from './AbilityBuilder';
 import { PageHeader, EmptyState, OrnateFrame } from './ui/Ornate';
 import { useI18n } from '../utils/i18n';
-import { ABILITIES } from '../battle/abilities';
 import { HERO_CLASSES, getHeroClassDef } from '../battle/classes';
 import { DEFAULT_ENEMY_STATS, DEFAULT_HERO_STATS, DEFAULT_SPARK_STATS } from '../battle/config';
 import { getPlayerFieldRole, isPassivePartyMember } from '../utils/companions';
@@ -861,51 +861,105 @@ const BattleStatsEditor: React.FC<{ character: Character; onChange: (u: Partial<
                     </div>
                 </div>
             ) : (
-                <div className="text-[11px] text-rose-200/90 bg-rose-950/35 border border-rose-700/50 rounded-lg p-2.5">
-                    Hinweis: Reguläre Dungeon-Gegner werden jetzt übersichtlich im eigenen Tab <b>Gegner (Bestiarium)</b> verwaltet. Hier kannst du optional noch Werte für diesen Story-Boss pflegen.
+                <div className="space-y-2">
+                    <div className="text-[11px] text-rose-200/90 bg-rose-950/35 border border-rose-700/50 rounded-lg p-2.5">
+                        Hinweis: Reguläre Dungeon-Gegner werden jetzt übersichtlich im eigenen Tab <b>Gegner (Bestiarium)</b> verwaltet. Hier kannst du optional noch Werte für diesen Story-Boss pflegen.
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[10px] font-bold uppercase text-gray-500">Angriffsart:</span>
+                        {(['melee', 'ranged'] as AttackRange[]).map(rng => {
+                            const currentRange = bs?.attackRange ?? 'melee';
+                            const active = currentRange === rng;
+                            return (
+                                <button
+                                    key={rng}
+                                    type="button"
+                                    onClick={() => setStat('attackRange', rng)}
+                                    className={`px-2.5 py-1 rounded border text-[11px] font-semibold cursor-pointer ${
+                                        active
+                                            ? 'bg-emerald-950/80 border-emerald-500 text-emerald-200'
+                                            : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-gray-200'
+                                    }`}
+                                >
+                                    {rng === 'melee' ? 'Nahkampf (Distanzabzug)' : 'Fernkampf (kein Abzug)'}
+                                </button>
+                            );
+                        })}
+                    </div>
                 </div>
             )}
 
-            <div className="grid grid-cols-4 gap-2">
+            <div className={`grid ${isPassiveSpark ? 'grid-cols-3' : 'grid-cols-4'} gap-2`}>
                 {field('maxHp', 'Max LP', 'Maximale Lebenspunkte', 1, defaults.maxHp)}
-                {field('atk', 'ATK', 'Angriff', 1, defaults.atk)}
+                {!isPassiveSpark && field('atk', 'ATK', 'Angriff', 1, defaults.atk)}
                 {field('def', 'DEF', 'Verteidigung', 1, defaults.def)}
                 {field('ini', 'INI (Sicht)', 'Initiative = Sichtweite in Sub-Tiles', 1, defaults.ini)}
             </div>
 
             {!isPassiveSpark && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <div>
-                        <label className="text-[10px] font-bold uppercase text-gray-500" title="Kritische Trefferchance in % (×1,5 Schaden)">Crit %</label>
-                        <input
-                            type="number"
-                            min={0}
-                            max={100}
-                            step={1}
-                            className="w-full bg-gray-900 border border-gray-600 rounded p-1 text-center text-white"
-                            placeholder={String(Math.round((clsDef?.critChance ?? 0.1) * 100))}
-                            value={bs?.critChance !== undefined ? Math.round(bs.critChance * 100) : ''}
-                            onChange={e => {
-                                const v = parseFloat(e.target.value);
-                                if (!Number.isFinite(v)) return;
-                                setStat('critChance', String(Math.max(0, Math.min(1, v / 100))));
-                            }}
-                        />
+                <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div>
+                            <label className="text-[10px] font-bold uppercase text-gray-500" title="Kritische Trefferchance in % (×1,5 Schaden)">Crit %</label>
+                            <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step={1}
+                                className="w-full bg-gray-900 border border-gray-600 rounded p-1 text-center text-white"
+                                placeholder={String(Math.round((clsDef?.critChance ?? 0.1) * 100))}
+                                value={bs?.critChance !== undefined ? Math.round(bs.critChance * 100) : ''}
+                                onChange={e => {
+                                    const v = parseFloat(e.target.value);
+                                    if (!Number.isFinite(v)) return;
+                                    setStat('critChance', String(Math.max(0, Math.min(1, v / 100))));
+                                }}
+                            />
+                        </div>
                     </div>
-                    <div className="sm:col-span-2">
-                        <label className="text-[10px] font-bold uppercase text-gray-500">Fähigkeit</label>
-                        <select className="w-full bg-gray-900 border border-gray-600 rounded p-1.5 text-sm text-white" value={bs?.abilityId ?? ''} onChange={e => setStat('abilityId', e.target.value)}>
-                            <option value="">— keine —</option>
-                            {ABILITIES.map(a => <option key={a.id} value={a.id}>{a.name} ({a.apCost} AP) – {a.description}</option>)}
-                        </select>
-                    </div>
+                    <AbilityBuilder
+                        customAbility={bs?.customAbility}
+                        legacyAbilityId={bs?.abilityId !== undefined ? bs.abilityId : clsDef?.defaultAbilityId}
+                        isEnemy={isStoryEnemy}
+                        onChange={next => {
+                            const fallbackBase: BattleStats = clsDef
+                                ? { ...clsDef.baseStats, combatClass: clsDef.id, attackRange: clsDef.attackRange, critChance: clsDef.critChance }
+                                : isStoryEnemy
+                                    ? { maxHp: DEFAULT_ENEMY_STATS.maxHp, atk: DEFAULT_ENEMY_STATS.atk, def: DEFAULT_ENEMY_STATS.def, ini: DEFAULT_ENEMY_STATS.ini, maxKraft: DEFAULT_ENEMY_STATS.maxKraft }
+                                    : { maxHp: DEFAULT_HERO_STATS.maxHp, atk: DEFAULT_HERO_STATS.atk, def: DEFAULT_HERO_STATS.def, ini: DEFAULT_HERO_STATS.ini };
+                            const base: BattleStats = bs ?? fallbackBase;
+                            onChange({
+                                battleStats: {
+                                    ...base,
+                                    customAbility: next,
+                                    abilityId: '',
+                                },
+                            });
+                        }}
+                    />
                 </div>
             )}
 
             {isStoryEnemy && (
                 <div className="grid grid-cols-2 gap-2">
                     {field('maxKraft', 'Max Kraft (Story-Boss)', 'Fällt die Kraft auf 0, wankt der Gegner', 1, DEFAULT_ENEMY_STATS.maxKraft)}
-                    {field('kraftResist', 'Kraft-Resistenz 0..1', 'Reduziert Sparks Kraftentzug, z. B. Bosse 0.4', 0.05, 0)}
+                    <div>
+                        <label className="text-[10px] font-bold uppercase text-gray-500" title="Reduziert Sparks Kraftentzug (0–100 %, z. B. Bosse 40 %)">Kraft-Res %</label>
+                        <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={5}
+                            className="w-full bg-gray-900 border border-gray-600 rounded p-1 text-center text-white"
+                            placeholder="0"
+                            value={bs?.kraftResist !== undefined ? Math.round(bs.kraftResist * 100) : ''}
+                            onChange={e => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                setStat('kraftResist', String(Math.max(0, Math.min(1, v / 100))));
+                            }}
+                        />
+                    </div>
                 </div>
             )}
 

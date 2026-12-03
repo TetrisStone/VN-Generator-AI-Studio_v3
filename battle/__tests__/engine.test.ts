@@ -364,13 +364,95 @@ test('applyAction does not mutate the input state', () => {
   assert.equal(JSON.stringify(s), snap);
 });
 
-test('defeat when Spark falls to 0 HP or all heroes defeated', () => {
+test('defeat rule: with Spark only Spark KO loses; without Spark all heroes defeated loses', () => {
+  // With Spark: Spark at 0 HP -> immediate defeat even while companions live
   let s = endTurn(started()).state;
   s = patch(s, 'spark', { hp: 1 });
   const r = applyAction(s, { actorId: 'e1', actionId: 'normal_hit', targetId: 'spark' });
   assert.equal(r.state.outcome, 'defeat');
 
+  // With Spark: all companions defeated while Spark still stands -> battle stays ongoing!
   let s2 = started();
   for (const h of ['h1', 'h2', 'h3']) s2 = patch(s2, h, { status: 'defeated', hp: 0 });
-  assert.equal(checkOutcome(s2), 'defeat');
+  assert.equal(checkOutcome(s2), 'ongoing');
+
+  // Without Spark: all heroes defeated -> defeat
+  const sNoSpark = createBattle([hero('h1', 0), enemy('e1', 0)], 'hero', 4);
+  const sAllDead = patch(startTurn(sNoSpark).state, 'h1', { status: 'defeated', hp: 0 });
+  assert.equal(checkOutcome(sAllDead), 'defeat');
+});
+
+test('Spark drain finishes any dizzy enemy (hp / kraft / hard_hit) and lets solo Spark win', () => {
+  // 1. Dizzy enemy for any reason -> spark_drain executes coup_de_grace
+  const s0 = createBattle(
+    [
+      hero('h1', 0),
+      spark(),
+      enemy('eHpDizzy', 0, { maxKraft: 100 }),
+      enemy('eHardHitDizzy', 1, { maxKraft: 0 }), // even without maxKraft, dizzy is finishable
+    ],
+    'hero',
+    9
+  );
+  let s = startTurn(s0).state;
+  s = patch(s, 'h1', { status: 'defeated', hp: 0 });
+  s = patch(s, 'eHpDizzy', { status: 'dizzy', hp: 0 });
+  s = patch(s, 'eHardHitDizzy', { status: 'dizzy', hp: 30 });
+  assert.equal(checkOutcome(s), 'ongoing');
+
+  const r1 = applyAction(s, { actorId: 'spark', actionId: 'spark_drain', targetId: 'eHpDizzy' });
+  assert.ok(r1.events.some(e => e.type === 'coup_de_grace' && e.targetId === 'eHpDizzy'));
+  assert.equal(getCombatant(r1.state, 'eHpDizzy')!.status, 'defeated');
+  assert.equal(r1.state.outcome, 'ongoing');
+
+  // Next hero turn: Spark finishes the remaining dizzy enemy -> victory!
+  const nextHeroTurn = endTurn(endTurn(r1.state).state).state;
+  const r2 = applyAction(nextHeroTurn, { actorId: 'spark', actionId: 'spark_drain', targetId: 'eHardHitDizzy' });
+  assert.ok(r2.events.some(e => e.type === 'coup_de_grace' && e.targetId === 'eHardHitDizzy'));
+  assert.equal(r2.state.outcome, 'victory');
+
+  // 2. Solo Spark drains an active enemy to 0 Kraft (dizzy) then finishes it next turn
+  const sSolo0 = createBattle([hero('h1', 0), spark(), enemy('eSolo', 0, { maxKraft: 30, atk: 1 })], 'hero', 15);
+  let sSolo = patch(startTurn(sSolo0).state, 'h1', { status: 'defeated', hp: 0 });
+  sSolo = applyAction(sSolo, { actorId: 'spark', actionId: 'spark_drain', targetId: 'eSolo' }).state;
+  assert.equal(getCombatant(sSolo, 'eSolo')!.status, 'dizzy');
+  assert.equal(sSolo.outcome, 'ongoing');
+  sSolo = endTurn(endTurn(sSolo).state).state;
+  const fin = applyAction(sSolo, { actorId: 'spark', actionId: 'spark_drain', targetId: 'eSolo' });
+  assert.equal(fin.state.outcome, 'victory');
+});
+
+test('pure heal ability (mend) excludes full-HP allies and enemy AI skips warcry when acting last', () => {
+  const s0 = createBattle(
+    [
+      hero('healer', 0, { abilityId: 'mend' }),
+      hero('ally', 1),
+      enemy('eHealer', 0, { abilityId: 'mend' }, 0),
+      enemy('eWarcryLast', 2, { abilityId: 'warcry' }, 1),
+    ],
+    'hero',
+    11
+  );
+  let s = startTurn(s0).state;
+  // All heroes full HP -> mend cannot target full-HP ally
+  assert.equal(validateAction(s, { actorId: 'healer', actionId: 'ability', targetId: 'ally' }), 'Ungültiges Ziel.');
+  // Injured hero -> mend is allowed
+  s = patch(s, 'ally', { hp: 50 });
+  assert.equal(validateAction(s, { actorId: 'healer', actionId: 'ability', targetId: 'ally' }), null);
+
+  // Enemy turn: eHealer skips mend when all enemies are full HP; eWarcryLast skips warcry because nobody acts after it
+  const eTurn = endTurn(s).state;
+  const dHeal = decideEnemyAction(eTurn, 'eHealer');
+  assert.notEqual(dHeal.action?.actionId, 'ability', 'AI must not waste mend at 100 % HP');
+  const dCryLast = decideEnemyAction(eTurn, 'eWarcryLast');
+  assert.notEqual(dCryLast.action?.actionId, 'ability', 'AI must not waste warcry as last actor');
+
+  // If warcry actor acts BEFORE another enemy, AI DOES use warcry
+  const sCryFirst = createBattle(
+    [hero('h1', 0), enemy('eCryFirst', 0, { abilityId: 'warcry' }, 0), enemy('eBrawler', 1, {}, 1)],
+    'enemy',
+    11
+  );
+  const dCryFirst = decideEnemyAction(startTurn(sCryFirst).state, 'eCryFirst');
+  assert.equal(dCryFirst.action?.actionId, 'ability');
 });

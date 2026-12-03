@@ -1,7 +1,7 @@
 // Resolves BattleStats of project characters & enemy templates to complete v2 ResolvedStats.
 import { CRIT_BASE_CHANCE, DEFAULT_ENEMY_STATS, DEFAULT_HERO_STATS, DEFAULT_SPARK_STATS } from './config';
 import { getHeroClassDef } from './classes';
-import type { AttackRange, HeroCombatClass } from '../types';
+import type { AttackRange, CustomAbility, HeroCombatClass } from '../types';
 import type { ResolvedStats } from './types';
 
 export interface BattleStatsLike {
@@ -15,6 +15,7 @@ export interface BattleStatsLike {
   maxKraft?: number;
   kraftResist?: number;
   abilityId?: string;
+  customAbility?: CustomAbility;
 }
 
 const num = (v: unknown, fb: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
@@ -38,6 +39,7 @@ export function resolveHeroStats(bs?: BattleStatsLike | null): ResolvedStats {
     maxKraft: 0,
     kraftResist: 0,
     abilityId: bs?.abilityId !== undefined ? (bs.abilityId || undefined) : cls?.defaultAbilityId,
+    customAbility: bs?.customAbility ? structuredClone(bs.customAbility) : undefined,
     combatClass: bs?.combatClass,
     strategist: !!cls?.strategist,
   };
@@ -67,5 +69,6 @@ export function resolveEnemyStats(bs?: BattleStatsLike | null): ResolvedStats {
     maxKraft: Math.max(0, num(bs?.maxKraft, DEFAULT_ENEMY_STATS.maxKraft)),
     kraftResist: Math.max(0, Math.min(1, num(bs?.kraftResist, DEFAULT_ENEMY_STATS.kraftResist))),
     abilityId: bs?.abilityId || undefined,
+    customAbility: bs?.customAbility ? structuredClone(bs.customAbility) : undefined,
   };
 }
