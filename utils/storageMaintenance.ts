@@ -178,7 +178,11 @@ export const scanAllProjectReferences = async (
     }
     for (const a of data.assets ?? []) {
       if (a?.fileUrl) {
-        markPreset(a.fileUrl, a.category === 'characters' ? 'sprite' : 'background');
+        if (a.category === 'dungeon_3d' || a.assetType === 'model') {
+          markGlb(a.fileUrl, 'chunk', 1024);
+        } else {
+          markPreset(a.fileUrl, a.category === 'characters' ? 'sprite' : 'background');
+        }
       }
     }
     for (const dp of data.dungeonProjects ?? []) {

@@ -42,6 +42,11 @@ export const AssetSelectorModal: React.FC<AssetSelectorModalProps> = ({
   ]));
 
   const filteredAssets = assets.filter(a => {
+    // Exclude 3D GLB models from 2D image pickers unless explicitly requested
+    if (categoryFilter !== 'dungeon_3d' && (a.category === 'dungeon_3d' || a.assetType === 'model')) {
+      return false;
+    }
+
     // Category check
     if (activeCategory !== 'all' && a.category !== activeCategory) return false;
 

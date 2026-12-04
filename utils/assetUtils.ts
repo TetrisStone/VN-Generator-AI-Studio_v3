@@ -1,4 +1,4 @@
-import { AssetItem, Scene, WorldMap, Character } from '../types';
+import { AssetItem, Scene, WorldMap, Character, DungeonProject } from '../types';
 
 export const PRESET_ARCHETYPES = [
   { id: 'buerger', label: 'Bürger' },
@@ -20,7 +20,7 @@ export function getArchetypeLabel(val?: string): string {
 }
 
 /**
- * Checks whether an asset is currently assigned to / used by any scene, map or character.
+ * Checks whether an asset is currently assigned to / used by any scene, map, character or dungeon.
  * Returns the assignment metadata if used, or undefined if unassigned.
  */
 export function getEffectiveAssignment(
@@ -28,10 +28,29 @@ export function getEffectiveAssignment(
   scenes: Scene[] = [],
   maps: WorldMap[] = [],
   _legacyBattles: unknown[] = [],
-  characters: Character[] = []
+  characters: Character[] = [],
+  dungeons: DungeonProject[] = []
 ): AssetItem['assignedTo'] | undefined {
   const fileUrl = asset.fileUrl;
   const id = asset.id;
+
+  // 0. Check direct usage in 3D Dungeons
+  if (dungeons.length > 0 && (asset.category === 'dungeon_3d' || asset.assetType === 'model')) {
+    const matchedDungeon = dungeons.find(d =>
+      d.baseFloor?.assetId === fileUrl ||
+      d.baseWall?.assetId === fileUrl ||
+      d.baseDoor?.assetId === fileUrl ||
+      (d.chunkLibrary || []).some(c => c.assetId === fileUrl || c.id === id) ||
+      (d.placedChunks || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`)
+    );
+    if (matchedDungeon) {
+      return {
+        type: 'dungeon_chunk',
+        targetId: matchedDungeon.id,
+        targetName: matchedDungeon.name || 'Dungeon'
+      };
+    }
+  }
 
   // 1. Check direct usage in Scenes
   if (scenes.length > 0) {
@@ -86,6 +105,8 @@ export function getEffectiveAssignment(
       targetExists = scenes.some(s => s.id === targetId);
     } else if (type === 'map_bg' || (type as any) === 'map') {
       targetExists = maps.some(m => m.id === targetId);
+    } else if (type === 'dungeon_chunk') {
+      targetExists = dungeons.some(d => d.id === targetId);
     } else if (
       type === 'character_idle' ||
       type === 'character_map' ||

@@ -1374,6 +1374,8 @@ const App: React.FC = () => {
                 characters={characters}
                 enemies={enemies}
                 scenes={scenes}
+                assets={assets}
+                onUpdateAssets={setAssets}
                 dungeonProject={dungeonProjects.find(d => d.id === activeDungeonBuildId) || undefined}
                 onSaveProject={(patch) => {
                   setDungeonProjects(prev => prev.map(d => d.id === activeDungeonBuildId ? { ...d, ...patch } : d));
@@ -1398,6 +1400,7 @@ const App: React.FC = () => {
                 characters={characters}
                 enemies={enemies}
                 scenes={scenes}
+                assets={assets}
                 dungeonProject={dungeonProjects.find(d => d.id === playingDungeonId) || undefined}
                 playMode
                 partyCharacterIds={activeDungeonPartyIds}

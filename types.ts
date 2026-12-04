@@ -408,7 +408,7 @@ export interface GameSaveData {
 }
 
 // ==================== ASSET LIBRARY TYPES ====================
-export type AssetCategory = 'maps' | 'scene_bg' | 'characters';
+export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d';
 
 export interface CharacterAssetMeta {
   alignment?: 'gut' | 'neutral' | 'boese' | string;
@@ -426,12 +426,15 @@ export interface AssetItem {
   id: string;
   name: string;
   category: AssetCategory;
-  fileUrl: string | null; // Image/Audio ID or DataURL in IndexedDB
-  assetType?: 'image' | 'audio';
+  fileUrl: string | null; // Image/Audio/Model ID or DataURL in IndexedDB
+  assetType?: 'image' | 'audio' | 'model';
+  /** Chunk role for category === 'dungeon_3d' (floor 8x8m, wall 8m, door) */
+  dungeonChunkType?: DungeonChunkType;
+  fileSize?: number;
   characterMeta?: CharacterAssetMeta;
   locationMeta?: LocationAssetMeta;
   assignedTo?: {
-    type: 'character_idle' | 'character_emotion' | 'character_sprite' | 'character_map' | 'scene_bg' | 'map_bg';
+    type: 'character_idle' | 'character_emotion' | 'character_sprite' | 'character_map' | 'scene_bg' | 'map_bg' | 'dungeon_chunk';
     targetId: string;
     targetName?: string;
     emotionName?: string;

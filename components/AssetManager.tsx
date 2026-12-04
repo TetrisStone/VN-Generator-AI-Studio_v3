@@ -1,11 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { AssetItem, AssetCategory, Character, Scene, WorldMap, WorldInfo } from '../types';
+import { AssetItem, AssetCategory, Character, Scene, WorldMap, WorldInfo, DungeonChunkType, DungeonProject } from '../types';
 import { Button } from './ui/Button';
 import { PageHeader, EmptyState } from './ui/Ornate';
 import { useI18n } from '../utils/i18n';
 import { AsyncImage } from './ui/AsyncImage';
 import { saveAsset, deleteAsset } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
+import { optimizeGlbBlob, formatBytes } from '../utils/optimizeGlb';
 import { generateComfyImageBlob, prepareComfyWorkflow } from '../services/comfyService';
 import { TagSelector } from './TagSelector';
 import { getEffectiveAssignment, PRESET_ARCHETYPES, getArchetypeLabel } from '../utils/assetUtils';
@@ -31,7 +32,10 @@ import {
   FolderPlus,
   Shield,
   Heart,
-  BookOpen
+  BookOpen,
+  Box,
+  Square,
+  DoorClosed
 } from 'lucide-react';
 
 interface AssetManagerProps {
@@ -39,6 +43,7 @@ interface AssetManagerProps {
   characters: Character[];
   scenes: Scene[];
   maps: WorldMap[];
+  dungeonProjects?: DungeonProject[];
   worldInfo: WorldInfo;
   onUpdateAssets: (assets: AssetItem[]) => void;
   onUpdateCharacters: (chars: Character[]) => void;
@@ -176,6 +181,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
   characters,
   scenes,
   maps,
+  dungeonProjects = [],
   worldInfo,
   onUpdateAssets,
   onUpdateCharacters,
@@ -183,9 +189,11 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
   onUpdateMaps,
 }) => {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps'>('all');
+  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unassigned' | 'assigned'>('all');
+  const [dungeonChunkFilter, setDungeonChunkFilter] = useState<'all' | DungeonChunkType>('all');
+  const [uploadChunkType, setUploadChunkType] = useState<DungeonChunkType>('floor');
 
   // Character filters
   const [alignmentFilter, setAlignmentFilter] = useState<string>('all');
@@ -221,11 +229,11 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Synchronize asset assignment status whenever scenes/maps/characters change
+  // Synchronize asset assignment status whenever scenes/maps/characters/dungeons change
   useEffect(() => {
     let hasChanges = false;
     const syncedAssets = assets.map(asset => {
-      const effective = getEffectiveAssignment(asset, scenes, maps, [], characters);
+      const effective = getEffectiveAssignment(asset, scenes, maps, [], characters, dungeonProjects);
       if (JSON.stringify(asset.assignedTo) !== JSON.stringify(effective)) {
         hasChanges = true;
         return { ...asset, assignedTo: effective };
@@ -236,7 +244,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     if (hasChanges) {
       onUpdateAssets(syncedAssets);
     }
-  }, [scenes, maps, characters]);
+  }, [scenes, maps, characters, dungeonProjects]);
 
   // Collect unique tags sorted alphabetically
   const existingTags = Array.from(
@@ -258,13 +266,59 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     ])
   );
 
-  // Handle Manual Upload
+  // Infer 3D chunk type from filename when uploading a GLB outside an explicit chunk selector
+  const inferChunkType = (fileName: string): DungeonChunkType => {
+    if (subTab === 'dungeon_3d') return uploadChunkType;
+    const low = fileName.toLowerCase();
+    if (low.includes('wall') || low.includes('wand')) return 'wall';
+    if (low.includes('door') || low.includes('tuer') || low.includes('tür') || low.includes('tor')) return 'door';
+    return 'floor';
+  };
+
+  // Handle Manual Upload (Images, Audio, and 3D Dungeon GLB models)
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setIsUploading(true);
     try {
+      const isGlb = /\.(glb|gltf)$/i.test(file.name) || file.type === 'model/gltf-binary' || file.type === 'model/gltf+json';
+      const nameClean = file.name.replace(/\.[^/.]+$/, "");
+
+      if (isGlb || subTab === 'dungeon_3d') {
+        if (!isGlb) {
+          alert('Bitte wähle eine .glb- oder .gltf-Datei für 3D-Dungeon-Teile.');
+          return;
+        }
+        const chunkType = inferChunkType(file.name);
+        let blob: Blob = file;
+        try {
+          const res = await optimizeGlbBlob(file, {
+            role: 'chunk',
+            maxTextureSize: 1024,
+            fileName: file.name,
+          });
+          if (res?.blob && res.blob.size > 0) blob = res.blob;
+        } catch {
+          // Fallback to raw GLB if worker optimization fails
+        }
+        const assetId = `model3d_${crypto.randomUUID()}`;
+        await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
+
+        const newAsset: AssetItem = {
+          id: assetId,
+          name: nameClean || 'Dungeon-Teil',
+          category: 'dungeon_3d',
+          fileUrl: assetId,
+          assetType: 'model',
+          dungeonChunkType: chunkType,
+          fileSize: blob.size,
+          createdAt: Date.now(),
+        };
+        onUpdateAssets([newAsset, ...assets]);
+        return;
+      }
+
       const newId = crypto.randomUUID();
       const assetKind = file.type.startsWith('audio/') ? 'audio' : 'image';
       const category: AssetCategory = subTab === 'all' ? 'scene_bg' : subTab;
@@ -281,8 +335,6 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
       } else {
         await saveAsset(newId, file, { kind: 'audio' });
       }
-
-      const nameClean = file.name.replace(/\.[^/.]+$/, "");
 
       const newAsset: AssetItem = {
         id: newId,
@@ -475,9 +527,14 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     if (subTab !== 'all' && a.category !== subTab) return false;
 
     // Status Filter
-    const assignment = getEffectiveAssignment(a, scenes, maps, [], characters);
+    const assignment = getEffectiveAssignment(a, scenes, maps, [], characters, dungeonProjects);
     if (statusFilter === 'assigned' && !assignment) return false;
     if (statusFilter === 'unassigned' && assignment) return false;
+
+    // 3D Dungeon Chunk Type Filter
+    if ((subTab === 'dungeon_3d' || a.category === 'dungeon_3d') && dungeonChunkFilter !== 'all') {
+      if (a.category === 'dungeon_3d' && (a.dungeonChunkType || 'floor') !== dungeonChunkFilter) return false;
+    }
 
     // Search query
     if (searchTerm.trim()) {
@@ -487,7 +544,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
       const matchArch = a.characterMeta?.archetype?.toLowerCase().includes(term);
       const matchSpecies = a.characterMeta?.species?.toLowerCase().includes(term);
       const matchAlign = a.characterMeta?.alignment?.toLowerCase().includes(term);
-      if (!matchName && !matchTags && !matchArch && !matchSpecies && !matchAlign) return false;
+      const matchChunk = a.dungeonChunkType?.toLowerCase().includes(term);
+      if (!matchName && !matchTags && !matchArch && !matchSpecies && !matchAlign && !matchChunk) return false;
     }
 
     // Character filters
@@ -516,6 +574,10 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     return true;
   });
 
+  const updateDungeonChunkType = (assetId: string, nextType: DungeonChunkType) => {
+    onUpdateAssets(assets.map(a => a.id === assetId ? { ...a, dungeonChunkType: nextType } : a));
+  };
+
   return (
     <div className="flex flex-col h-full overflow-hidden bg-gray-950 text-gray-200">
       
@@ -530,9 +592,21 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               type="file"
               ref={fileInputRef}
               onChange={handleUploadFile}
-              accept="image/*,audio/*"
+              accept={subTab === 'dungeon_3d' ? '.glb,.gltf' : 'image/*,audio/*,.glb,.gltf'}
               className="hidden"
             />
+            {subTab === 'dungeon_3d' && (
+              <select
+                value={uploadChunkType}
+                onChange={e => setUploadChunkType(e.target.value as DungeonChunkType)}
+                className="bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-2 text-xs font-semibold text-gray-200 outline-none focus:border-emerald-500"
+                title="Typ für den nächsten 3D-GLB-Upload"
+              >
+                <option value="floor">Upload als: Boden (8×8m)</option>
+                <option value="wall">Upload als: Wand (8m)</option>
+                <option value="door">Upload als: Tür</option>
+              </select>
+            )}
             <Button
               variant="secondary"
               onClick={() => fileInputRef.current?.click()}
@@ -540,15 +614,17 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               className="text-xs py-2 px-3 flex items-center gap-2"
             >
               {isUploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
-              <span>{t('assets.upload')}</span>
+              <span>{subTab === 'dungeon_3d' ? '3D-GLB hochladen' : t('assets.upload')}</span>
             </Button>
-            <Button
-              onClick={() => setShowAiModal(true)}
-              className="text-xs py-2 px-3 flex items-center gap-2"
-            >
-              <Sparkles size={14} />
-              <span>{t('assets.generate')}</span>
-            </Button>
+            {subTab !== 'dungeon_3d' && (
+              <Button
+                onClick={() => setShowAiModal(true)}
+                className="text-xs py-2 px-3 flex items-center gap-2"
+              >
+                <Sparkles size={14} />
+                <span>{t('assets.generate')}</span>
+              </Button>
+            )}
           </>}
         />
       </div>
@@ -558,7 +634,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         
         {/* Category Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1 bg-gray-950 p-1 border border-gray-700">
+          <div className="flex flex-wrap items-center gap-1 bg-gray-950 p-1 border border-gray-700">
             <button
               onClick={() => setSubTab('all')}
               className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors ${subTab === 'all' ? 'vn-item--on text-emerald-200' : 'text-gray-400 hover:text-white'}`}
@@ -582,6 +658,12 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'maps' ? 'vn-item--on text-emerald-200' : 'text-gray-400 hover:text-white'}`}
             >
               <MapIcon size={14} /> Maps ({assets.filter(a => a.category === 'maps').length})
+            </button>
+            <button
+              onClick={() => setSubTab('dungeon_3d')}
+              className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'dungeon_3d' ? 'vn-item--on text-emerald-200' : 'text-gray-400 hover:text-white'}`}
+            >
+              <Box size={14} /> 3D-Dungeon ({assets.filter(a => a.category === 'dungeon_3d').length})
             </button>
           </div>
 
@@ -612,6 +694,20 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
             <option value="unassigned">Nicht zugewiesen</option>
             <option value="assigned">Zugewiesen</option>
           </select>
+
+          {/* 3D Dungeon Chunk Type Filter */}
+          {subTab === 'dungeon_3d' && (
+            <select
+              value={dungeonChunkFilter}
+              onChange={e => setDungeonChunkFilter(e.target.value as 'all' | DungeonChunkType)}
+              className="bg-gray-950 border border-gray-800 rounded px-2.5 py-1 text-gray-300 text-xs focus:border-emerald-500 outline-none"
+            >
+              <option value="all">3D-Typ: Alle</option>
+              <option value="floor">Boden (8×8m)</option>
+              <option value="wall">Wand (8m)</option>
+              <option value="door">Tür</option>
+            </select>
+          )}
 
           {/* Character specific filters */}
           {(subTab === 'all' || subTab === 'characters') && (
@@ -707,21 +803,54 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         {filteredAssets.length === 0 ? (
           <EmptyState
             className="mt-6"
-            icon={<ImageIcon size={40} />}
-            title="Keine Assets in dieser Ansicht"
-            text="Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann."
-            action={<Button onClick={() => setShowAiModal(true)} className="text-xs py-2 px-4"><Sparkles size={14} className="mr-1.5" /> Erstes KI-Asset generieren</Button>}
+            icon={subTab === 'dungeon_3d' ? <Box size={40} /> : <ImageIcon size={40} />}
+            title={subTab === 'dungeon_3d' ? 'Noch keine 3D-Dungeon-Teile' : 'Keine Assets in dieser Ansicht'}
+            text={
+              subTab === 'dungeon_3d'
+                ? 'Lade hier deine Boden- (8×8m), Wand- (8m) und Tür-GLBs hoch. Sie stehen danach automatisch in allen Dungeons in den Auswahllisten zur Verfügung.'
+                : 'Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann.'
+            }
+            action={
+              subTab === 'dungeon_3d' ? (
+                <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
+                  <Upload size={14} className="mr-1.5" /> Erstes 3D-GLB hochladen
+                </Button>
+              ) : (
+                <Button onClick={() => setShowAiModal(true)} className="text-xs py-2 px-4">
+                  <Sparkles size={14} className="mr-1.5" /> Erstes KI-Asset generieren
+                </Button>
+              )
+            }
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-            {filteredAssets.map(asset => (
+            {filteredAssets.map(asset => {
+              const isModel3d = asset.category === 'dungeon_3d' || asset.assetType === 'model';
+              const chunkType: DungeonChunkType = asset.dungeonChunkType || 'floor';
+              return (
               <div
                 key={asset.id}
                 className="vn-item bg-gray-900 overflow-hidden flex flex-col justify-between shadow-lg transition-all group"
               >
-                {/* Image Container */}
+                {/* Preview Container */}
                 <div className="aspect-video w-full bg-gray-950 relative overflow-hidden flex items-center justify-center">
-                  {asset.fileUrl ? (
+                  {isModel3d ? (
+                    <div className={`w-full h-full flex flex-col items-center justify-center gap-1.5 ${
+                      chunkType === 'floor'
+                        ? 'bg-gradient-to-br from-emerald-950/60 to-gray-950 text-emerald-300'
+                        : chunkType === 'wall'
+                        ? 'bg-gradient-to-br from-amber-950/60 to-gray-950 text-amber-300'
+                        : 'bg-gradient-to-br from-purple-950/60 to-gray-950 text-purple-300'
+                    }`}>
+                      {chunkType === 'floor' ? <Square size={30} /> : chunkType === 'wall' ? <Box size={30} /> : <DoorClosed size={30} />}
+                      <span className="text-[10px] font-mono uppercase tracking-wider opacity-85">
+                        GLB · {chunkType === 'floor' ? 'Boden 8×8m' : chunkType === 'wall' ? 'Wand 8m' : 'Tür'}
+                      </span>
+                      {typeof asset.fileSize === 'number' && asset.fileSize > 0 && (
+                        <span className="text-[10px] font-mono text-gray-400">{formatBytes(asset.fileSize)}</span>
+                      )}
+                    </div>
+                  ) : asset.fileUrl ? (
                     <AsyncImage src={asset.fileUrl} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
                   ) : (
                     <div className="text-xs text-gray-600 font-mono">Kein Bild</div>
@@ -729,23 +858,29 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
 
                   {/* Category Pill */}
                   <span className="absolute top-2 left-2 px-2 py-0.5 bg-black/80 rounded text-[10px] font-bold text-gray-300 uppercase tracking-wide border border-gray-800">
-                    {asset.category === 'scene_bg' ? 'Scene BG' : asset.category === 'characters' ? 'Charakter' : 'Karte'}
+                    {asset.category === 'scene_bg'
+                      ? 'Scene BG'
+                      : asset.category === 'characters'
+                      ? 'Charakter'
+                      : asset.category === 'dungeon_3d'
+                      ? '3D-Dungeon'
+                      : 'Karte'}
                   </span>
 
                   {/* Assignment Status Pill */}
                   <div className="absolute top-2 right-2">
                     {(() => {
-                      const assignment = getEffectiveAssignment(asset, scenes, maps, [], characters);
+                      const assignment = getEffectiveAssignment(asset, scenes, maps, [], characters, dungeonProjects);
                       return assignment ? (
                         <span
                           className="px-2 py-0.5 bg-emerald-950/90 text-emerald-400 border border-emerald-500/40 rounded text-[10px] font-bold"
                           title={`Zugewiesen an: ${assignment.targetName}`}
                         >
-                          Zugewiesen
+                          {assignment.type === 'dungeon_chunk' ? 'Im Dungeon' : 'Zugewiesen'}
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 bg-gray-900/90 text-gray-400 border border-gray-700 rounded text-[10px] font-medium">
-                          Unbenutzt
+                          {isModel3d ? 'Verfügbar' : 'Unbenutzt'}
                         </span>
                       );
                     })()}
@@ -758,6 +893,30 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                     <h4 className="font-bold text-sm text-white truncate" title={asset.name}>
                       {asset.name}
                     </h4>
+
+                    {/* 3D Chunk Type Quick Switcher */}
+                    {isModel3d && (
+                      <div className="flex items-center gap-1 mt-2">
+                        {(['floor', 'wall', 'door'] as DungeonChunkType[]).map(ct => (
+                          <button
+                            key={ct}
+                            type="button"
+                            onClick={() => updateDungeonChunkType(asset.id, ct)}
+                            className={`flex-1 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                              chunkType === ct
+                                ? ct === 'floor'
+                                  ? 'bg-emerald-900/70 border-emerald-500 text-emerald-200'
+                                  : ct === 'wall'
+                                  ? 'bg-amber-900/70 border-amber-500 text-amber-200'
+                                  : 'bg-purple-900/70 border-purple-500 text-purple-200'
+                                : 'bg-gray-950 border-gray-800 text-gray-500 hover:text-gray-300'
+                            }`}
+                          >
+                            {ct === 'floor' ? 'Boden' : ct === 'wall' ? 'Wand' : 'Tür'}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     {/* Metadata Badges */}
                     {asset.category === 'characters' && asset.characterMeta && (
@@ -780,7 +939,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       </div>
                     )}
 
-                    {asset.locationMeta && (
+                    {!isModel3d && asset.locationMeta && (
                       <div className="flex flex-wrap gap-1 mt-1.5">
                         {asset.locationMeta.environment && (
                           <span className="text-[10px] px-1.5 py-0.5 bg-amber-950/80 border border-amber-800/50 text-amber-300 rounded font-medium">
@@ -799,7 +958,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   {/* Quick Action buttons */}
                   <div className="pt-2 border-t border-gray-800/60 space-y-2">
                     
-                    {/* Create Entity 1-Click Action */}
+                    {/* Create Entity 1-Click Action (2D assets only) */}
+                    {!isModel3d && (
                     <div className="flex items-center gap-1 text-[11px]">
                       {asset.category === 'characters' && (
                         <button
@@ -826,6 +986,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                         </button>
                       )}
                     </div>
+                    )}
 
                     {/* Edit / Delete actions */}
                     <div className="flex items-center justify-between text-xs pt-1">
@@ -848,7 +1009,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -881,14 +1043,32 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">Kategorie</label>
                 <select
                   value={editingAsset.category}
+                  disabled={editingAsset.assetType === 'model' || editingAsset.category === 'dungeon_3d'}
                   onChange={e => setEditingAsset({ ...editingAsset, category: e.target.value as AssetCategory })}
-                  className="w-full bg-gray-950 border border-gray-700 rounded p-2 text-white outline-none focus:border-emerald-500"
+                  className="w-full bg-gray-950 border border-gray-700 rounded p-2 text-white outline-none focus:border-emerald-500 disabled:opacity-60"
                 >
                   <option value="scene_bg">Scene-Background</option>
                   <option value="characters">Charakter</option>
                   <option value="maps">Weltkarte</option>
+                  <option value="dungeon_3d">3D-Dungeon-Teil (GLB)</option>
                 </select>
               </div>
+
+              {/* 3D Dungeon Chunk Type */}
+              {(editingAsset.category === 'dungeon_3d' || editingAsset.assetType === 'model') && (
+                <div className="p-3 bg-gray-950 border border-gray-800 rounded-lg">
+                  <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">3D-Dungeon-Typ</label>
+                  <select
+                    value={editingAsset.dungeonChunkType || 'floor'}
+                    onChange={e => setEditingAsset({ ...editingAsset, dungeonChunkType: e.target.value as DungeonChunkType })}
+                    className="w-full bg-gray-900 border border-gray-700 rounded p-1.5 text-white"
+                  >
+                    <option value="floor">Boden (8×8m)</option>
+                    <option value="wall">Wand (8m)</option>
+                    <option value="door">Tür</option>
+                  </select>
+                </div>
+              )}
 
               {/* Character Details */}
               {editingAsset.category === 'characters' && (
@@ -955,7 +1135,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               )}
 
               {/* Location Details */}
-              {editingAsset.category !== 'characters' && (
+              {editingAsset.category !== 'characters' && editingAsset.category !== 'dungeon_3d' && editingAsset.assetType !== 'model' && (
                 <div className="space-y-3 p-3 bg-gray-950 border border-gray-800 rounded-lg">
                   <div>
                     <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">Umgebung</label>

@@ -3,11 +3,12 @@ import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { 
   ArrowLeft, RotateCcw, Upload, Compass, Shield, User, 
-  ChevronDown, ChevronUp, Footprints, Sparkles, Check, 
+  ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
-  Users, Swords, Eye, Skull, Zap
+  Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus
 } from 'lucide-react';
-import { AbilityAnimConfig, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB } from '../types';
+import { AbilityAnimConfig, AssetItem, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB } from '../types';
+import { isPassivePartyMember } from '../utils/companions';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
 import { Party } from './battle/figures';
 import { Model3dAnimationModal, type AnimationConfigPatch } from './battle/CharacterModel3dAnimations';
@@ -19,6 +20,7 @@ import { hasLineOfSight, tileDist } from '../battle/detection';
 import { hasArenaSpaceAtTile } from '../battle/arena';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
 import { BattleOverlay } from './battle/BattleOverlay';
+import { DungeonBuilderSidebar } from './DungeonBuilderSidebar';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
@@ -29,6 +31,9 @@ interface DungeonTestViewProps {
   characters?: Character[];
   enemies?: EnemyTemplate[];
   scenes?: Scene[];
+  /** Project-wide assets (used for shared 3D floor/wall/door dungeon chunks) */
+  assets?: AssetItem[];
+  onUpdateAssets?: (assets: AssetItem[]) => void;
   /** Phase 2: when given, the builder loads this project and saves changes back */
   dungeonProject?: DungeonProject;
   onSaveProject?: (patch: Partial<DungeonProject>) => void;
@@ -621,7 +626,7 @@ function createStylizedDoorCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
-export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], enemies = [], scenes = [], dungeonProject, onSaveProject, playMode, partyCharacterIds, partyFormation, onSceneStart, enemyState, onEnemyStateChange }) => {
+export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], enemies = [], scenes = [], assets = [], onUpdateAssets, dungeonProject, onSaveProject, playMode, partyCharacterIds, partyFormation, onSceneStart, enemyState, onEnemyStateChange }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const charFileInputRef = useRef<HTMLInputElement>(null);
   const floorFileInputRef = useRef<HTMLInputElement>(null);
@@ -642,6 +647,38 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   useEffect(() => {
     enemiesRef.current = enemies;
   }, [enemies]);
+  const assetsRef = useRef<AssetItem[]>(assets);
+  useEffect(() => {
+    assetsRef.current = assets;
+  }, [assets]);
+  const onUpdateAssetsRef = useRef(onUpdateAssets);
+  useEffect(() => {
+    onUpdateAssetsRef.current = onUpdateAssets;
+  }, [onUpdateAssets]);
+
+  const toProjectChunkEntries = useCallback((list: AssetItem[]): Array<ChunkLibraryEntry & { fromProjectAssets: true }> => {
+    return list
+      .filter((a): a is AssetItem & { fileUrl: string; dungeonChunkType: ChunkType } =>
+        a.category === 'dungeon_3d' && !!a.fileUrl && !!a.dungeonChunkType
+      )
+      .map(a => ({
+        id: a.id,
+        type: a.dungeonChunkType,
+        fileName: /\.(glb|gltf)$/i.test(a.name) ? a.name : `${a.name}.glb`,
+        fileSize: a.fileSize ?? 0,
+        assetId: a.fileUrl,
+        fromProjectAssets: true as const,
+      }));
+  }, []);
+
+  const findChunkEntry = useCallback((libraryId: string, fallbackLocal?: ChunkLibraryEntry[]): ChunkLibraryEntry | undefined => {
+    const projectEntries = toProjectChunkEntries(assetsRef.current);
+    const fromProj = projectEntries.find(e => e.id === libraryId || e.assetId === libraryId || `asset_${e.id}` === libraryId);
+    if (fromProj) return fromProj;
+    const localList = fallbackLocal ?? chunkLibraryRef.current;
+    return localList.find(e => e.id === libraryId || e.assetId === libraryId);
+  }, [toProjectChunkEntries]);
+
   const partyCharacterIdsRef = useRef<string[] | undefined>(partyCharacterIds);
   useEffect(() => {
     partyCharacterIdsRef.current = partyCharacterIds;
@@ -827,8 +864,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     return null;
   }, []);
 
-  // Active Asset Tab in Dock
-  const [activeTab, setActiveTab] = useState<'character' | 'floor' | 'wall' | 'door'>('character');
+  // Active Asset Tab (still used for drag-and-drop fallback)
+  const [activeTab, setActiveTab] = useState<'character' | 'floor' | 'wall' | 'door'>('floor');
+
+  // Builder Test-Gruppe: 1–3 active characters + optional Spark walking together in builder mode
+  const [builderPartyHeroIds, setBuilderPartyHeroIds] = useState<string[]>([]);
+  const [builderIncludeSpark, setBuilderIncludeSpark] = useState<boolean>(false);
 
   // Gameplay state (col/row = sub-tile indices on the chunk grid, center = [0,0])
   const [characterCoord, setCharacterCoord] = useState<TileCoord>({ col: 0, row: 0 });
@@ -1852,8 +1893,33 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // CHUNK LIBRARY & MULTI-PLACEMENT (Grid-Snapping Editor)
   // =========================================================================
 
-  // Register an uploaded GLB file in the reusable chunk library
-  const addChunkLibraryEntry = useCallback(async (type: ChunkType, fileName: string, fileSize: number, assetId: string) => {
+  // Register an uploaded GLB file in project-wide Assets (available in all dungeons),
+  // falling back to the dungeon-local chunkLibrary in standalone sandbox mode.
+  const addChunkLibraryEntry = useCallback(async (type: ChunkType, fileName: string, fileSize: number, assetId: string): Promise<ChunkLibraryEntry> => {
+    if (onUpdateAssetsRef.current) {
+      const cleanName = fileName.replace(/\.(glb|gltf)$/i, '') || 'Dungeon-Teil';
+      const newAsset: AssetItem = {
+        id: assetId,
+        name: cleanName,
+        category: 'dungeon_3d',
+        fileUrl: assetId,
+        assetType: 'model',
+        dungeonChunkType: type,
+        fileSize,
+        createdAt: Date.now(),
+      };
+      const nextAssets = [newAsset, ...assetsRef.current.filter(a => a.id !== assetId)];
+      assetsRef.current = nextAssets;
+      onUpdateAssetsRef.current(nextAssets);
+      return {
+        id: assetId,
+        type,
+        fileName,
+        fileSize,
+        assetId,
+      };
+    }
+
     const entry: ChunkLibraryEntry = {
       id: `chunk_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`,
       type,
@@ -1869,11 +1935,20 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     } catch (e) {
       console.warn('Could not save chunk library:', e);
     }
+    return entry;
   }, []);
 
   // Remove a library entry (and every placed copy that used it)
-  const removeChunkLibraryEntry = useCallback(async (id: string) => {
-    const entry = chunkLibraryRef.current.find(e => e.id === id);
+  const removeChunkLibraryEntry = useCallback(async (id: string, isProjectAsset = false) => {
+    if (isProjectAsset) {
+      const projAsset = assetsRef.current.find(a => a.id === id);
+      const label = projAsset?.name || id;
+      if (!window.confirm(`Projektweites 3D-Asset "${label}" wirklich entfernen?\nEs wird aus dem Assets-Tab sowie allen platzierten Kopien in diesem Dungeon entfernt.`)) {
+        return;
+      }
+    }
+
+    const entry = findChunkEntry(id);
     // Exit placement mode if the removed file was being placed
     if (placementSceneRef.current?.libId === id) {
       placementSceneRef.current = null;
@@ -1882,7 +1957,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       hideGhostRef.current?.();
     }
 
-    const removed = placedChunksRef.current.filter(p => p.libraryId === id);
+    const matchPlacement = (p: PlacedChunkInstance) =>
+      p.libraryId === id || (entry?.assetId && p.libraryId === entry.assetId);
+
+    const removed = placedChunksRef.current.filter(matchPlacement);
     // Free portal partners of removed linked doors
     removed.forEach(p => {
       if (!p.portalId) return;
@@ -1892,7 +1970,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         partner.pairColorIndex = undefined;
       }
     });
-    const remaining = placedChunksRef.current.filter(p => p.libraryId !== id);
+    const remaining = placedChunksRef.current.filter(p => !matchPlacement(p));
     placedChunksRef.current = remaining;
     setPlacedChunks(remaining);
     try {
@@ -1903,17 +1981,25 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     syncPlacedGroupRef.current?.(remaining);
     refreshWalkableTilesRef.current?.();
 
-    const nextLib = chunkLibraryRef.current.filter(e => e.id !== id);
-    chunkLibraryRef.current = nextLib;
-    setChunkLibrary(nextLib);
-    try {
-      await setItem(CHUNK_LIBRARY_KEY, nextLib);
-    } catch (e) {
-      console.warn('Could not save chunk library:', e);
+    if (isProjectAsset && onUpdateAssetsRef.current) {
+      const nextAssets = assetsRef.current.filter(a => a.id !== id);
+      assetsRef.current = nextAssets;
+      onUpdateAssetsRef.current(nextAssets);
+    }
+
+    const nextLib = chunkLibraryRef.current.filter(e => e.id !== id && (!entry?.assetId || e.assetId !== entry.assetId));
+    if (nextLib.length !== chunkLibraryRef.current.length) {
+      chunkLibraryRef.current = nextLib;
+      setChunkLibrary(nextLib);
+      try {
+        await setItem(CHUNK_LIBRARY_KEY, nextLib);
+      } catch (e) {
+        console.warn('Could not save chunk library:', e);
+      }
     }
     playTactileSfx('click');
     if (entry) console.info(`Chunk "${entry.fileName}" aus der Bibliothek entfernt.`);
-  }, [playTactileSfx]);
+  }, [findChunkEntry, playTactileSfx]);
 
   // Apply a new list of placed chunks (removals happen here)
   const updatePlacements = useCallback(async (list: PlacedChunkInstance[]) => {
@@ -2267,47 +2353,52 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
       const loader = createGLTFLoader();
       loader.parse(buffer, '', async (gltf) => {
-        mountFloorGLB(gltf, {
-          fileName: file.name,
-          fileSize: blob.size,
-          scale: 1.0,
-          offsetX: 0.0,
-          offsetY: 0.0,
-          offsetZ: 0.0,
-          rotationY: 0.0
-        });
-
-        setCustomFloorName(file.name);
-        setCustomFloorSize(blob.size);
-        setFloorScale(1.0);
-        setFloorOffsetX(0.0);
-        setFloorOffsetY(0.0);
-        setFloorOffsetZ(0.0);
-        setFloorRotationY(0);
+        const assetId = `model3d_${crypto.randomUUID()}`;
+        let createdEntry: ChunkLibraryEntry | null = null;
+        const hasAnyFloor = customFloorLoadedRef.current || placedChunksRef.current.some(p => p.type === 'floor');
 
         try {
-          const assetId = `model3d_${crypto.randomUUID()}`;
           await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
-          // Share the same assetId between chunkLibrary and baseFloor (no duplicate storage)
-          await addChunkLibraryEntry('floor', file.name, blob.size, assetId);
-          const floorConfig: DungeonBaseGLB = {
-            fileName: file.name,
-            fileSize: blob.size,
-            assetId,
-            scale: 1.0,
-            offsetX: 0.0,
-            offsetY: 0.0,
-            offsetZ: 0.0,
-            rotationY: 0.0
-          };
-          await setItem(STORAGE_KEY_FLOOR_GLB, floorConfig);
-          setBaseData('floor', floorConfig);
+          createdEntry = await addChunkLibraryEntry('floor', file.name, blob.size, assetId);
+          if (!hasAnyFloor) {
+            mountFloorGLB(gltf, {
+              fileName: file.name,
+              fileSize: blob.size,
+              scale: 1.0,
+              offsetX: 0.0,
+              offsetY: 0.0,
+              offsetZ: 0.0,
+              rotationY: 0.0
+            });
+            setCustomFloorName(file.name);
+            setCustomFloorSize(blob.size);
+            setFloorScale(1.0);
+            setFloorOffsetX(0.0);
+            setFloorOffsetY(0.0);
+            setFloorOffsetZ(0.0);
+            setFloorRotationY(0);
+            const floorConfig: DungeonBaseGLB = {
+              fileName: file.name,
+              fileSize: blob.size,
+              assetId,
+              scale: 1.0,
+              offsetX: 0.0,
+              offsetY: 0.0,
+              offsetZ: 0.0,
+              rotationY: 0.0
+            };
+            await setItem(STORAGE_KEY_FLOOR_GLB, floorConfig);
+            setBaseData('floor', floorConfig);
+          }
         } catch (storageErr) {
           console.warn("Could not save Floor GLB to IndexedDB:", storageErr);
         }
 
         setGlbReport(report);
         setIsLoadingModel(false);
+        if (hasAnyFloor && createdEntry) {
+          void startPlacement('floor', createdEntry);
+        }
       }, (err) => {
         console.error("Floor GLTF parse error:", err);
         alert("Fehler beim Einlesen der Bodenplatten-GLB: " + err.message);
@@ -2318,7 +2409,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       alert("Fehler beim Laden der Datei: " + err.message);
       setIsLoadingModel(false);
     }
-  }, [mountFloorGLB, addChunkLibraryEntry]);
+  }, [mountFloorGLB, addChunkLibraryEntry, startPlacement]);
 
   // Load Wall GLB File (8m length, 4m height)
   const processWallGLBFile = useCallback(async (file: File) => {
@@ -2333,52 +2424,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       setLoadingMessage(`Lade Wand "${file.name}" (8m)...`);
 
       const loader = createGLTFLoader();
-      loader.parse(buffer, '', async (gltf) => {
-        mountWallGLB(gltf, {
-          fileName: file.name,
-          fileSize: blob.size,
-          scale: 1.0,
-          offsetX: 0.0,
-          offsetY: 0.0,
-          offsetZ: 0.0,
-          rotationY: 0.0,
-          showLeftWall: showLeftWall,
-          showUpperWall: showUpperWall
-        });
-
-        setCustomWallName(file.name);
-        setCustomWallSize(blob.size);
-        setWallScale(1.0);
-        setWallOffsetX(0.0);
-        setWallOffsetY(0.0);
-        setWallOffsetZ(0.0);
-        setWallRotationY(0);
-
+      loader.parse(buffer, '', async () => {
+        const assetId = `model3d_${crypto.randomUUID()}`;
+        let createdEntry: ChunkLibraryEntry | null = null;
         try {
-          const assetId = `model3d_${crypto.randomUUID()}`;
           await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
-          // Share the same assetId between chunkLibrary and baseWall (no duplicate storage)
-          await addChunkLibraryEntry('wall', file.name, blob.size, assetId);
-          const wallConfig: DungeonBaseGLB = {
-            fileName: file.name,
-            fileSize: blob.size,
-            assetId,
-            scale: 1.0,
-            offsetX: 0.0,
-            offsetY: 0.0,
-            offsetZ: 0.0,
-            rotationY: 0.0,
-            showLeftWall: showLeftWall,
-            showUpperWall: showUpperWall
-          };
-          await setItem(STORAGE_KEY_WALL_GLB, wallConfig);
-          setBaseData('wall', wallConfig);
+          createdEntry = await addChunkLibraryEntry('wall', file.name, blob.size, assetId);
         } catch (storageErr) {
           console.warn("Could not save Wall GLB to IndexedDB:", storageErr);
         }
 
         setGlbReport(report);
         setIsLoadingModel(false);
+        if (createdEntry) {
+          void startPlacement('wall', createdEntry);
+        }
       }, (err) => {
         console.error("Wall GLTF parse error:", err);
         alert("Fehler beim Einlesen der Wand-GLB: " + err.message);
@@ -2389,7 +2449,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       alert("Fehler beim Laden der Datei: " + err.message);
       setIsLoadingModel(false);
     }
-  }, [mountWallGLB, showLeftWall, showUpperWall, addChunkLibraryEntry]);
+  }, [addChunkLibraryEntry, startPlacement]);
 
   // Load Door GLB File (center of left wall at 0°, center of upper wall at -90°)
   const processDoorGLBFile = useCallback(async (file: File) => {
@@ -2404,52 +2464,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       setLoadingMessage(`Lade Tür-Modell "${file.name}"...`);
 
       const loader = createGLTFLoader();
-      loader.parse(buffer, '', async (gltf) => {
-        mountDoorGLB(gltf, {
-          fileName: file.name,
-          fileSize: blob.size,
-          scale: 1.0,
-          offsetX: 0.0,
-          offsetY: 0.0,
-          offsetZ: 0.0,
-          rotationY: 0.0,
-          showLeftDoor: showLeftDoor,
-          showUpperDoor: showUpperDoor
-        });
-
-        setCustomDoorName(file.name);
-        setCustomDoorSize(blob.size);
-        setDoorScale(1.0);
-        setDoorOffsetX(0.0);
-        setDoorOffsetY(0.0);
-        setDoorOffsetZ(0.0);
-        setDoorRotationY(0);
-
+      loader.parse(buffer, '', async () => {
+        const assetId = `model3d_${crypto.randomUUID()}`;
+        let createdEntry: ChunkLibraryEntry | null = null;
         try {
-          const assetId = `model3d_${crypto.randomUUID()}`;
           await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
-          // Share the same assetId between chunkLibrary and baseDoor (no duplicate storage)
-          await addChunkLibraryEntry('door', file.name, blob.size, assetId);
-          const doorConfig: DungeonBaseGLB = {
-            fileName: file.name,
-            fileSize: blob.size,
-            assetId,
-            scale: 1.0,
-            offsetX: 0.0,
-            offsetY: 0.0,
-            offsetZ: 0.0,
-            rotationY: 0.0,
-            showLeftDoor: showLeftDoor,
-            showUpperDoor: showUpperDoor
-          };
-          await setItem(STORAGE_KEY_DOOR_GLB, doorConfig);
-          setBaseData('door', doorConfig);
+          createdEntry = await addChunkLibraryEntry('door', file.name, blob.size, assetId);
         } catch (storageErr) {
           console.warn("Could not save Door GLB to IndexedDB:", storageErr);
         }
 
         setGlbReport(report);
         setIsLoadingModel(false);
+        if (createdEntry) {
+          void startPlacement('door', createdEntry);
+        }
       }, (err) => {
         console.error("Door GLTF parse error:", err);
         alert("Fehler beim Einlesen der Tür-GLB: " + err.message);
@@ -2457,10 +2486,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       });
     } catch (err: any) {
       console.error("Door file read error:", err);
-      alert("Fehler beim Laden der Tür-Datei: " + err.message);
+      alert("Fehler beim Laden der Datei: " + err.message);
       setIsLoadingModel(false);
     }
-  }, [mountDoorGLB, showLeftDoor, showUpperDoor, addChunkLibraryEntry]);
+  }, [addChunkLibraryEntry, startPlacement]);
 
   // Load a character's 3D model from the project
   const loadCharacterFromProject = useCallback(async (char: Character) => {
@@ -3371,7 +3400,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         if (Array.isArray(storedPlaced) && storedPlaced.length > 0) {
           for (const inst of storedPlaced) {
             if (disposed) return;
-            const entry = storedLibrary?.find(e => e.id === inst.libraryId);
+            const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
             const entryRef = entry?.assetId || entry?.dataBase64;
             if (!entry || !entryRef) continue;
             const buffer = await loadGlbArrayBuffer(entryRef);
@@ -3388,7 +3417,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           placedChunksRef.current = storedPlaced;
           setPlacedChunks(storedPlaced);
           // Rebuild the walkable grid including all restored floor copies
-          refreshWalkableTilesRef.current?.({ baseFloor: true, section: 'root' });
+          refreshWalkableTilesRef.current?.({ section: 'root' });
         }
       } catch (err) {
         console.warn('Failed to restore placed chunks:', err);
@@ -3872,7 +3901,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     // Pick a placed chunk up: it follows the cursor as ghost until the next
     // click commits the new position. ESC / Right click restores the original.
     const startMoveSession = async (inst: PlacedChunkInstance) => {
-      const entry = chunkLibraryRef.current.find(el => el.id === inst.libraryId);
+      const entry = findChunkEntry(inst.libraryId);
       const entryRef = entry?.assetId || entry?.dataBase64;
       if (!entry || !entryRef) return;
       setIsLoadingModel(true);
@@ -5154,13 +5183,92 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     }
   };
 
-  // Chunk library lists per type (derived for the dock UI)
-  const floorLibrary = chunkLibrary.filter(e => e.type === 'floor');
-  const wallLibrary = chunkLibrary.filter(e => e.type === 'wall');
-  const doorLibrary = chunkLibrary.filter(e => e.type === 'door');
+  // Builder Test-Gruppe: mount/update marching Party (1–3 active characters + optional Spark)
+  const testPartySpark = characters.find(c => isPassivePartyMember(c));
+  const testPartyActiveCandidates = characters.filter(c => !isPassivePartyMember(c) && c.alignment !== 'boese');
+
+  useEffect(() => {
+    if (playModeRef.current) return;
+    let cancelled = false;
+
+    const validHeroIds = builderPartyHeroIds.filter(id => charactersRef.current.some(c => c.id === id)).slice(0, 3);
+    const sparkId = builderIncludeSpark && testPartySpark ? testPartySpark.id : undefined;
+    const orderedIds = sparkId ? [...validHeroIds, sparkId] : [...validHeroIds];
+
+    // Tear down any previous builder test party
+    partyRef.current?.dispose();
+    partyRef.current = null;
+
+    if (orderedIds.length === 0) return;
+
+    // Load leader (first member) onto the main walking character root if it has a 3D model
+    const leaderChar = charactersRef.current.find(c => c.id === orderedIds[0]);
+    if (leaderChar?.model3dSrc && baseDataCharRef.current?.characterId !== leaderChar.id) {
+      void loadCharacterFromProject(leaderChar);
+    }
+
+    // Spawn marching followers when 2+ party members are selected
+    if (orderedIds.length > 1 && sceneRef.current) {
+      const prebuiltRoster = buildPartyRoster(charactersRef.current, orderedIds);
+      if (prebuiltRoster.length > 1) {
+        const party = new Party(
+          sceneRef.current,
+          charactersRef.current,
+          (c, r) => getTileWorldPosRef.current(c, r),
+          (c, r) => walkableKeysRef.current.has(`${c},${r}`),
+          () => getTileWorldPosRef.current(0, 0).y,
+          {
+            canStep: (a, b) => canStepBetween(a, b, walkableKeysRef.current, blockedEdgesRef.current),
+            prebuiltRoster,
+            hidePlaceholdersWhileLoading: true,
+          }
+        );
+        partyRef.current = party;
+        party.resetAround(currentTileRef.current);
+        void party.ready.then(() => {
+          if (!cancelled && partyRef.current === party) {
+            party.resetAround(currentTileRef.current);
+          }
+        });
+      }
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [builderPartyHeroIds, builderIncludeSpark, testPartySpark?.id, loadCharacterFromProject]);
+
+  const toggleBuilderPartyHero = (charId: string) => {
+    setBuilderPartyHeroIds(prev => {
+      if (prev.includes(charId)) return prev.filter(id => id !== charId);
+      if (prev.length >= 3) return prev;
+      return [...prev, charId];
+    });
+    playTactileSfx('click');
+  };
+
+  // Merged chunk libraries per type: project-wide 3D Assets first + any legacy dungeon-local chunks
+  type SidebarChunkItem = ChunkLibraryEntry & { isProjectAsset: boolean };
+  const mergeChunkEntries = (type: ChunkType): SidebarChunkItem[] => {
+    const projectItems: SidebarChunkItem[] = toProjectChunkEntries(assets)
+      .filter(e => e.type === type)
+      .map(e => ({ ...e, isProjectAsset: true }));
+    const seenAssetIds = new Set(projectItems.map(e => e.assetId).filter(Boolean));
+    const localItems: SidebarChunkItem[] = chunkLibrary
+      .filter(e => e.type === type && (!e.assetId || !seenAssetIds.has(e.assetId)))
+      .map(e => ({ ...e, isProjectAsset: false }));
+    return [...projectItems, ...localItems];
+  };
+
+  const floorLibrary = mergeChunkEntries('floor');
+  const wallLibrary = mergeChunkEntries('wall');
+  const doorLibrary = mergeChunkEntries('door');
   const floorPlacedCount = placedChunks.filter(p => p.type === 'floor').length;
   const wallPlacedCount = placedChunks.filter(p => p.type === 'wall').length;
   const doorPlacedCount = placedChunks.filter(p => p.type === 'door').length;
+
+  const placeableCharacters = characters.filter(c => !!c.model3dSrc);
+  const placeableEnemies = enemies.filter(e => !!e.model3dSrc);
 
   return (
     <div 
@@ -5336,75 +5444,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           </div>
         )}
 
-        {/* Central 3-Asset Badges (Click to switch tab in dock) — builder only */}
-        {!playMode && (
-        <div className="pointer-events-auto hidden sm:flex items-center gap-2 px-3 py-1.5 bg-gray-900/90 border border-gray-800 rounded-2xl text-xs shadow-xl backdrop-blur-md">
-          <button
-            onClick={() => { setActiveTab('character'); setIsDockCollapsed(false); playTactileSfx('click'); }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
-              activeTab === 'character'
-                ? 'bg-cyan-900/70 text-cyan-200 border border-cyan-500/80 shadow'
-                : 'text-gray-300 hover:text-white hover:bg-gray-800'
-            }`}
-          >
-            <User size={13} className="text-cyan-400" />
-            <span>Charakter:</span>
-            <span className="font-mono text-[11px] text-cyan-300 font-bold max-w-[100px] truncate">
-              {customModelLoaded ? customModelName : 'Dummy'}
-            </span>
-          </button>
-
-          <span className="text-gray-700">|</span>
-
-          <button
-            onClick={() => { setActiveTab('floor'); setIsDockCollapsed(false); playTactileSfx('click'); }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
-              activeTab === 'floor'
-                ? 'bg-emerald-900/70 text-emerald-200 border border-emerald-500/80 shadow'
-                : 'text-gray-300 hover:text-white hover:bg-gray-800'
-            }`}
-          >
-            <Square size={13} className="text-emerald-400" />
-            <span>Boden (8x8m):</span>
-            <span className="font-mono text-[11px] text-emerald-300 font-bold max-w-[100px] truncate">
-              {customFloorLoaded ? customFloorName : 'Basis: leer'}
-            </span>
-          </button>
-
-          <span className="text-gray-700">|</span>
-
-          <button
-            onClick={() => { setActiveTab('wall'); setIsDockCollapsed(false); playTactileSfx('click'); }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
-              activeTab === 'wall'
-                ? 'bg-amber-900/70 text-amber-200 border border-amber-500/80 shadow'
-                : 'text-gray-300 hover:text-white hover:bg-gray-800'
-            }`}
-          >
-            <Box size={13} className="text-amber-400" />
-            <span>Wand (8m):</span>
-            <span className="font-mono text-[11px] text-amber-300 font-bold max-w-[90px] truncate">
-              {customWallLoaded ? customWallName : 'Basis: leer'}
-            </span>
-          </button>
-
-          <span className="text-gray-700">|</span>
-
-          <button
-            onClick={() => { setActiveTab('door'); setIsDockCollapsed(false); playTactileSfx('click'); }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
-              activeTab === 'door'
-                ? 'bg-purple-900/70 text-purple-200 border border-purple-500/80 shadow'
-                : 'text-gray-300 hover:text-white hover:bg-gray-800'
-            }`}
-          >
-            <DoorClosed size={13} className="text-purple-400" />
-            <span>Tür:</span>
-            <span className="font-mono text-[11px] text-purple-300 font-bold max-w-[90px] truncate">
-              {customDoorLoaded ? customDoorName : 'Keine'}
-            </span>
-          </button>
-        </div>
+        {/* Compact Dungeon Name Badge — builder only */}
+        {!playMode && dungeonProject && (
+          <div className="pointer-events-auto hidden md:flex items-center gap-2 px-3 py-1.5 bg-gray-900/90 border border-gray-800 rounded-xl text-xs shadow-xl backdrop-blur-md">
+            <Layers size={13} className="text-emerald-400" />
+            <span className="font-semibold text-gray-200 max-w-[240px] truncate">{dungeonProject.name}</span>
+          </div>
         )}
 
         {/* Right Status Pill */}
@@ -5830,1457 +5875,93 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         </div>
       )}
 
-      {/* UNIFIED COLLAPSIBLE BOTTOM DOCK — builder only */}
+      {/* COLLAPSIBLE LEFT BUILDER SIDEBAR — builder only */}
       {!playMode && (
-      <div
-        className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 transition-all duration-300 ease-out flex flex-col items-center"
-        style={{ width: 'min(980px, 95vw)' }}
-      >
-        <button
-          onClick={() => setIsDockCollapsed(!isDockCollapsed)}
-          className="mb-1 px-4 py-1.5 bg-gray-900 text-gray-300 hover:text-white rounded-t-xl border-t border-x border-gray-700/80 text-xs font-semibold flex items-center gap-1.5 shadow-lg transition-colors"
-        >
-          {isDockCollapsed ? (
-            <>
-              <ChevronUp size={14} className="text-cyan-400" /> Assets & Dungeon-Steuerung öffnen
-            </>
-          ) : (
-            <>
-              <ChevronDown size={14} /> Steuerung minimieren
-            </>
-          )}
-        </button>
-
-        {!isDockCollapsed && (
-          <div className="w-full bg-gray-900/95 border border-gray-800 rounded-2xl p-4 shadow-2xl space-y-3.5 backdrop-blur-md">
-            {/* Top row: Tab Navigation for Character, Floor, Wall, Door */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-gray-800">
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => { setActiveTab('character'); playTactileSfx('click'); }}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-                    activeTab === 'character'
-                      ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-950/50 border border-cyan-400'
-                      : 'bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700/80'
-                  }`}
-                >
-                  <User size={14} className={activeTab === 'character' ? 'text-white' : 'text-cyan-400'} />
-                  <span>1. Charakter</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                    customModelLoaded ? 'bg-cyan-950 text-cyan-300 border border-cyan-700' : 'bg-gray-900 text-gray-500'
-                  }`}>
-                    {customModelLoaded ? 'GLB' : 'Dummy'}
-                  </span>
-                </button>
-
-                <button
-                  onClick={() => { setActiveTab('floor'); playTactileSfx('click'); }}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-                    activeTab === 'floor'
-                      ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-950/50 border border-emerald-400'
-                      : 'bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700/80'
-                  }`}
-                >
-                  <Square size={14} className={activeTab === 'floor' ? 'text-white' : 'text-emerald-400'} />
-                  <span>2. Boden</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                    customFloorLoaded ? 'bg-emerald-950 text-emerald-300 border border-emerald-700' : 'bg-gray-900 text-gray-500'
-                  }`}>
-                    {customFloorLoaded ? '8x8m' : 'leer'}
-                  </span>
-                </button>
-
-                <button
-                  onClick={() => { setActiveTab('wall'); playTactileSfx('click'); }}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-                    activeTab === 'wall'
-                      ? 'bg-amber-600 text-white shadow-lg shadow-amber-950/50 border border-amber-400'
-                      : 'bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700/80'
-                  }`}
-                >
-                  <Box size={14} className={activeTab === 'wall' ? 'text-white' : 'text-amber-400'} />
-                  <span>3. Wand</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                    customWallLoaded ? 'bg-amber-950 text-amber-300 border border-amber-700' : 'bg-gray-900 text-gray-500'
-                  }`}>
-                    {customWallLoaded ? '8m' : 'leer'}
-                  </span>
-                </button>
-
-                <button
-                  onClick={() => { setActiveTab('door'); playTactileSfx('click'); }}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-                    activeTab === 'door'
-                      ? 'bg-purple-600 text-white shadow-lg shadow-purple-950/50 border border-purple-400'
-                      : 'bg-gray-800 text-gray-400 hover:text-gray-200 border border-gray-700/80'
-                  }`}
-                >
-                  <DoorClosed size={14} className={activeTab === 'door' ? 'text-white' : 'text-purple-400'} />
-                  <span>4. Tür</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                    customDoorLoaded ? 'bg-purple-950 text-purple-300 border border-purple-700' : 'bg-gray-900 text-gray-500'
-                  }`}>
-                    {customDoorLoaded ? 'GLB' : 'Keine'}
-                  </span>
-                </button>
-              </div>
-
-              {/* Quick Action in Tab Header */}
-              <div className="flex items-center gap-2">
-                {activeTab === 'character' && (
-                  <>
-                    <label
-                      className="flex items-center gap-1.5 text-[11px] text-gray-300 bg-gray-800/80 border border-gray-700 px-2.5 py-1.5 rounded-xl cursor-pointer select-none"
-                      title="Texturen bis 2048 px behalten (Hauptfigur), sonst 1024 px"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={charGlbHighRes}
-                        onChange={(e) => setCharGlbHighRes(e.target.checked)}
-                        className="rounded bg-gray-900 border-gray-600 text-cyan-500"
-                      />
-                      <span>2048 px (Hauptfigur)</span>
-                    </label>
-                    <button
-                      onClick={() => charFileInputRef.current?.click()}
-                      className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white border border-cyan-400/40 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shadow"
-                    >
-                      <Upload size={13} />
-                      <span>{customModelLoaded ? 'Anderen Charakter wählen' : 'Charakter GLB laden'}</span>
-                    </button>
-                  </>
-                )}
-
-                {activeTab === 'floor' && (
-                  <button
-                    onClick={() => floorFileInputRef.current?.click()}
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shadow"
-                  >
-                    <Upload size={13} />
-                    <span>{customFloorLoaded ? 'Andere Bodenplatte wählen' : 'Bodenplatte GLB (8x8m) laden'}</span>
-                  </button>
-                )}
-
-                {activeTab === 'wall' && (
-                  <button
-                    onClick={() => wallFileInputRef.current?.click()}
-                    className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white border border-amber-400/40 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shadow"
-                  >
-                    <Upload size={13} />
-                    <span>{customWallLoaded ? 'Andere Wand wählen' : 'Wand GLB (8m) laden'}</span>
-                  </button>
-                )}
-
-                {activeTab === 'door' && (
-                  <button
-                    onClick={() => doorFileInputRef.current?.click()}
-                    className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white border border-purple-400/40 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors shadow"
-                  >
-                    <Upload size={13} />
-                    <span>{customDoorLoaded ? 'Andere Tür wählen' : 'Tür GLB laden'}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* TAB 1: CHARACTER CONTROLS */}
-            {activeTab === 'character' && (
-              <div className="space-y-3">
-                {/* Character Status Row */}
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-950/60 p-2.5 rounded-xl border border-gray-800">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <User size={14} className="text-cyan-400" /> Charakter:
-                    </span>
-                    {customModelLoaded ? (
-                      <div className="flex items-center gap-2 bg-cyan-950/50 border border-cyan-600/50 px-2.5 py-1 rounded-lg text-xs text-cyan-200">
-                        <Check size={14} className="text-cyan-400" />
-                        <span className="font-semibold truncate max-w-[220px]" title={customModelName}>
-                          {customModelName}
-                        </span>
-                        {customModelSize > 0 && (
-                          <span className="text-[10px] text-gray-400">
-                            ({(customModelSize / (1024 * 1024)).toFixed(2)} MB)
-                          </span>
-                        )}
-                        {baseDataState.char?.characterId ? (
-                          <span className="text-[10px] bg-cyan-900/80 text-cyan-200 border border-cyan-500/40 px-1.5 py-0.5 rounded font-semibold">
-                            Projekt-Charakter (Live)
-                          </span>
-                        ) : (
-                          <span
-                            className="text-[10px] bg-amber-950/80 text-amber-300 border border-amber-600/40 px-1.5 py-0.5 rounded font-semibold"
-                            title="Nur Test-GLB im Dungeon-Editor. Im Spiel-Modus wird automatisch der aktive Projekt-Charakter aus dem Charakter-Editor genutzt — oder klicke unten unter 'Aus Projekt:' auf einen Charakter."
-                          >
-                            Dungeon-Test-GLB
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="text-xs text-gray-300 bg-gray-800 px-2 py-0.5 rounded-lg border border-gray-700">
-                        Standard Anime-Kriegerin (Dummy)
-                      </span>
-                    )}
-
-                    <span className="hidden lg:inline text-[11px] text-emerald-400 font-mono bg-emerald-950/40 border border-emerald-800/40 px-2 py-0.5 rounded-lg">
-                      1:1 Originalmaßstab aktiv (Körper: 1.36m, Kopf: 0.538m)
-                    </span>
-                  </div>
-
-                  {customModelLoaded && (
-                    <button
-                      onClick={handleResetToDummy}
-                      className="px-2.5 py-1 bg-red-950/40 hover:bg-red-900/60 text-red-300 hover:text-white border border-red-800/50 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
-                      title="GLB entfernen und Dummy wiederherstellen"
-                    >
-                      <Trash2 size={13} />
-                      <span>Dummy wiederherstellen</span>
-                    </button>
-                  )}
-                </div>
-
-                {/* Project Characters Bar */}
-                {characters && characters.length > 0 && (
-                  <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
-                    <span className="text-[11px] text-gray-500 font-semibold uppercase tracking-wider flex-shrink-0 flex items-center gap-1">
-                      <Layers size={13} /> Aus Projekt:
-                    </span>
-                    <button
-                      onClick={handleResetToDummy}
-                      className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-all flex-shrink-0 ${
-                        !customModelLoaded
-                          ? 'bg-purple-900/60 text-purple-200 border-purple-500 shadow'
-                          : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-gray-200'
-                      }`}
-                    >
-                      Standard-Dummy
-                    </button>
-                    {characters.map(char => (
-                      <button
-                        key={char.id}
-                        onClick={() => {
-                          if (char.model3dSrc) {
-                            loadCharacterFromProject(char);
-                          } else {
-                            charFileInputRef.current?.click();
-                          }
-                        }}
-                        className={`px-2.5 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-all flex-shrink-0 ${
-                          baseDataState.char?.characterId === char.id
-                            ? 'bg-cyan-900/60 text-cyan-200 border-cyan-500 shadow'
-                            : 'bg-gray-800/80 text-gray-300 border-gray-700 hover:bg-gray-700'
-                        }`}
-                        title={char.model3dSrc ? `3D-Modell von ${char.name} laden` : `Eigenen GLB für ${char.name} hochladen`}
-                      >
-                        <span style={{ color: char.rpgColor || '#38bdf8' }}>●</span>
-                        <span>{char.name}</span>
-                        {char.model3dSrc ? (
-                          <span className="text-[9px] bg-cyan-950 text-cyan-400 border border-cyan-700/60 px-1 rounded font-mono font-bold">
-                            3D
-                          </span>
-                        ) : (
-                          <span className="text-[9px] text-gray-500">
-                            (+GLB)
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* NPC & Enemy figure library: upload once, place many */}
-                {(['npc', 'enemy'] as const).map(kind => {
-                  const kindEntries = npcLibrary.filter(e => e.kind === kind);
-                  return (
-                    <div key={kind} className="flex flex-wrap items-center gap-2 pb-1 text-xs">
-                      <span className={`text-[11px] font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0 ${
-                        kind === 'enemy' ? 'text-rose-400' : 'text-cyan-400'
-                      }`}>
-                        {kind === 'enemy' ? <Swords size={13} /> : <Users size={13} />}
-                        <span>{kind === 'enemy' ? 'Gegner' : 'Neutral'} ({kindEntries.length}):</span>
-                      </span>
-                      <button
-                        onClick={() => (kind === 'enemy' ? enemyFileInputRef : npcFileInputRef).current?.click()}
-                        className={`px-2 py-1 text-white text-[11px] font-semibold rounded-lg flex items-center gap-1 transition-colors shadow flex-shrink-0 ${
-                          kind === 'enemy' ? 'bg-rose-600 hover:bg-rose-500' : 'bg-cyan-600 hover:bg-cyan-500'
-                        }`}
-                        title={`Charakter-GLB als ${kind === 'enemy' ? 'Gegner' : 'neutralen Charakter'} hochladen`}
-                      >
-                        <Upload size={11} />
-                        <span>GLB</span>
-                      </button>
-                      {kindEntries.length === 0 && (
-                        <span className="text-[11px] text-gray-500">
-                          Noch keine Datei — einmal hochgeladen, erscheint sie hier zum Platzieren
-                        </span>
-                      )}
-                      {kindEntries.map(entry => {
-                        const isActive = placementMode?.type === kind && placementMode.libId === entry.id;
-                        return (
-                          <div
-                            key={entry.id}
-                            className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${
-                              isActive
-                                ? kind === 'enemy' ? 'bg-rose-600 border-rose-400 text-white' : 'bg-cyan-600 border-cyan-400 text-white'
-                                : 'bg-gray-800/80 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            <button
-                              onClick={() => (isActive ? cancelPlacement() : startPlacement(kind, entry))}
-                              className="pl-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
-                              title={isActive ? 'Platzierungsmodus aktiv — klicken zum Beenden' : 'Figur auf ein freies begehbares Feld platzieren'}
-                            >
-                              {isActive && <Move size={11} className="text-white" />}
-                              {isActive && <span className="text-[10px] font-mono">{placementMode?.rotationY}°</span>}
-                              <span className="max-w-[140px] truncate" title={entry.fileName}>{entry.fileName}</span>
-                            </button>
-                            <button
-                              onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: entry.id })}
-                              className={`px-1.5 py-1 transition-colors ${
-                                (entry.model3dClips && Object.keys(entry.model3dClips).length > 0) ||
-                                (entry.model3dAbilityAnims && Object.keys(entry.model3dAbilityAnims).length > 0)
-                                  ? 'text-purple-300 hover:text-purple-100'
-                                  : 'text-gray-400 hover:text-purple-300'
-                              }`}
-                              title="Kampf-Animationen & Fähigkeiten dieser Figur zuordnen"
-                            >
-                              <Film size={11} />
-                            </button>
-                            <button
-                              onClick={() => removeNpcLibraryEntry(entry.id)}
-                              className="px-1.5 py-1 text-rose-300 hover:text-rose-200 transition-colors"
-                              title="Datei aus Bibliothek entfernen (entfernt auch alle platzierten Kopien)"
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </div>
-                        );
-                      })}
-                      {/* Bestiary v2: enemy templates placed directly as dungeon enemies */}
-                      {kind === 'enemy' && enemies.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-2 w-full pt-1">
-                          <span className="text-[10px] text-rose-400 font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0">
-                            <Skull size={11} /> Aus Bestiarium:
-                          </span>
-                          {enemies.filter(e => e.model3dSrc).map(tpl => {
-                            const isActive = placementMode?.type === 'enemy' && placementMode.libId === `enemy_tpl_${tpl.id}`;
-                            return (
-                              <div
-                                key={tpl.id}
-                                className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${
-                                  isActive
-                                    ? 'bg-rose-600 border-rose-400 text-white'
-                                    : 'bg-rose-950/50 text-rose-100 border-rose-800/70 hover:bg-rose-900/60'
-                                }`}
-                              >
-                                <button
-                                  onClick={() => (isActive ? cancelPlacement() : startEnemyTemplatePlacement(tpl))}
-                                  className="px-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
-                                  title={isActive ? 'Platzierungsmodus aktiv — klicken zum Beenden' : `${tpl.name} platzieren (INI ${tpl.battleStats.ini}, LP ${tpl.battleStats.maxHp}, Kraft ${tpl.battleStats.maxKraft ?? 100})`}
-                                >
-                                  <span className="text-rose-300">●</span>
-                                  <span className="max-w-[130px] truncate">{tpl.name}</span>
-                                  <span className="text-[9px] bg-black/50 text-amber-300 px-1 rounded font-mono">INI {tpl.battleStats.ini}</span>
-                                </button>
-                              </div>
-                            );
-                          })}
-                          {enemies.every(e => !e.model3dSrc) && (
-                            <span className="text-[10px] text-gray-500 italic">
-                              (Lade im Gegner-Tab ein GLB hoch, oder weise gesetzten Gegnern die Vorlage im Inspektor zu.)
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {/* Phase 2: project characters placed as figures */}
-                      {characters.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-2 w-full pt-1">
-                          <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0">
-                            <Layers size={11} /> Aus Projekt:
-                          </span>
-                          {characters.filter(c => c.model3dSrc).map(char => {
-                            const isActive = placementMode?.type === kind && placementMode.libId === `proj_${char.id}`;
-                            return (
-                              <div
-                                key={char.id}
-                                className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${
-                                  isActive
-                                    ? kind === 'enemy' ? 'bg-rose-600 border-rose-400 text-white' : 'bg-cyan-600 border-cyan-400 text-white'
-                                    : 'bg-gray-800/60 text-gray-200 border-gray-700 hover:bg-gray-700'
-                                }`}
-                              >
-                                <button
-                                  onClick={() => (isActive ? cancelPlacement() : startProjectNpcPlacement(kind, char))}
-                                  className="pl-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
-                                  title={isActive ? 'Platzierungsmodus aktiv — klicken zum Beenden' : `${char.name} als ${kind === 'enemy' ? 'Gegner' : 'Neutralen-Charakter'} platzieren (3D-GLB aus dem Projekt)`}
-                                >
-                                  <span style={{ color: kind === 'enemy' ? '#ffe4e6' : (char.rpgColor || '#38bdf8') }}>●</span>
-                                  <span className="max-w-[120px] truncate">{char.name}</span>
-                                  <span className="text-[9px] bg-gray-900/60 text-gray-300 px-1 rounded font-mono font-bold">3D</span>
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {/* Character Adjustments (Scale, Offset Y, Rotation, Animations) */}
-                {customModelLoaded && (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-gray-950/70 p-3 rounded-xl border border-gray-800/80 text-xs">
-                    {/* Scale & Offset */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center text-gray-400">
-                        <span className="flex items-center gap-1 font-semibold">
-                          <Sliders size={13} className="text-amber-400" /> Skalierung: {modelScale.toFixed(2)}x
-                        </span>
-                        <button 
-                          onClick={() => setModelScale(1.0)} 
-                          className="text-[10px] text-cyan-400 hover:underline"
-                        >
-                          1:1 Original
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.3"
-                        max="2.5"
-                        step="0.05"
-                        value={modelScale}
-                        onChange={(e) => setModelScale(parseFloat(e.target.value))}
-                        className="w-full accent-cyan-500 cursor-pointer"
-                      />
-
-                      <div className="flex justify-between items-center text-gray-400 pt-1">
-                        <span className="font-semibold">Höhe (Y): {modelOffsetY.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setModelOffsetY(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          Reset (0m)
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-0.6"
-                        max="0.6"
-                        step="0.02"
-                        value={modelOffsetY}
-                        onChange={(e) => setModelOffsetY(parseFloat(e.target.value))}
-                        className="w-full accent-cyan-500 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* 4-Way Model Direction Offset (Rotation Y) */}
-                    <div className="space-y-2">
-                      <div className="text-gray-400 font-semibold flex items-center gap-1">
-                        <RotateCcw size={13} className="text-blue-400" /> Ausrichtung (Blender-Offset):
-                      </div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {[0, 90, 180, 270].map(deg => (
-                          <button
-                            key={deg}
-                            onClick={() => setModelRotationY(deg)}
-                            className={`py-1.5 rounded-lg border text-xs font-mono font-bold transition-all ${
-                              modelRotationY === deg
-                                ? 'bg-cyan-600 text-white border-cyan-400'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            {deg}°
-                          </button>
-                        ))}
-                      </div>
-                      <p className="text-[10px] text-gray-500 leading-tight">
-                        Wähle 180°, falls das Modell in Blender mit dem Rücken nach vorne exportiert wurde.
-                      </p>
-                    </div>
-
-                    {/* Animation Clip Selectors */}
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-gray-400 font-semibold flex items-center gap-1">
-                          <Film size={13} className="text-purple-400" /> Animationen ({availableClips.length} gefunden):
-                        </div>
-                        {(baseDataState.char?.assetId || baseDataState.char?.dataBase64) && (
-                          <button
-                            type="button"
-                            onClick={() => setAnimModalTarget({ kind: 'baseChar' })}
-                            className="px-2 py-1 rounded-lg bg-purple-700/80 hover:bg-purple-600 text-white text-[11px] font-semibold flex items-center gap-1 shadow transition-colors"
-                            title="Alle Kampf-Clips, Trefferzeitpunkte und Fähigkeiten zuordnen"
-                          >
-                            <Film size={11} />
-                            <span>Kampf-Clips zuordnen</span>
-                          </button>
-                        )}
-                      </div>
-
-                      {availableClips.length > 0 ? (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] text-gray-400 w-10">Idle:</span>
-                            <select
-                              value={selectedIdleClip}
-                              onChange={(e) => {
-                                const newIdle = e.target.value;
-                                setSelectedIdleClip(newIdle);
-                                selectedIdleClipRef.current = newIdle;
-                                if (animState === 'IDLE') {
-                                  playAnimationClip(newIdle);
-                                }
-                              }}
-                              className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-xs text-white outline-none focus:border-cyan-500 font-mono"
-                            >
-                              {availableClips.map(clip => (
-                                <option key={clip} value={clip}>{clip}</option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] text-gray-400 w-10">Lauf:</span>
-                            <select
-                              value={selectedRunClip}
-                              onChange={(e) => {
-                                const newRun = e.target.value;
-                                setSelectedRunClip(newRun);
-                                selectedRunClipRef.current = newRun;
-                                if (animState === 'RUN') {
-                                  playAnimationClip(newRun);
-                                }
-                              }}
-                              className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-xs text-white outline-none focus:border-cyan-500 font-mono"
-                            >
-                              {availableClips.map(clip => (
-                                <option key={clip} value={clip}>{clip}</option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="p-2 bg-gray-900 border border-gray-800 rounded-lg text-[11px] text-gray-400">
-                          Keine Skelettanimationen in der Datei. Das Modell wird beim Laufen prozedural bewegt.
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* TAB 2: FLOOR CONTROLS (8x8m CHUNK) */}
-            {activeTab === 'floor' && (
-              <div className="space-y-3">
-                {/* Floor Status Row */}
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-950/60 p-2.5 rounded-xl border border-gray-800">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <Square size={14} className="text-emerald-400" /> Boden-Grafik:
-                    </span>
-                    {customFloorLoaded ? (
-                      <div className="flex items-center gap-2 bg-emerald-950/50 border border-emerald-600/50 px-2.5 py-1 rounded-lg text-xs text-emerald-200">
-                        <Check size={14} className="text-emerald-400" />
-                        <span className="font-semibold truncate max-w-[220px]" title={customFloorName}>
-                          {customFloorName}
-                        </span>
-                        <span className="text-[10px] bg-emerald-900/60 text-emerald-300 px-1.5 py-0.5 rounded font-mono font-bold">
-                          8x8m Chunk aktiv
-                        </span>
-                      </div>
-                    ) : (
-                      <span className="text-xs text-gray-300 bg-gray-800 px-2 py-0.5 rounded-lg border border-gray-700">
-                        Kein Boden-Chunk geladen (Dungeon startet leer)
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => floorFileInputRef.current?.click()}
-                      className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors shadow"
-                    >
-                      <Upload size={13} />
-                      <span>{customFloorLoaded ? 'Anderen Boden laden' : 'Bodenplatte (.glb) laden'}</span>
-                    </button>
-
-                    {customFloorLoaded && (
-                      <button
-                        onClick={handleResetFloor}
-                        className="px-2.5 py-1 bg-red-950/40 hover:bg-red-900/60 text-red-300 hover:text-white border border-red-800/50 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
-                        title="Basis-Boden-Chunk entfernen (Kopien in der Bibliothek bleiben erhalten)"
-                      >
-                        <Trash2 size={13} />
-                        <span>Basis-Chunk entfernen</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Chunk Library: previously uploaded files, grid-snapping copies */}
-                <div className="flex flex-wrap items-center gap-2 pb-1 text-xs">
-                  <span className="text-[11px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0">
-                    <Layers size={13} /> Chunk-Bibliothek ({floorLibrary.length}):
-                  </span>
-                  {floorLibrary.length === 0 && (
-                    <span className="text-[11px] text-gray-500">
-                      Noch keine Datei geladen  - einmal hochgeladen, kann sie immer wieder für neue Kopien gewählt werden.
-                    </span>
-                  )}
-                  {floorLibrary.map(entry => {
-                    const isActive = placementMode?.type === 'floor' && placementMode.libId === entry.id;
-                    return (
-                      <div key={entry.id} className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${isActive ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-gray-800/80 text-gray-300 border-gray-700 hover:bg-gray-700'}`}>
-                        <button
-                          onClick={() => (isActive ? cancelPlacement() : startPlacement('floor', entry))}
-                          className="pl-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
-                          title={isActive ? 'Platzierungsmodus aktiv  - klicken zum Beenden' : 'Neue 8x8m Kopie auf dem Borderraster platzieren'}
-                        >
-                          {isActive && <Move size={11} className="text-white" />}
-                          {isActive && <span className="text-[10px] font-mono">{placementMode?.rotationY}°</span>}
-                          <span className="max-w-[150px] truncate" title={entry.fileName}>{entry.fileName}</span>
-                        </button>
-                        <button
-                          onClick={() => removeChunkLibraryEntry(entry.id)}
-                          className="px-1.5 py-1 text-rose-300 hover:text-rose-200 transition-colors"
-                          title="Datei aus Bibliothek entfernen (entfernt auch alle platzierten Kopien dieser Datei)"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {floorLibrary.length > 0 && floorPlacedCount > 0 && (
-                    <button
-                      onClick={() => clearPlacementsOfType('floor')}
-                      className="text-[10px] text-gray-400 hover:text-rose-300 bg-gray-900 border border-gray-800 px-2 py-0.5 rounded-full font-mono flex-shrink-0 transition-colors"
-                      title="Alle platzierten Boden-Chunks entfernen (unverändert bleiben Basis-Boden und Bibliothek)"
-                    >
-                      {floorPlacedCount} Kopien • leeren
-                    </button>
-                  )}
-                </div>
-
-                {/* Blender Blueprint Specification Box */}
-                <div className="bg-emerald-950/30 border border-emerald-800/40 rounded-xl p-3 text-xs text-emerald-200 flex flex-col md:flex-row md:items-center justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <div className="font-bold flex items-center gap-1.5 text-emerald-300">
-                      <span>📐 Blender Floor_chunk Maße:</span>
-                      <span className="font-mono bg-emerald-900/60 px-2 py-0.5 rounded text-white font-semibold">
-                        X = 8m | Y = 8m | Z = 0.5m
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-gray-300 leading-relaxed">
-                      Der Pivot-Punkt liegt genau in der Mitte. Die Begehfläche schmiegt sich bei <strong>Y = +0.25m</strong> bündig an. Das 3x3 Kachel-Raster passt sich automatisch nahtlos an (je 2.67m pro Schritt).
-                    </p>
-                  </div>
-                </div>
-
-                {/* Fine-Tuning Controls for Floor Chunk */}
-                {customFloorLoaded && (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-gray-950/70 p-3 rounded-xl border border-gray-800/80 text-xs">
-                    {/* Height Offset Y & Scale */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center text-gray-400">
-                        <span className="font-semibold text-emerald-300">Höhe (Y): {floorOffsetY.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setFloorOffsetY(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          Reset (0m)
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-0.5"
-                        max="0.5"
-                        step="0.02"
-                        value={floorOffsetY}
-                        onChange={(e) => setFloorOffsetY(parseFloat(e.target.value))}
-                        className="w-full accent-emerald-500 cursor-pointer"
-                      />
-
-                      <div className="flex justify-between items-center text-gray-400 pt-1">
-                        <span className="font-semibold">Skalierung: {floorScale.toFixed(2)}x</span>
-                        <button 
-                          onClick={() => setFloorScale(1.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          1.0x (8m)
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.5"
-                        max="2.0"
-                        step="0.05"
-                        value={floorScale}
-                        onChange={(e) => setFloorScale(parseFloat(e.target.value))}
-                        className="w-full accent-emerald-500 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* Position X & Z Offsets */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center text-gray-400">
-                        <span className="font-semibold">Verschiebung X: {floorOffsetX.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setFloorOffsetX(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          0m
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-1.5"
-                        max="1.5"
-                        step="0.05"
-                        value={floorOffsetX}
-                        onChange={(e) => setFloorOffsetX(parseFloat(e.target.value))}
-                        className="w-full accent-emerald-500 cursor-pointer"
-                      />
-
-                      <div className="flex justify-between items-center text-gray-400 pt-1">
-                        <span className="font-semibold">Verschiebung Z: {floorOffsetZ.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setFloorOffsetZ(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          0m
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-1.5"
-                        max="1.5"
-                        step="0.05"
-                        value={floorOffsetZ}
-                        onChange={(e) => setFloorOffsetZ(parseFloat(e.target.value))}
-                        className="w-full accent-emerald-500 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* Floor Rotation Y */}
-                    <div className="space-y-2">
-                      <div className="text-gray-400 font-semibold flex items-center gap-1">
-                        <RotateCcw size={13} className="text-emerald-400" /> Bodenplatten-Drehung (Y):
-                      </div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {[0, 90, 180, 270].map(deg => (
-                          <button
-                            key={deg}
-                            onClick={() => setFloorRotationY(deg)}
-                            className={`py-1.5 rounded-lg border text-xs font-mono font-bold transition-all ${
-                              floorRotationY === deg
-                                ? 'bg-emerald-600 text-white border-emerald-400'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            {deg}°
-                          </button>
-                        ))}
-                      </div>
-                      <p className="text-[10px] text-gray-500 leading-tight">
-                        Dreht die Textur bzw. Ausrichtung der 8x8m Bodenplatte um das Zentrum.
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* TAB 3: WALL CONTROLS (8m WALL) */}
-            {activeTab === 'wall' && (
-              <div className="space-y-3">
-                {/* Wall Status Row */}
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-950/60 p-2.5 rounded-xl border border-gray-800">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <Box size={14} className="text-amber-400" /> Wand-Grafik:
-                    </span>
-                    {customWallLoaded ? (
-                      <div className="flex items-center gap-2 bg-amber-950/50 border border-amber-600/50 px-2.5 py-1 rounded-lg text-xs text-amber-200">
-                        <Check size={14} className="text-amber-400" />
-                        <span className="font-semibold truncate max-w-[220px]" title={customWallName}>
-                          {customWallName}
-                        </span>
-                        <span className="text-[10px] bg-amber-900/60 text-amber-300 px-1.5 py-0.5 rounded font-mono font-bold">
-                          8m Wand aktiv
-                        </span>
-                      </div>
-                    ) : (
-                      <span className="text-xs text-gray-300 bg-gray-800 px-2 py-0.5 rounded-lg border border-gray-700">
-                        Kein Wand-Chunk geladen
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => wallFileInputRef.current?.click()}
-                      className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors shadow"
-                    >
-                      <Upload size={13} />
-                      <span>{customWallLoaded ? 'Andere Wand laden' : 'Wand (.glb) laden'}</span>
-                    </button>
-
-                    {customWallLoaded && (
-                      <button
-                        onClick={handleResetWall}
-                        className="px-2.5 py-1 bg-red-950/40 hover:bg-red-900/60 text-red-300 hover:text-white border border-red-800/50 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
-                        title="Basis-Wand-Chunk entfernen (Kopien in der Bibliothek bleiben erhalten)"
-                      >
-                        <Trash2 size={13} />
-                        <span>Basis-Chunk entfernen</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Chunk Library: previously uploaded walls, grid-snapping copies */}
-                <div className="flex flex-wrap items-center gap-2 pb-1 text-xs">
-                  <span className="text-[11px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0">
-                    <Layers size={13} /> Chunk-Bibliothek ({wallLibrary.length}):
-                  </span>
-                  {wallLibrary.length === 0 && (
-                    <span className="text-[11px] text-gray-500">
-                      Noch keine Wand geladen  - einmal hochgeladen, für beliebig viele Kopien verfügbar.
-                    </span>
-                  )}
-                  {wallLibrary.map(entry => {
-                    const isActive = placementMode?.type === 'wall' && placementMode.libId === entry.id;
-                    return (
-                      <div key={entry.id} className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${isActive ? 'bg-amber-600 border-amber-400 text-white' : 'bg-gray-800/80 text-gray-300 border-gray-700 hover:bg-gray-700'}`}>
-                        <button
-                          onClick={() => (isActive ? cancelPlacement() : startPlacement('wall', entry))}
-                          className="pl-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
-                          title={isActive ? 'Platzierungsmodus aktiv  - klicken zum Beenden' : 'Neue Wand-Kopie auf dem Borderraster platzieren'}
-                        >
-                          {isActive && <Move size={11} className="text-white" />}
-                          {isActive && <span className="text-[10px] font-mono">{placementMode?.rotationY}°</span>}
-                          <span className="max-w-[150px] truncate" title={entry.fileName}>{entry.fileName}</span>
-                        </button>
-                        <button
-                          onClick={() => removeChunkLibraryEntry(entry.id)}
-                          className="px-1.5 py-1 text-rose-300 hover:text-rose-200 transition-colors"
-                          title="Datei aus Bibliothek entfernen (entfernt auch alle platzierten Kopien dieser Datei)"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {wallLibrary.length > 0 && wallPlacedCount > 0 && (
-                    <button
-                      onClick={() => clearPlacementsOfType('wall')}
-                      className="text-[10px] text-gray-400 hover:text-rose-300 bg-gray-900 border border-gray-800 px-2 py-0.5 rounded-full font-mono flex-shrink-0 transition-colors"
-                      title="Alle platzierten Wand-Chunks entfernen"
-                    >
-                      {wallPlacedCount} Kopien • leeren
-                    </button>
-                  )}
-                </div>
-
-                {/* Blender Blueprint Specification Box */}
-                <div className="bg-amber-950/30 border border-amber-800/40 rounded-xl p-3 text-xs text-amber-200 flex flex-col md:flex-row md:items-center justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <div className="font-bold flex items-center gap-1.5 text-amber-300">
-                      <span>📐 Blender Wand Maße:</span>
-                      <span className="font-mono bg-amber-900/60 px-2 py-0.5 rounded text-white font-semibold">
-                        X = 8m | Y = 0.5m | Z = 4m
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-gray-300 leading-relaxed">
-                      Wände werden <strong>ausschließlich links (Left_Wall)</strong> und <strong>oben (Upper_Wall)</strong> aufgestellt. Die vordere und rechte Seite bleiben immer frei, damit Charaktere niemals von einer Wand verdeckt werden.
-                      <br /><br />
-                      <strong>Eckregel:</strong> Pro Feld sind <strong>bis zu zwei Wände möglich</strong>, wenn sie um 90° versetzt stehen (z.B. 0° + 90° = Ecke). Nur Wände in derselben Orientrichtung kollidieren miteinander und blockieren die Zelle.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Left_Wall & Upper_Wall Controls */}
-                {customWallLoaded && (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {/* Left_Wall Card */}
-                      <div className={`p-3 rounded-xl border flex items-center justify-between transition-all ${
-                        showLeftWall
-                          ? 'bg-amber-950/40 border-amber-500/80 text-white shadow-md'
-                          : 'bg-gray-900/60 border-gray-800 text-gray-400'
-                      }`}>
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-3 h-3 rounded-full ${showLeftWall ? 'bg-amber-400 shadow-sm shadow-amber-400' : 'bg-gray-700'}`} />
-                          <div>
-                            <div className="font-bold text-xs text-white">Left_Wall (Linke Wand)</div>
-                            <div className="text-[10px] text-gray-400">Steht links am Rand (0° Standard)</div>
-                          </div>
-                        </div>
-                        <button
-                          onClick={toggleLeftWall}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                            showLeftWall
-                              ? 'bg-amber-600 hover:bg-amber-500 text-white shadow'
-                              : 'bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700'
-                          }`}
-                        >
-                          {showLeftWall ? 'Aktiv (An)' : 'Aus'}
-                        </button>
-                      </div>
-
-                      {/* Upper_Wall Card */}
-                      <div className={`p-3 rounded-xl border flex items-center justify-between transition-all ${
-                        showUpperWall
-                          ? 'bg-amber-950/40 border-amber-500/80 text-white shadow-md'
-                          : 'bg-gray-900/60 border-gray-800 text-gray-400'
-                      }`}>
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-3 h-3 rounded-full ${showUpperWall ? 'bg-amber-400 shadow-sm shadow-amber-400' : 'bg-gray-700'}`} />
-                          <div>
-                            <div className="font-bold text-xs text-white">Upper_Wall (Obere Wand)</div>
-                            <div className="text-[10px] text-gray-400">Um -90° gedreht oben am Rand</div>
-                          </div>
-                        </div>
-                        <button
-                          onClick={toggleUpperWall}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                            showUpperWall
-                              ? 'bg-amber-600 hover:bg-amber-500 text-white shadow'
-                              : 'bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700'
-                          }`}
-                        >
-                          {showUpperWall ? 'Aktiv (An)' : 'Aus'}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-gray-950/70 p-3 rounded-xl border border-gray-800/80 text-xs">
-                      {/* Presets */}
-                      <div className="space-y-2">
-                        <div className="text-gray-400 font-semibold flex items-center gap-1">
-                          <Layers size={13} className="text-amber-400" /> Schnellauswahl:
-                        </div>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            onClick={() => {
-                              setShowLeftWall(true);
-                              setShowUpperWall(true);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              showLeftWall && showUpperWall
-                                ? 'bg-amber-600 text-white border-amber-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Beide Wände
-                          </button>
-                          <button
-                            onClick={() => {
-                              setShowLeftWall(true);
-                              setShowUpperWall(false);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              showLeftWall && !showUpperWall
-                                ? 'bg-amber-600 text-white border-amber-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Nur Left_Wall
-                          </button>
-                          <button
-                            onClick={() => {
-                              setShowLeftWall(false);
-                              setShowUpperWall(true);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              !showLeftWall && showUpperWall
-                                ? 'bg-amber-600 text-white border-amber-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Nur Upper_Wall
-                          </button>
-                          <button
-                            onClick={() => {
-                              setShowLeftWall(false);
-                              setShowUpperWall(false);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              !showLeftWall && !showUpperWall
-                                ? 'bg-amber-600 text-white border-amber-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Keine Wände
-                          </button>
-                        </div>
-                      </div>
-
-                    {/* Height & Scale */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center text-gray-400">
-                        <span className="font-semibold text-amber-300">Höhe (Y): {wallOffsetY.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setWallOffsetY(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          Reset (0m)
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-0.5"
-                        max="0.5"
-                        step="0.02"
-                        value={wallOffsetY}
-                        onChange={(e) => setWallOffsetY(parseFloat(e.target.value))}
-                        className="w-full accent-amber-500 cursor-pointer"
-                      />
-
-                      <div className="flex justify-between items-center text-gray-400 pt-1">
-                        <span className="font-semibold">Skalierung: {wallScale.toFixed(2)}x</span>
-                        <button 
-                          onClick={() => setWallScale(1.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          1.0x (8m)
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.5"
-                        max="2.0"
-                        step="0.05"
-                        value={wallScale}
-                        onChange={(e) => setWallScale(parseFloat(e.target.value))}
-                        className="w-full accent-amber-500 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* Position X & Z Offsets */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center text-gray-400">
-                        <span className="font-semibold">Verschiebung X: {wallOffsetX.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setWallOffsetX(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          0m
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-1.5"
-                        max="1.5"
-                        step="0.05"
-                        value={wallOffsetX}
-                        onChange={(e) => setWallOffsetX(parseFloat(e.target.value))}
-                        className="w-full accent-amber-500 cursor-pointer"
-                      />
-
-                      <div className="flex justify-between items-center text-gray-400 pt-1">
-                        <span className="font-semibold">Verschiebung Z: {wallOffsetZ.toFixed(2)}m</span>
-                        <button 
-                          onClick={() => setWallOffsetZ(0.0)} 
-                          className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                        >
-                          0m
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="-1.5"
-                        max="1.5"
-                        step="0.05"
-                        value={wallOffsetZ}
-                        onChange={(e) => setWallOffsetZ(parseFloat(e.target.value))}
-                        className="w-full accent-amber-500 cursor-pointer"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-              </div>
-            )}
-
-            {/* TAB 4: DOOR CONTROLS (BLENDER DOOR GLB) */}
-            {activeTab === 'door' && (
-              <div className="space-y-3">
-                {/* Door Status Row */}
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-950/60 p-2.5 rounded-xl border border-gray-800">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <DoorClosed size={14} className="text-purple-400" /> Tür-Grafik:
-                    </span>
-                    {customDoorLoaded ? (
-                      <div className="flex items-center gap-2 bg-purple-950/50 border border-purple-600/50 px-2.5 py-1 rounded-lg text-xs text-purple-200">
-                        <Check size={14} className="text-purple-400" />
-                        <span className="font-semibold truncate max-w-[220px]" title={customDoorName}>
-                          {customDoorName}
-                        </span>
-                        <span className="text-[10px] bg-purple-900/60 text-purple-300 px-1.5 py-0.5 rounded font-mono font-bold">
-                          Tür aktiv
-                        </span>
-                      </div>
-                    ) : (
-                      <span className="text-xs text-gray-400 bg-gray-800/80 px-2.5 py-1 rounded-lg border border-gray-700">
-                        Noch keine eigene Tür geladen
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => doorFileInputRef.current?.click()}
-                      className="px-3 py-1 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors shadow"
-                    >
-                      <Upload size={13} />
-                      <span>{customDoorLoaded ? 'Andere Tür (.glb) laden' : 'Tür (.glb) laden'}</span>
-                    </button>
-
-                    {customDoorLoaded && (
-                      <button
-                        onClick={handleResetDoor}
-                        className="px-2.5 py-1 bg-red-950/40 hover:bg-red-900/60 text-red-300 hover:text-white border border-red-800/50 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
-                        title="Eigene Tür entfernen"
-                      >
-                        <Trash2 size={13} />
-                        <span>Tür entfernen</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Chunk Library: previously uploaded doors, grid-snapping copies */}
-                <div className="flex flex-wrap items-center gap-2 pb-1 text-xs">
-                  <span className="text-[11px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1 flex-shrink-0">
-                    <Layers size={13} /> Chunk-Bibliothek ({doorLibrary.length}):
-                  </span>
-                  {doorLibrary.length === 0 && (
-                    <span className="text-[11px] text-gray-500">
-                      Noch keine Tür geladen  - einmal hochgeladen, für beliebig viele Kopien verfügbar.
-                    </span>
-                  )}
-                  {doorLibrary.map(entry => {
-                    const isActive = placementMode?.type === 'door' && placementMode.libId === entry.id;
-                    return (
-                      <div key={entry.id} className={`flex items-center rounded-lg border overflow-hidden flex-shrink-0 shadow-sm ${isActive ? 'bg-purple-600 border-purple-400 text-white' : 'bg-gray-800/80 text-gray-300 border-gray-700 hover:bg-gray-700'}`}>
-                        <button
-                          onClick={() => (isActive ? cancelPlacement() : startPlacement('door', entry))}
-                          className="pl-2 py-1 flex items-center gap-1.5 text-xs font-semibold"
-                          title={isActive ? 'Platzierungsmodus aktiv  - klicken zum Beenden' : 'Neue Tür-Kopie auf dem Borderraster platzieren'}
-                        >
-                          {isActive && <Move size={11} className="text-white" />}
-                          {isActive && <span className="text-[10px] font-mono">{placementMode?.rotationY}°</span>}
-                          <span className="max-w-[150px] truncate" title={entry.fileName}>{entry.fileName}</span>
-                        </button>
-                        <button
-                          onClick={() => removeChunkLibraryEntry(entry.id)}
-                          className="px-1.5 py-1 text-rose-300 hover:text-rose-200 transition-colors"
-                          title="Datei aus Bibliothek entfernen (entfernt auch alle platzierten Kopien dieser Datei)"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {doorLibrary.length > 0 && doorPlacedCount > 0 && (
-                    <button
-                      onClick={() => clearPlacementsOfType('door')}
-                      className="text-[10px] text-gray-400 hover:text-rose-300 bg-gray-900 border border-gray-800 px-2 py-0.5 rounded-full font-mono flex-shrink-0 transition-colors"
-                      title="Alle platzierten Tür-Chunks entfernen"
-                    >
-                      {doorPlacedCount} Kopien • leeren
-                    </button>
-                  )}
-                </div>
-
-                {/* Blender Blueprint Specification Box */}
-                <div className="bg-purple-950/30 border border-purple-800/40 rounded-xl p-3 text-xs text-purple-200 flex flex-col md:flex-row md:items-center justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <div className="font-bold flex items-center gap-1.5 text-purple-300">
-                      <span>📐 Blender Tür Spezifikation:</span>
-                      <span className="font-mono bg-purple-900/60 px-2 py-0.5 rounded text-white font-semibold">
-                        Drehpunkt: Mitte des Bodens | 0°: Linke Wand | -90°: Obere Wand
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-gray-300 leading-relaxed">
-                      Die Tür nutzt denselben Drehpunkt wie Boden und Wand. Bei <strong>0°</strong> sitzt sie exakt mittig in der <strong>Left_Wall</strong>. Bei <strong>-90°</strong> Drehung liegt sie passgenau mittig in der <strong>Upper_Wall</strong>.
-                      <br /><br />
-                      <strong>Überlappungsregel:</strong> Eine Tür darf immer über bestehenden Wänden sitzen — auch wenn auf dem Feld bereits Wand-Chunks stehen. Nur <strong>Tür auf Tür mit gleicher Orientierung</strong> ist verboten; mit unterschiedlicher Orientierung (z.B. 0° + 90°) sind mehrere Türen pro Feld erlaubt.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Left_Door & Upper_Door Controls */}
-                {customDoorLoaded ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {/* Left_Door Card */}
-                      <div className={`p-3 rounded-xl border flex items-center justify-between transition-all ${
-                        showLeftDoor
-                          ? 'bg-purple-950/40 border-purple-500/80 text-white shadow-md'
-                          : 'bg-gray-900/60 border-gray-800 text-gray-400'
-                      }`}>
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-3 h-3 rounded-full ${showLeftDoor ? 'bg-purple-400 shadow-sm shadow-purple-400' : 'bg-gray-700'}`} />
-                          <div>
-                            <div className="font-bold text-xs text-white">Left_Door (Linke Wand-Tür)</div>
-                            <div className="text-[10px] text-gray-400">Sitzt in der Mitte der linken Wand (0°)</div>
-                          </div>
-                        </div>
-                        <button
-                          onClick={toggleLeftDoor}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                            showLeftDoor
-                              ? 'bg-purple-600 hover:bg-purple-500 text-white shadow'
-                              : 'bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700'
-                          }`}
-                        >
-                          {showLeftDoor ? 'Aktiv (An)' : 'Aus'}
-                        </button>
-                      </div>
-
-                      {/* Upper_Door Card */}
-                      <div className={`p-3 rounded-xl border flex items-center justify-between transition-all ${
-                        showUpperDoor
-                          ? 'bg-purple-950/40 border-purple-500/80 text-white shadow-md'
-                          : 'bg-gray-900/60 border-gray-800 text-gray-400'
-                      }`}>
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-3 h-3 rounded-full ${showUpperDoor ? 'bg-purple-400 shadow-sm shadow-purple-400' : 'bg-gray-700'}`} />
-                          <div>
-                            <div className="font-bold text-xs text-white">Upper_Door (Obere Wand-Tür)</div>
-                            <div className="text-[10px] text-gray-400">Um -90° gedreht in der oberen Wand</div>
-                          </div>
-                        </div>
-                        <button
-                          onClick={toggleUpperDoor}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                            showUpperDoor
-                              ? 'bg-purple-600 hover:bg-purple-500 text-white shadow'
-                              : 'bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700'
-                          }`}
-                        >
-                          {showUpperDoor ? 'Aktiv (An)' : 'Aus'}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-gray-950/70 p-3 rounded-xl border border-gray-800/80 text-xs">
-                      {/* Presets */}
-                      <div className="space-y-2">
-                        <div className="text-gray-400 font-semibold flex items-center gap-1">
-                          <Layers size={13} className="text-purple-400" /> Schnellauswahl:
-                        </div>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            onClick={() => {
-                              setShowLeftDoor(true);
-                              setShowUpperDoor(false);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              showLeftDoor && !showUpperDoor
-                                ? 'bg-purple-600 text-white border-purple-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Nur Left_Door
-                          </button>
-                          <button
-                            onClick={() => {
-                              setShowLeftDoor(false);
-                              setShowUpperDoor(true);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              !showLeftDoor && showUpperDoor
-                                ? 'bg-purple-600 text-white border-purple-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Nur Upper_Door
-                          </button>
-                          <button
-                            onClick={() => {
-                              setShowLeftDoor(true);
-                              setShowUpperDoor(true);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              showLeftDoor && showUpperDoor
-                                ? 'bg-purple-600 text-white border-purple-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Beide Türen
-                          </button>
-                          <button
-                            onClick={() => {
-                              setShowLeftDoor(false);
-                              setShowUpperDoor(false);
-                              playTactileSfx('click');
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                              !showLeftDoor && !showUpperDoor
-                                ? 'bg-purple-600 text-white border-purple-400 shadow'
-                                : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
-                            }`}
-                          >
-                            Keine Tür
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Height & Scale */}
-                      <div className="space-y-2">
-                        <div className="flex justify-between items-center text-gray-400">
-                          <span className="font-semibold text-purple-300">Höhe (Y): {doorOffsetY.toFixed(2)}m</span>
-                          <button 
-                            onClick={() => setDoorOffsetY(0.0)} 
-                            className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                          >
-                            Reset (0m)
-                          </button>
-                        </div>
-                        <input
-                          type="range"
-                          min="-0.5"
-                          max="0.5"
-                          step="0.02"
-                          value={doorOffsetY}
-                          onChange={(e) => setDoorOffsetY(parseFloat(e.target.value))}
-                          className="w-full accent-purple-500 cursor-pointer"
-                        />
-
-                        <div className="flex justify-between items-center text-gray-400 pt-1">
-                          <span className="font-semibold">Skalierung: {doorScale.toFixed(2)}x</span>
-                          <button 
-                            onClick={() => setDoorScale(1.0)} 
-                            className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                          >
-                            1.0x
-                          </button>
-                        </div>
-                        <input
-                          type="range"
-                          min="0.5"
-                          max="2.0"
-                          step="0.05"
-                          value={doorScale}
-                          onChange={(e) => setDoorScale(parseFloat(e.target.value))}
-                          className="w-full accent-purple-500 cursor-pointer"
-                        />
-                      </div>
-
-                      {/* Position X & Z Offsets */}
-                      <div className="space-y-2">
-                        <div className="flex justify-between items-center text-gray-400">
-                          <span className="font-semibold">Verschiebung X: {doorOffsetX.toFixed(2)}m</span>
-                          <button 
-                            onClick={() => setDoorOffsetX(0.0)} 
-                            className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                          >
-                            0m
-                          </button>
-                        </div>
-                        <input
-                          type="range"
-                          min="-1.5"
-                          max="1.5"
-                          step="0.05"
-                          value={doorOffsetX}
-                          onChange={(e) => setDoorOffsetX(parseFloat(e.target.value))}
-                          className="w-full accent-purple-500 cursor-pointer"
-                        />
-
-                        <div className="flex justify-between items-center text-gray-400 pt-1">
-                          <span className="font-semibold">Verschiebung Z: {doorOffsetZ.toFixed(2)}m</span>
-                          <button 
-                            onClick={() => setDoorOffsetZ(0.0)} 
-                            className="text-[10px] text-gray-500 hover:text-gray-300 underline"
-                          >
-                            0m
-                          </button>
-                        </div>
-                        <input
-                          type="range"
-                          min="-1.5"
-                          max="1.5"
-                          step="0.05"
-                          value={doorOffsetZ}
-                          onChange={(e) => setDoorOffsetZ(parseFloat(e.target.value))}
-                          className="w-full accent-purple-500 cursor-pointer"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="bg-gray-950/40 border border-gray-800 rounded-xl p-6 text-center">
-                    <DoorClosed size={36} className="text-purple-400/80 mx-auto mb-2" />
-                    <h4 className="text-sm font-bold text-gray-200 mb-1">Keine eigene Tür importiert</h4>
-                    <p className="text-xs text-gray-400 max-w-md mx-auto mb-4">
-                      Lade deine Blender Tür-Datei (.glb) hoch. Sie wird automatisch zentriert in der linken Wand platziert (0°) und kann zusätzlich oder alternativ für die obere Wand (-90°) aktiviert werden.
-                    </p>
-                    <button
-                      onClick={() => doorFileInputRef.current?.click()}
-                      className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-2 transition-colors shadow"
-                    >
-                      <Upload size={14} />
-                      <span>Tür (.glb) jetzt importieren</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Bottom Row Actions & Quick Help */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-gray-800/80">
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setMoveSpeed(prev => (prev === 3.6 ? 5.4 : 3.6))}
-                  className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-medium rounded-xl border border-gray-700 transition-colors"
-                  title="Geschwindigkeit umschalten"
-                >
-                  Tempo: <span className="text-emerald-400 font-bold">{moveSpeed === 3.6 ? 'Normal' : 'Sprint'}</span>
-                </button>
-
-                <button
-                  onClick={resetToCenter}
-                  className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium rounded-xl border border-gray-700 flex items-center gap-1.5 transition-colors active:scale-95"
-                  title="Charakter auf Mittelkachel [1,1] zurücksetzen"
-                >
-                  <RotateCcw size={13} className="text-amber-400" />
-                  <span>Mitte [1,1]</span>
-                </button>
-
-                <button
-                  onClick={() => setAudioEnabled(!audioEnabled)}
-                  className={`px-2.5 py-1.5 text-xs rounded-xl border transition-colors ${
-                    audioEnabled
-                      ? 'bg-gray-800 text-gray-300 border-gray-700'
-                      : 'bg-gray-900 text-gray-500 border-gray-800'
-                  }`}
-                  title="Audio SFX Ein/Aus"
-                >
-                  {audioEnabled ? 'SFX An' : 'SFX Aus'}
-                </button>
-              </div>
-
-              <div className="text-[11px] text-gray-400 flex items-center gap-2">
-                <span className="text-gray-500">Navigation:</span>
-                <span>Klick auf eine Kachel bewegt den Charakter schrittweise</span>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
+        <DungeonBuilderSidebar
+          collapsed={isDockCollapsed}
+          onToggleCollapse={() => { setIsDockCollapsed(v => !v); playTactileSfx('click'); }}
+          placementMode={placementMode ? { type: placementMode.type, libId: placementMode.libId, rotationY: placementMode.rotationY } : null}
+          onCancelPlacement={cancelPlacement}
+          floorLibrary={floorLibrary}
+          wallLibrary={wallLibrary}
+          doorLibrary={doorLibrary}
+          floorPlacedCount={floorPlacedCount}
+          wallPlacedCount={wallPlacedCount}
+          doorPlacedCount={doorPlacedCount}
+          onStartChunkPlacement={(type, entry) => { void startPlacement(type, entry); }}
+          onRemoveChunkEntry={(id, isProjectAsset) => { void removeChunkLibraryEntry(id, isProjectAsset); }}
+          onClearPlacementsOfType={(type) => { void clearPlacementsOfType(type); }}
+          onUploadChunk={(type) => {
+            if (type === 'floor') floorFileInputRef.current?.click();
+            else if (type === 'wall') wallFileInputRef.current?.click();
+            else doorFileInputRef.current?.click();
+          }}
+          baseFloor={{
+            loaded: customFloorLoaded,
+            name: customFloorName,
+            offsetY: floorOffsetY,
+            offsetX: floorOffsetX,
+            offsetZ: floorOffsetZ,
+            scale: floorScale,
+            rotationY: floorRotationY,
+            onOffsetY: setFloorOffsetY,
+            onOffsetX: setFloorOffsetX,
+            onOffsetZ: setFloorOffsetZ,
+            onScale: setFloorScale,
+            onRotationY: setFloorRotationY,
+            onReset: handleResetFloor,
+          }}
+          baseWall={{
+            loaded: customWallLoaded,
+            name: customWallName,
+            showLeft: showLeftWall,
+            showUpper: showUpperWall,
+            offsetY: wallOffsetY,
+            offsetX: wallOffsetX,
+            offsetZ: wallOffsetZ,
+            scale: wallScale,
+            onToggleLeft: toggleLeftWall,
+            onToggleUpper: toggleUpperWall,
+            onOffsetY: setWallOffsetY,
+            onOffsetX: setWallOffsetX,
+            onOffsetZ: setWallOffsetZ,
+            onScale: setWallScale,
+            onReset: handleResetWall,
+          }}
+          baseDoor={{
+            loaded: customDoorLoaded,
+            name: customDoorName,
+            showLeft: showLeftDoor,
+            showUpper: showUpperDoor,
+            offsetY: doorOffsetY,
+            offsetX: doorOffsetX,
+            offsetZ: doorOffsetZ,
+            scale: doorScale,
+            onToggleLeft: toggleLeftDoor,
+            onToggleUpper: toggleUpperDoor,
+            onOffsetY: setDoorOffsetY,
+            onOffsetX: setDoorOffsetX,
+            onOffsetZ: setDoorOffsetZ,
+            onScale: setDoorScale,
+            onReset: handleResetDoor,
+          }}
+          placeableCharacters={placeableCharacters}
+          totalCharacterCount={characters.length}
+          placeableEnemies={placeableEnemies}
+          totalEnemyCount={enemies.length}
+          onStartCharacterPlacement={(char) => { void startProjectNpcPlacement('npc', char); }}
+          onStartEnemyPlacement={(tpl) => { void startEnemyTemplatePlacement(tpl); }}
+          testPartyActiveCandidates={testPartyActiveCandidates}
+          testPartySpark={testPartySpark}
+          builderPartyHeroIds={builderPartyHeroIds}
+          builderIncludeSpark={builderIncludeSpark}
+          onToggleHero={toggleBuilderPartyHero}
+          onToggleSpark={() => { setBuilderIncludeSpark(v => !v); playTactileSfx('click'); }}
+          onClearTestParty={() => { setBuilderPartyHeroIds([]); setBuilderIncludeSpark(false); playTactileSfx('click'); }}
+          moveSpeed={moveSpeed}
+          onToggleMoveSpeed={() => setMoveSpeed(prev => (prev <= 3.6 ? 5.4 : 3.6))}
+          onResetToCenter={resetToCenter}
+        />
       )}
 
       {/* Unified Battle Animation Assignment Modal (base character or npcLibrary entry) */}

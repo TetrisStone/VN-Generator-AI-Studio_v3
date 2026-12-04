@@ -1508,6 +1508,43 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 )}
 
                 {character.model3dSrc && (
+                    <div className="grid grid-cols-3 gap-2.5 bg-gray-950/60 border border-gray-800 rounded-lg p-3">
+                        <div>
+                            <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Skalierung</label>
+                            <input
+                                type="number"
+                                step={0.05}
+                                min={0.1}
+                                max={5}
+                                value={character.model3dScale ?? 1}
+                                onChange={e => onChange({ model3dScale: parseFloat(e.target.value) || 1 })}
+                                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                            />
+                        </div>
+                        <div>
+                            <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Y-Offset (m)</label>
+                            <input
+                                type="number"
+                                step={0.05}
+                                value={character.model3dOffsetY ?? 0}
+                                onChange={e => onChange({ model3dOffsetY: parseFloat(e.target.value) || 0 })}
+                                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                            />
+                        </div>
+                        <div>
+                            <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Y-Rotation (°)</label>
+                            <input
+                                type="number"
+                                step={15}
+                                value={character.model3dRotationY ?? 0}
+                                onChange={e => onChange({ model3dRotationY: parseFloat(e.target.value) || 0 })}
+                                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                            />
+                        </div>
+                    </div>
+                )}
+
+                {character.model3dSrc && (
                     <CharacterModel3dAnimations character={character} onChange={onChange} />
                 )}
             </div>
@@ -3667,6 +3704,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                             characters={props.characters}
                             scenes={props.scenes}
                             maps={props.maps}
+                            dungeonProjects={props.dungeonProjects}
                             worldInfo={props.worldInfo}
                             onUpdateAssets={props.onUpdateAssets || (() => {})}
                             onUpdateCharacters={props.onUpdateCharacters}
