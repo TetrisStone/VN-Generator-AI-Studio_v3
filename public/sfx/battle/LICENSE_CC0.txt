@@ -1,0 +1,11 @@
+All audio files in this directory (public/sfx/battle/*.mp3) are released under CC0 1.0 Universal (Public Domain Dedication) and curated/encoded from OpenGameArt.org and Kenney CC0 packs:
+
+- 80 CC0 RPG SFX (rubberduck, OpenGameArt)
+- RPG Sound Pack (artisticdude, OpenGameArt)
+- Kenney RPG Audio (Kenney.nl, OpenGameArt)
+- Swishes Sound Pack (OpenGameArt)
+- 3 Melee Sounds (OpenGameArt)
+- Battle Sound Effects (Ogrebane, OpenGameArt)
+- 20 Sword Sound Effects (StarNinjas, OpenGameArt)
+- 75 CC0 Breaking, Falling & Hit SFX (rubberduck, OpenGameArt)
+- Magic Spell SFX, Freeze Spell, Rain & Thunder, Win Sound Effect (OpenGameArt)

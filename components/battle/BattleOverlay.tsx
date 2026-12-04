@@ -1,7 +1,7 @@
 // Battle HUD v2: Shared AP (+ Strategist carryover), active 0-AP Spark actions,
 // 3x3 Move/Swap, Shieldwall intercept % preview, distance/cover/hard-hit preview, floaters.
-import React, { useEffect } from 'react';
-import { Shield, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Shield, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move, Volume2, VolumeX } from 'lucide-react';
 import {
   abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
   previewDamage, shieldwallInterceptChance,
@@ -12,6 +12,7 @@ import {
 } from '../../battle/config';
 import type { ActionId, ActiveStatus, BattleState, Combatant, StatusKind } from '../../battle/types';
 import type { BattleApi, BattleUi } from './useBattleScene';
+import { isBattleSfxMuted, setBattleSfxMuted } from './battleAudio';
 
 const ACTION_META: Record<Exclude<ActionId, 'ability'>, { label: string; icon: React.ReactNode; key: string }> = {
   normal_hit: { label: 'Normaler Hit', icon: <Swords size={15} />, key: '1' },
@@ -184,6 +185,16 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
 }
 
 export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
+  const [sfxMuted, setSfxMuted] = useState(() => isBattleSfxMuted());
+  useEffect(() => {
+    const onMuteChanged = (e: Event) => {
+      const detail = (e as CustomEvent<boolean>).detail;
+      setSfxMuted(typeof detail === 'boolean' ? detail : isBattleSfxMuted());
+    };
+    window.addEventListener('battleSfxMutedChanged', onMuteChanged);
+    return () => window.removeEventListener('battleSfxMutedChanged', onMuteChanged);
+  }, []);
+
   const s = ui.state;
   const heroes = s ? s.combatants.filter(c => c.side === 'hero') : [];
   const actor = s && ui.selectedId ? getCombatant(s, ui.selectedId) : undefined;
@@ -300,6 +311,23 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
               <span className={playerTurn ? 'text-cyan-300' : 'text-rose-300'}>{playerTurn ? 'Dein Zug' : 'Gegnerzug'}</span>
               {!ui.inputEnabled && <Hourglass size={12} className="text-gray-400 animate-spin" />}
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !sfxMuted;
+                setBattleSfxMuted(next);
+                setSfxMuted(next);
+              }}
+              className={`rounded-xl p-1.5 border transition-colors cursor-pointer ${
+                sfxMuted
+                  ? 'bg-gray-950/80 border-gray-700 text-gray-500 hover:text-gray-300'
+                  : 'bg-gray-950/85 border-gray-700 text-cyan-300 hover:border-cyan-400'
+              }`}
+              title={sfxMuted ? 'Kampf-Sound aktivieren' : 'Kampf-Sound stummschalten'}
+              aria-label={sfxMuted ? 'Kampf-Sound aktivieren' : 'Kampf-Sound stummschalten'}
+            >
+              {sfxMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+            </button>
             {spark && (
               <button
                 type="button"

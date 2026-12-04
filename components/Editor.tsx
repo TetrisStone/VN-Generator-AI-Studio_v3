@@ -1401,7 +1401,7 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                             <div className="text-xs text-gray-400 truncate mt-0.5">
                                 {character.model3dSrc 
                                     ? 'Eigenes GLB-Modell hinterlegt (wird in der Dungeon-Bühne genutzt)' 
-                                    : 'Noch kein eigenes 3D-Modell zugewiesen (nutzt den Standard-Dummy)'}
+                                    : 'Noch kein eigenes 3D-Modell zugewiesen'}
                             </div>
                             <label className="flex items-center gap-1.5 text-[11px] text-gray-300 mt-1.5 cursor-pointer select-none">
                                 <input
@@ -1507,42 +1507,88 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                     </div>
                 )}
 
-                {character.model3dSrc && (
-                    <div className="grid grid-cols-3 gap-2.5 bg-gray-950/60 border border-gray-800 rounded-lg p-3">
+                <div className="bg-gray-900/70 border border-gray-700/70 rounded-lg p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wide text-gray-400">
+                            3D-Größe &amp; Ausrichtung im Dungeon
+                        </span>
+                        <span className="text-[11px] font-mono text-cyan-300">
+                            {(character.model3dScale ?? 1).toFixed(2)}×
+                            {((character.model3dScale ?? 1) !== 1 || (character.model3dOffsetY ?? 0) !== 0 || (character.model3dRotationY ?? 0) !== 0) && (
+                                <button
+                                    type="button"
+                                    onClick={() => onChange({ model3dScale: 1, model3dOffsetY: 0, model3dRotationY: 0 })}
+                                    className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
+                                >
+                                    Reset
+                                </button>
+                            )}
+                        </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                         <div>
-                            <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Skalierung</label>
-                            <input
-                                type="number"
-                                step={0.05}
-                                min={0.1}
-                                max={5}
-                                value={character.model3dScale ?? 1}
-                                onChange={e => onChange({ model3dScale: parseFloat(e.target.value) || 1 })}
-                                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
-                            />
+                            <label className="text-[10px] font-bold uppercase text-gray-400 block mb-1">
+                                Skalierung (1.0 = ~1,85 m)
+                            </label>
+                            <div className="flex items-center gap-2">
+                                <input
+                                    type="range"
+                                    min={0.2}
+                                    max={3}
+                                    step={0.05}
+                                    value={Math.max(0.2, Math.min(3, character.model3dScale ?? 1))}
+                                    onChange={(e) => {
+                                        const v = parseFloat(e.target.value);
+                                        onChange({ model3dScale: Number.isFinite(v) && v > 0 ? v : 1 });
+                                    }}
+                                    className="w-full accent-cyan-500 cursor-pointer"
+                                />
+                                <input
+                                    type="number"
+                                    min={0.1}
+                                    max={5}
+                                    step={0.05}
+                                    value={character.model3dScale ?? 1}
+                                    onChange={(e) => {
+                                        const v = parseFloat(e.target.value);
+                                        onChange({ model3dScale: Number.isFinite(v) && v > 0 ? v : 1 });
+                                    }}
+                                    className="w-16 bg-gray-950 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                                />
+                            </div>
                         </div>
                         <div>
-                            <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Y-Offset (m)</label>
+                            <label className="text-[10px] font-bold uppercase text-gray-400 block mb-1">
+                                Y-Offset (m)
+                            </label>
                             <input
                                 type="number"
                                 step={0.05}
                                 value={character.model3dOffsetY ?? 0}
-                                onChange={e => onChange({ model3dOffsetY: parseFloat(e.target.value) || 0 })}
-                                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                                onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    onChange({ model3dOffsetY: Number.isFinite(v) ? v : 0 });
+                                }}
+                                className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
                             />
                         </div>
                         <div>
-                            <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Y-Rotation (°)</label>
+                            <label className="text-[10px] font-bold uppercase text-gray-400 block mb-1">
+                                Y-Rotation (°)
+                            </label>
                             <input
                                 type="number"
                                 step={15}
                                 value={character.model3dRotationY ?? 0}
-                                onChange={e => onChange({ model3dRotationY: parseFloat(e.target.value) || 0 })}
-                                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                                onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    onChange({ model3dRotationY: Number.isFinite(v) ? v : 0 });
+                                }}
+                                className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
                             />
                         </div>
                     </div>
-                )}
+                </div>
 
                 {character.model3dSrc && (
                     <CharacterModel3dAnimations character={character} onChange={onChange} />
@@ -3614,7 +3660,46 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                                     🔒 {d.requiredCharacterIds!.length} Pflicht
                                                 </span>
                                             )}
+                                            {d.bgmUrl && (
+                                                <span className="px-1.5 py-0.5 bg-blue-950 text-blue-200 rounded-sm border border-blue-600/60">
+                                                    🎵 Dungeon-Musik
+                                                </span>
+                                            )}
+                                            {d.battleBgmUrl && (
+                                                <span className="px-1.5 py-0.5 bg-rose-950 text-rose-200 rounded-sm border border-rose-600/60">
+                                                    ⚔️ Kampf-Musik
+                                                </span>
+                                            )}
                                         </div>
+
+                                        <details className="mb-3 bg-gray-950/70 rounded-lg border border-gray-800 p-2.5 text-xs">
+                                            <summary className="cursor-pointer font-semibold text-gray-300 flex items-center justify-between gap-1.5 select-none">
+                                                <span className="flex items-center gap-1.5">
+                                                    <Music size={13} className="text-blue-400" /> Musik (Dungeon &amp; Kampf)
+                                                </span>
+                                                {(d.bgmUrl || d.battleBgmUrl) && (
+                                                    <span className="text-[10px] font-mono text-blue-300">
+                                                        {[d.bgmUrl, d.battleBgmUrl].filter(Boolean).length}/2
+                                                    </span>
+                                                )}
+                                            </summary>
+                                            <div className="mt-2.5 space-y-2.5 pt-2 border-t border-gray-800">
+                                                <AudioField
+                                                    label="Dungeon-Musik (Loop)"
+                                                    value={d.bgmUrl || null}
+                                                    onChange={(val) => updateDungeonProjects((props.dungeonProjects || []).map(x =>
+                                                        x.id === d.id ? { ...x, bgmUrl: val || undefined, updatedAt: Date.now() } : x
+                                                    ))}
+                                                />
+                                                <AudioField
+                                                    label="Kampf-Musik (Loop)"
+                                                    value={d.battleBgmUrl || null}
+                                                    onChange={(val) => updateDungeonProjects((props.dungeonProjects || []).map(x =>
+                                                        x.id === d.id ? { ...x, battleBgmUrl: val || undefined, updatedAt: Date.now() } : x
+                                                    ))}
+                                                />
+                                            </div>
+                                        </details>
 
                                         <details className="mb-3 bg-gray-950/70 rounded-lg border border-gray-800 p-2.5 text-xs">
                                             <summary className="cursor-pointer font-semibold text-gray-300 flex items-center gap-1.5 select-none">

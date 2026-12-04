@@ -161,6 +161,7 @@ const App: React.FC = () => {
   // Background Music State
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [currentBgmUrl, setCurrentBgmUrl] = useState<string | undefined>(undefined);
+  const [isDungeonBattleActive, setIsDungeonBattleActive] = useState(false);
 
   // Always-current snapshot for async persistence code
   stateRef.current = { worldInfo, chapters, characters, enemies, scenes, maps, assets, dungeonProjects };
@@ -1079,6 +1080,18 @@ const App: React.FC = () => {
   };
 
   const activeMap = maps.find(m => m.id === rpgState.currentMapId) || maps[0];
+  const activeDungeon =
+    mode === 'dungeon_play'
+      ? dungeonProjects.find(d => d.id === playingDungeonId)
+      : mode === 'dungeon_test'
+        ? dungeonProjects.find(d => d.id === activeDungeonBuildId)
+        : undefined;
+
+  useEffect(() => {
+    if (mode !== 'dungeon_play' && mode !== 'dungeon_test' && isDungeonBattleActive) {
+      setIsDungeonBattleActive(false);
+    }
+  }, [mode, isDungeonBattleActive]);
 
   // Background Music Logic
   useEffect(() => {
@@ -1088,6 +1101,14 @@ const App: React.FC = () => {
         targetBgm = activeMap?.bgmUrl;
     } else if (mode === 'vn' && activeSceneIndex >= 0) {
         targetBgm = scenes[activeSceneIndex]?.bgmUrl || activeMap?.bgmUrl;
+    } else if (mode === 'dungeon_play') {
+        targetBgm = isDungeonBattleActive
+          ? (activeDungeon?.battleBgmUrl || activeDungeon?.bgmUrl || activeMap?.bgmUrl)
+          : (activeDungeon?.bgmUrl || activeMap?.bgmUrl);
+    } else if (mode === 'dungeon_test') {
+        targetBgm = isDungeonBattleActive
+          ? (activeDungeon?.battleBgmUrl || activeDungeon?.bgmUrl)
+          : activeDungeon?.bgmUrl;
     }
 
     console.log(`BGM Logic - mode: ${mode}, currentBgmUrl: ${currentBgmUrl}, targetBgm: ${targetBgm}`);
@@ -1099,7 +1120,7 @@ const App: React.FC = () => {
     } else if (mode === 'edit' && currentBgmUrl) {
         setCurrentBgmUrl(undefined);
     }
-  }, [mode, activeMap, activeSceneIndex, scenes, currentBgmUrl]);
+  }, [mode, activeMap, activeSceneIndex, scenes, activeDungeon, isDungeonBattleActive, currentBgmUrl]);
 
   const currentResolvedBgm = useRef<string | null>(null);
 
@@ -1122,6 +1143,7 @@ const App: React.FC = () => {
                   if (currentResolvedBgm.current !== resolvedUrl) {
                       console.log('Setting audio src to resolved URL and playing');
                       currentResolvedBgm.current = resolvedUrl;
+                      audioRef.current.volume = audioManager.bgmVolume;
                       audioRef.current.src = resolvedUrl || '';
                       audioRef.current.play().catch(e => console.log('Audio autoplay blocked', e));
                   } else {
@@ -1377,6 +1399,7 @@ const App: React.FC = () => {
                 assets={assets}
                 onUpdateAssets={setAssets}
                 dungeonProject={dungeonProjects.find(d => d.id === activeDungeonBuildId) || undefined}
+                onBattleActiveChange={setIsDungeonBattleActive}
                 onSaveProject={(patch) => {
                   setDungeonProjects(prev => prev.map(d => d.id === activeDungeonBuildId ? { ...d, ...patch } : d));
                 }}
@@ -1406,6 +1429,7 @@ const App: React.FC = () => {
                 partyCharacterIds={activeDungeonPartyIds}
                 partyFormation={activeDungeonFormation}
                 enemyState={rpgState.dungeonEnemyState || {}}
+                onBattleActiveChange={setIsDungeonBattleActive}
                 onEnemyStateChange={(patch) => {
                   // Persist kraft / defeated per `${dungeonId}:${placementId}` (section 12)
                   setRpgState(prev => {

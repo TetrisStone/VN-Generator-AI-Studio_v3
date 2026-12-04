@@ -10,7 +10,7 @@ import {
 import { AbilityAnimConfig, AssetItem, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB } from '../types';
 import { isPassivePartyMember } from '../utils/companions';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
-import { Party } from './battle/figures';
+import { Party, createProceduralHero } from './battle/figures';
 import { Model3dAnimationModal, type AnimationConfigPatch } from './battle/CharacterModel3dAnimations';
 import { BattleAnimator, autoMapClipNames, computeCharacterBounds, ensureUniqueMaterials, sanitizeCharacterMaterials, setBattleWeaponsVisible, stripRootMotion } from '../battle/animation';
 import { buildPartyRoster, resolveLeaderModel } from '../battle/roster';
@@ -48,6 +48,8 @@ interface DungeonTestViewProps {
   /** Battle: persistent enemy state (RPGState.dungeonEnemyState) */
   enemyState?: EnemyStateMap;
   onEnemyStateChange?: (patch: EnemyStateMap) => void;
+  /** Fired whenever a dungeon battle starts or ends (e.g., to switch BGM) */
+  onBattleActiveChange?: (active: boolean) => void;
 }
 
 interface TileCoord {
@@ -626,7 +628,7 @@ function createStylizedDoorCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
-export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], enemies = [], scenes = [], assets = [], onUpdateAssets, dungeonProject, onSaveProject, playMode, partyCharacterIds, partyFormation, onSceneStart, enemyState, onEnemyStateChange }) => {
+export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], enemies = [], scenes = [], assets = [], onUpdateAssets, dungeonProject, onSaveProject, playMode, partyCharacterIds, partyFormation, onSceneStart, enemyState, onEnemyStateChange, onBattleActiveChange }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const charFileInputRef = useRef<HTMLInputElement>(null);
   const floorFileInputRef = useRef<HTMLInputElement>(null);
@@ -700,6 +702,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   useEffect(() => {
     onEnemyStateChangeRef.current = onEnemyStateChange;
   });
+  const onBattleActiveChangeRef = useRef(onBattleActiveChange);
+  onBattleActiveChangeRef.current = onBattleActiveChange;
+  useEffect(() => {
+    onBattleActiveChangeRef.current?.(battleUi.active);
+  }, [battleUi.active]);
+  useEffect(() => {
+    return () => {
+      onBattleActiveChangeRef.current?.(false);
+    };
+  }, []);
   const dungeonIdOf = () => dungeonProjectRef.current?.id ?? 'sandbox';
   // Defeated enemies stay gone permanently (play mode only)
   const isEnemyGone = (n: { id: string; kind: string }) =>
@@ -879,11 +891,6 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const [moveSpeed, setMoveSpeed] = useState<number>(4.8);
   const [isPlayLoading, setIsPlayLoading] = useState<boolean>(!!playMode);
   const [isDockCollapsed, setIsDockCollapsed] = useState<boolean>(false);
-  const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
-  const audioEnabledRef = useRef<boolean>(true);
-  useEffect(() => {
-    audioEnabledRef.current = audioEnabled;
-  }, [audioEnabled]);
 
   // GLB Custom Model state
   const [customModelLoaded, setCustomModelLoaded] = useState<boolean>(false);
@@ -1232,248 +1239,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const currentFacingAngleRef = useRef<number>(0);
   const targetFacingAngleRef = useRef<number>(0);
 
-  // Procedural dummy reference for fallback
-  const animeKnightRef = useRef<{
-    torso?: THREE.Group;
-    head?: THREE.Group;
-    hair?: THREE.Group;
-    leftArm?: THREE.Group;
-    rightArm?: THREE.Group;
-    leftLeg?: THREE.Group;
-    rightLeg?: THREE.Group;
-  }>({});
-
-  // Sound Synthesizer for tactile feedback
-  const playTactileSfx = useCallback((type: 'click' | 'step' | 'hover' | 'success') => {
-    if (!audioEnabledRef.current) return;
-    try {
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioContextClass) return;
-      const ctx = new AudioContextClass();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-
-      if (type === 'hover') {
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(560, ctx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(740, ctx.currentTime + 0.04);
-        gain.gain.setValueAtTime(0.015, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.04);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.04);
-      } else if (type === 'click') {
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(440, ctx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(660, ctx.currentTime + 0.08);
-        gain.gain.setValueAtTime(0.07, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.08);
-      } else if (type === 'step') {
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(130, ctx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(60, ctx.currentTime + 0.06);
-        gain.gain.setValueAtTime(0.04, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.06);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.06);
-      } else if (type === 'success') {
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(523.25, ctx.currentTime); // C5
-        osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1); // E5
-        osc.frequency.setValueAtTime(783.99, ctx.currentTime + 0.2); // G5
-        gain.gain.setValueAtTime(0.08, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.35);
-      }
-    } catch {
-      // Audio fallback
-    }
-  }, []);
-
-  // Create built-in anime knight dummy
-  const createAnimeKnightDummy = useCallback((): THREE.Group => {
-    const root = new THREE.Group();
-    root.name = 'AnimeKnightDummy';
-
-    const armorMat = new THREE.MeshLambertMaterial({ color: 0xedf2f7 });
-    const armorDarkMat = new THREE.MeshLambertMaterial({ color: 0xcfd8dc });
-    const blueTabardMat = new THREE.MeshLambertMaterial({ color: 0x2563eb });
-    const blueDarkMat = new THREE.MeshLambertMaterial({ color: 0x1d4ed8 });
-    const redHairMat = new THREE.MeshLambertMaterial({ color: 0xdc2626 });
-    const skinMat = new THREE.MeshLambertMaterial({ color: 0xffe4d6 });
-    const leatherMat = new THREE.MeshLambertMaterial({ color: 0x6b4423 });
-    const goldMat = new THREE.MeshLambertMaterial({ color: 0xf59e0b });
-    const eyeMat = new THREE.MeshLambertMaterial({ color: 0x0284c7 });
-
-    const pelvis = new THREE.Group();
-    pelvis.position.y = 0.95;
-    root.add(pelvis);
-
-    const torsoGroup = new THREE.Group();
-    const breastplateGeo = new THREE.CylinderGeometry(0.28, 0.22, 0.55, 24);
-    const breastplate = new THREE.Mesh(breastplateGeo, armorMat);
-    breastplate.position.y = 0.32;
-    torsoGroup.add(breastplate);
-
-    const gorgetGeo = new THREE.CylinderGeometry(0.18, 0.24, 0.14, 20);
-    const gorget = new THREE.Mesh(gorgetGeo, armorDarkMat);
-    gorget.position.y = 0.62;
-    torsoGroup.add(gorget);
-
-    const beltGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.1, 24);
-    const belt = new THREE.Mesh(beltGeo, leatherMat);
-    belt.position.y = 0.06;
-    torsoGroup.add(belt);
-
-    const buckleGeo = new THREE.BoxGeometry(0.1, 0.12, 0.12);
-    const buckle = new THREE.Mesh(buckleGeo, goldMat);
-    buckle.position.set(0, 0.06, 0.21);
-    torsoGroup.add(buckle);
-
-    const skirtGroup = new THREE.Group();
-    const skirtGeo = new THREE.CylinderGeometry(0.24, 0.42, 0.55, 24, 1, true);
-    const skirt = new THREE.Mesh(skirtGeo, blueTabardMat);
-    skirt.position.y = -0.22;
-    skirtGroup.add(skirt);
-
-    const flapGeo = new THREE.PlaneGeometry(0.22, 0.52);
-    const flap = new THREE.Mesh(flapGeo, blueDarkMat);
-    flap.position.set(0, -0.22, 0.28);
-    skirtGroup.add(flap);
-
-    torsoGroup.add(skirtGroup);
-    pelvis.add(torsoGroup);
-    animeKnightRef.current.torso = torsoGroup;
-
-    const headGroup = new THREE.Group();
-    headGroup.position.y = 0.76;
-    const headGeo = new THREE.SphereGeometry(0.25, 24, 20);
-    headGeo.scale(1, 1.12, 1);
-    const head = new THREE.Mesh(headGeo, skinMat);
-    headGroup.add(head);
-
-    const eyeGeo = new THREE.PlaneGeometry(0.08, 0.12);
-    const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
-    leftEye.position.set(-0.09, 0.02, 0.24);
-    leftEye.rotation.y = -0.15;
-    const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
-    rightEye.position.set(0.09, 0.02, 0.24);
-    rightEye.rotation.y = 0.15;
-    headGroup.add(leftEye);
-    headGroup.add(rightEye);
-
-    const hairGroup = new THREE.Group();
-    const hairCrownGeo = new THREE.SphereGeometry(0.28, 20, 16);
-    hairCrownGeo.scale(1.05, 1.05, 1.08);
-    const hairCrown = new THREE.Mesh(hairCrownGeo, redHairMat);
-    hairCrown.position.set(0, 0.06, -0.05);
-    hairGroup.add(hairCrown);
-
-    const hairBackGeo = new THREE.CylinderGeometry(0.28, 0.38, 0.85, 16);
-    const hairBack = new THREE.Mesh(hairBackGeo, redHairMat);
-    hairBack.position.set(0, -0.32, -0.18);
-    hairBack.rotation.x = -0.12;
-    hairGroup.add(hairBack);
-
-    const bangGeo = new THREE.ConeGeometry(0.12, 0.32, 12);
-    bangGeo.rotateZ(0.25);
-    const bangLeft = new THREE.Mesh(bangGeo, redHairMat);
-    bangLeft.position.set(-0.1, 0.12, 0.2);
-    const bangRight = new THREE.Mesh(bangGeo, redHairMat);
-    bangRight.position.set(0.12, 0.12, 0.19);
-    bangRight.rotation.z = -0.4;
-    hairGroup.add(bangLeft);
-    hairGroup.add(bangRight);
-
-    headGroup.add(hairGroup);
-    animeKnightRef.current.hair = hairGroup;
-    animeKnightRef.current.head = headGroup;
-    torsoGroup.add(headGroup);
-
-    const leftArmGroup = new THREE.Group();
-    leftArmGroup.position.set(-0.35, 0.52, 0);
-    const pauldronGeo = new THREE.SphereGeometry(0.18, 16, 12, 0, Math.PI);
-    pauldronGeo.rotateZ(Math.PI / 2);
-    const leftPauldron = new THREE.Mesh(pauldronGeo, armorMat);
-    leftPauldron.position.set(-0.06, 0.05, 0);
-    leftArmGroup.add(leftPauldron);
-
-    const armGeo = new THREE.CylinderGeometry(0.08, 0.08, 0.45, 16);
-    const leftArm = new THREE.Mesh(armGeo, armorDarkMat);
-    leftArm.position.y = -0.22;
-    leftArmGroup.add(leftArm);
-
-    const handGeo = new THREE.SphereGeometry(0.09, 14, 12);
-    const leftHand = new THREE.Mesh(handGeo, armorMat);
-    leftHand.position.y = -0.46;
-    leftArmGroup.add(leftHand);
-
-    torsoGroup.add(leftArmGroup);
-    animeKnightRef.current.leftArm = leftArmGroup;
-
-    const rightArmGroup = new THREE.Group();
-    rightArmGroup.position.set(0.35, 0.52, 0);
-    const rightPauldron = new THREE.Mesh(pauldronGeo, armorMat);
-    rightPauldron.position.set(0.06, 0.05, 0);
-    rightPauldron.rotation.y = Math.PI;
-    rightArmGroup.add(rightPauldron);
-
-    const rightArm = new THREE.Mesh(armGeo, armorDarkMat);
-    rightArm.position.y = -0.22;
-    rightArmGroup.add(rightArm);
-
-    const rightHand = new THREE.Mesh(handGeo, armorMat);
-    rightHand.position.y = -0.46;
-    rightArmGroup.add(rightHand);
-
-    torsoGroup.add(rightArmGroup);
-    animeKnightRef.current.rightArm = rightArmGroup;
-
-    const leftLegGroup = new THREE.Group();
-    leftLegGroup.position.set(-0.16, 0, 0);
-    const legGeo = new THREE.CylinderGeometry(0.11, 0.09, 0.55, 16);
-    const leftLeg = new THREE.Mesh(legGeo, armorMat);
-    leftLeg.position.y = -0.28;
-    leftLegGroup.add(leftLeg);
-
-    const bootGeo = new THREE.BoxGeometry(0.14, 0.18, 0.26);
-    const leftBoot = new THREE.Mesh(bootGeo, armorDarkMat);
-    leftBoot.position.set(0, -0.62, 0.05);
-    leftLegGroup.add(leftBoot);
-
-    pelvis.add(leftLegGroup);
-    animeKnightRef.current.leftLeg = leftLegGroup;
-
-    const rightLegGroup = new THREE.Group();
-    rightLegGroup.position.set(0.16, 0, 0);
-    const rightLeg = new THREE.Mesh(legGeo, armorMat);
-    rightLeg.position.y = -0.28;
-    rightLegGroup.add(rightLeg);
-
-    const rightBoot = new THREE.Mesh(bootGeo, armorDarkMat);
-    rightBoot.position.set(0, -0.62, 0.05);
-    rightLegGroup.add(rightBoot);
-
-    pelvis.add(rightLegGroup);
-    animeKnightRef.current.rightLeg = rightLegGroup;
-
-    const shadowGeo = new THREE.CircleGeometry(0.42, 24);
-    const shadowMat = new THREE.MeshBasicMaterial({
-      color: 0x111111,
-      transparent: true,
-      opacity: 0.45,
-      depthWrite: false
-    });
-    const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
-    shadowMesh.rotation.x = -Math.PI / 2;
-    shadowMesh.position.y = 0.01;
-    root.add(shadowMesh);
-
-    return root;
+  // Sound Synthesizer for tactile feedback (silenced to remove retro oscillator beeps)
+  const playTactileSfx = useCallback((_type: 'click' | 'step' | 'hover' | 'success') => {
+    // Silenced: removed retro oscillator beeps during dungeon load/figure placement/UI clicks
   }, []);
 
   // Update Procedural Character Kinematics
@@ -1494,45 +1262,6 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         customModelInnerRef.current.rotation.z = 0;
       }
       return;
-    }
-
-    // Procedural Dummy Animation
-    const limbs = animeKnightRef.current;
-    if (!limbs.leftLeg || !limbs.rightLeg || !limbs.leftArm || !limbs.rightArm || !limbs.torso) return;
-
-    if (moving) {
-      const runSpeed = 13;
-      const legCycle = Math.sin(elapsed * runSpeed);
-      const armCycle = Math.cos(elapsed * runSpeed);
-
-      limbs.leftLeg.rotation.x = legCycle * 0.72;
-      limbs.rightLeg.rotation.x = -legCycle * 0.72;
-      limbs.leftArm.rotation.x = -armCycle * 0.65;
-      limbs.rightArm.rotation.x = armCycle * 0.65;
-
-      limbs.torso.position.y = 0.32 + Math.abs(Math.sin(elapsed * runSpeed * 2)) * 0.06;
-      limbs.torso.rotation.x = 0.14;
-      limbs.torso.rotation.y = legCycle * 0.1;
-
-      if (limbs.hair) {
-        limbs.hair.rotation.x = Math.sin(elapsed * runSpeed * 2) * 0.08 - 0.05;
-      }
-    } else {
-      const idleSpeed = 2.4;
-      const breath = Math.sin(elapsed * idleSpeed);
-
-      limbs.leftLeg.rotation.x = THREE.MathUtils.damp(limbs.leftLeg.rotation.x, 0, 8, delta);
-      limbs.rightLeg.rotation.x = THREE.MathUtils.damp(limbs.rightLeg.rotation.x, 0, 8, delta);
-      limbs.leftArm.rotation.x = THREE.MathUtils.damp(limbs.leftArm.rotation.x, Math.sin(elapsed * idleSpeed) * 0.06, 6, delta);
-      limbs.rightArm.rotation.x = THREE.MathUtils.damp(limbs.rightArm.rotation.x, -Math.sin(elapsed * idleSpeed) * 0.06, 6, delta);
-
-      limbs.torso.position.y = 0.32 + breath * 0.02;
-      limbs.torso.rotation.x = THREE.MathUtils.damp(limbs.torso.rotation.x, 0, 8, delta);
-      limbs.torso.rotation.y = THREE.MathUtils.damp(limbs.torso.rotation.y, Math.sin(elapsed * 1.2) * 0.03, 6, delta);
-
-      if (limbs.hair) {
-        limbs.hair.rotation.x = Math.sin(elapsed * 2.2) * 0.02;
-      }
     }
   }, [modelOffsetY]);
 
@@ -2560,8 +2289,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     }
   }, [mountGLBModel, useRawCharacterScale, setItem, setBaseData, flushProjectSave]);
 
-  // Revert to built-in Anime Knight Dummy
-  const handleResetToDummy = useCallback(async () => {
+  // Remove active test character without spawning any dummy fallback
+  const clearActiveCharacter = useCallback(async () => {
     try {
       await setItem(STORAGE_KEY_CHAR_GLB, null);
     } catch (e) {
@@ -2571,17 +2300,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     if (characterRootRef.current && sceneRef.current) {
       sceneRef.current.remove(characterRootRef.current);
     }
+    characterRootRef.current = null;
 
     animationMixerRef.current = null;
     gltfClipsMapRef.current.clear();
+    activeActionRef.current = null;
     customModelInnerRef.current = null;
+    moveQueueRef.current = [];
+    targetWorldPosRef.current = null;
+    pendingPortalTileRef.current = null;
 
-    const dummy = createAnimeKnightDummy();
-    dummy.position.copy(characterPosRef.current);
-    dummy.rotation.y = currentFacingAngleRef.current;
-    sceneRef.current?.add(dummy);
-    characterRootRef.current = dummy;
-
+    setAnimState('IDLE');
     setCustomModelLoaded(false);
     setCustomModelName('');
     setCustomModelSize(0);
@@ -2595,8 +2324,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     setModelScale(1.0);
     setModelOffsetY(0.0);
     setModelRotationY(0);
-    playTactileSfx('click');
-  }, [createAnimeKnightDummy, playTactileSfx]);
+  }, [setItem, setBaseData, flushProjectSave]);
 
   // Revert Floor: remove base chunk (prefab floor no longer exists)
   const handleResetFloor = useCallback(async () => {
@@ -2853,6 +2581,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
   // Handle Tile Click: wall-aware A* path over the dungeon, seamless mid-walk rerouting & immediate party sync
   const handleTileClick = useCallback((targetCol: number, targetRow: number) => {
+    if (!characterRootRef.current) return;
     // Any new tile walk drops a pending door traversal
     pendingPortalTileRef.current = null;
     const current = currentTileRef.current;
@@ -2917,6 +2646,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Walk to a door with the mouse. Returns true when a path was found; on
   // arrival the paired section is entered (movement engine calls doorArrivalRef)
   const beginDoorWalk = useCallback((door: PlacedChunkInstance): boolean => {
+    if (!characterRootRef.current && !playModeRef.current) {
+      pendingPortalTileRef.current = null;
+      playTactileSfx('click');
+      doorArrivalRef.current(door.id);
+      return true;
+    }
     const tile = doorApproachTile(door);
     const cur = currentTileRef.current;
     const isMoving = !!targetWorldPosRef.current && moveQueueRef.current.length > 0;
@@ -3266,12 +3001,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
 
       if (disposed) return;
-      // Fallback: Mount default Anime Knight Dummy
-      const dummy = createAnimeKnightDummy();
-      dummy.position.set(0, 0.05, 0);
-      dummy.rotation.y = 0;
-      scene.add(dummy);
-      characterRootRef.current = dummy;
+      // Only spawn a fallback stand-in in Play Mode if Slot 0 is a 2D-only character;
+      // in Builder Mode leave the scene empty until the user picks a Test-Gruppe character.
+      if (playModeRef.current) {
+        const fallback = createProceduralHero();
+        fallback.position.set(0, 0.05, 0);
+        fallback.rotation.y = 0;
+        scene.add(fallback);
+        characterRootRef.current = fallback;
+      } else {
+        characterRootRef.current = null;
+      }
     };
 
     // Check IndexedDB for previously stored Floor and Wall GLB
@@ -5108,7 +4848,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       renderer.dispose();
       scene.clear();
     };
-  }, [createAnimeKnightDummy, playTactileSfx, attachBattle, detachBattle]);
+  }, [playTactileSfx, attachBattle, detachBattle]);
 
   // Drag & Drop handlers on viewport
   const handleDragOver = (e: React.DragEvent) => {
@@ -5186,6 +4926,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Builder Test-Gruppe: mount/update marching Party (1–3 active characters + optional Spark)
   const testPartySpark = characters.find(c => isPassivePartyMember(c));
   const testPartyActiveCandidates = characters.filter(c => !isPassivePartyMember(c) && c.alignment !== 'boese');
+  const hadBuilderPartyRef = useRef(false);
 
   useEffect(() => {
     if (playModeRef.current) return;
@@ -5199,7 +4940,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     partyRef.current?.dispose();
     partyRef.current = null;
 
-    if (orderedIds.length === 0) return;
+    if (orderedIds.length === 0) {
+      if (hadBuilderPartyRef.current) {
+        hadBuilderPartyRef.current = false;
+        void clearActiveCharacter();
+      }
+      return;
+    }
+    hadBuilderPartyRef.current = true;
 
     // Load leader (first member) onto the main walking character root if it has a 3D model
     const leaderChar = charactersRef.current.find(c => c.id === orderedIds[0]);
@@ -5236,7 +4984,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     return () => {
       cancelled = true;
     };
-  }, [builderPartyHeroIds, builderIncludeSpark, testPartySpark?.id, loadCharacterFromProject]);
+  }, [builderPartyHeroIds, builderIncludeSpark, testPartySpark?.id, loadCharacterFromProject, clearActiveCharacter]);
 
   const toggleBuilderPartyHero = (charId: string) => {
     setBuilderPartyHeroIds(prev => {
@@ -5377,7 +5125,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         </div>
       )}
 
-      {/* PLAY MODE LOADING SCREEN (hides dummy/placeholders until GLBs + floor are mounted) */}
+      {/* PLAY MODE LOADING SCREEN (hides placeholders until GLBs + floor are mounted) */}
       {playMode && isPlayLoading && (
         <div className="absolute inset-0 z-50 bg-[#0b0d14] flex flex-col items-center justify-center pointer-events-auto">
           <div className="w-12 h-12 border-4 border-emerald-400 border-t-transparent rounded-full animate-spin mb-4" />

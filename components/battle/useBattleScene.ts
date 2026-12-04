@@ -3,7 +3,7 @@
 // DungeonTestView only provides a BattleBridge and forwards input / ticks.
 import * as THREE from 'three';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type { AbilityAnimConfig, BattleClipKey, Character, EnemyTemplate, FormationSlotPos } from '../../types';
+import type { AbilityAnimConfig, AbilityElement, BattleClipKey, Character, EnemyTemplate, FormationSlotPos } from '../../types';
 import { chooseRespawnTile, detectEncounter, hasLineOfSight, selectEnemyGroup, tileDist, type EnemyCandidate, type Encounter, type Tile } from '../../battle/detection';
 import { chunksCanCross, gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
 import {
@@ -16,6 +16,7 @@ import { resolveEnemyStats } from '../../battle/stats';
 import { randomSeed } from '../../battle/rng';
 import { elementColorHex } from '../../battle/abilities';
 import {
+  BATTLE_WEAPON_RE,
   BattleAnimator,
   BattleEventQueue,
   ensureUniqueMaterials,
@@ -23,8 +24,10 @@ import {
   setObjectOpacity,
   setObjectRedEmissive,
 } from '../../battle/animation';
-import type { ActionId, BattleAction, BattleEvent, BattleState, CombatantInit, GridPos, Outcome, Side } from '../../battle/types';
+import type { ActionId, BattleAction, BattleEvent, BattleState, Combatant, CombatantInit, GridPos, Outcome, Side } from '../../battle/types';
 import type { Party } from './figures';
+import { BattleVfxManager } from './battleVfx';
+import { playBattleSfx, preloadBattleSfx, type BattleWeaponStyle } from './battleAudio';
 
 // ---------------------------------------------------------------------------
 // Bridge & UI types
@@ -204,11 +207,13 @@ export class BattleDirector {
   private involvedEnemyOrigins: Array<Tile & { ini: number }> = [];
   private preBattleLeaderTile: Tile | null = null;
   private queue = new BattleEventQueue();
+  private vfx: BattleVfxManager;
   private onResize = () => this.computeAnchors();
 
   constructor(private b: BattleBridge, private pushUi: (ui: BattleUi) => void) {
     this.fx.name = 'BattleFx';
     b.scene.add(this.fx);
+    this.vfx = new BattleVfxManager(this.fx);
     window.addEventListener('resize', this.onResize);
   }
 
@@ -216,6 +221,7 @@ export class BattleDirector {
     this.disposed = true;
     window.removeEventListener('resize', this.onResize);
     this.queue.clear();
+    this.vfx.dispose();
     for (const tw of [...this.tweens]) tw.resolve();
     this.tweens = [];
     for (const f of this.fighters.values()) {
@@ -260,6 +266,7 @@ export class BattleDirector {
         }
       }
     }
+    this.vfx.update(delta);
     if (!this.active) return;
     this.updateGridVisuals();
     const surface = this.surfaceY();
@@ -405,6 +412,7 @@ export class BattleDirector {
     const trigger = pool.find(p => p.id === enc.triggerId);
     if (!party || !trigger) return;
     this.active = true;
+    preloadBattleSfx();
     this.queue.clear();
     this.queue = new BattleEventQueue();
     this.b.leaderStop();
@@ -1067,8 +1075,8 @@ export class BattleDirector {
           const tf = this.fighters.get(ev.targetId);
           if (tf) {
             const label = ev.kind === 'poison' ? `−${ev.amount} Gift` : `−${ev.amount} Brand`;
-            const color = ev.kind === 'poison' ? 0x22c55e : 0xf97316;
-            this.burst(tf.root.position, color, 0.9, 0.4, 1.0);
+            this.vfx.spawnStatusBurst(tf.root.position, this.surfaceY(), ev.kind);
+            playBattleSfx(ev.kind === 'poison' ? 'status_poison' : 'status_burn');
             this.floater(tf, label, 'damage');
             this.hitReaction(tf);
           }
@@ -1201,6 +1209,18 @@ export class BattleDirector {
     }
   }
 
+  private weaponStyleOf(f: Fighter, c: Combatant): BattleWeaponStyle {
+    if (c.stats.attackRange === 'ranged') return 'ranged';
+    let hasWeapon = false;
+    f.root.traverse((obj) => {
+      if (!hasWeapon && obj.visible && obj.name && BATTLE_WEAPON_RE.test(obj.name)) {
+        hasWeapon = true;
+      }
+    });
+    if (hasWeapon) return 'sword';
+    return c.side === 'enemy' ? 'claw' : 'sword';
+  }
+
   private async choreograph(ev: Extract<BattleEvent, { type: 'action' }>, effects: BattleEvent[]) {
     const actor = this.fighters.get(ev.actorId);
     const s = this.state!;
@@ -1211,6 +1231,7 @@ export class BattleDirector {
     }
     const ab = ev.actionId === 'ability' ? abilityOf(actorC) : undefined;
     const anim = actor.anim();
+    const weaponStyle = this.weaponStyleOf(actor, actorC);
 
     // 0. Grid Move / Ally Swap (1 AP)
     if (ev.actionId === 'move') {
@@ -1219,6 +1240,9 @@ export class BattleDirector {
         const destWorld = this.gridWorld(actor.side, moveEv.to);
         actor.home.copy(destWorld);
         const swapped = moveEv.swappedId ? this.fighters.get(moveEv.swappedId) : undefined;
+        this.vfx.spawnMoveDust(actor.root.position, this.surfaceY());
+        if (swapped) this.vfx.spawnMoveDust(swapped.root.position, this.surfaceY());
+        playBattleSfx('move');
         const waits: Promise<void>[] = [this.moveTo(actor, destWorld, 9.5, 0.3)];
         if (swapped) {
           const swapDest = this.gridWorld(swapped.side, moveEv.from);
@@ -1240,10 +1264,11 @@ export class BattleDirector {
       const color = ev.actionId === 'spark_heal' ? 0x4ade80 : isFinisher ? 0xf43f5e : 0xfbbf24;
       if (ev.targetIds[0]) this.faceTarget(actor, ev.targetIds[0]);
       anim.play('cast');
-      this.burst(actor.root.position, color, 1.15, 0.5, 1.35);
+      this.vfx.spawnCastAura(actor.root.position, this.surfaceY(), color, 0.55);
+      playBattleSfx(ev.actionId === 'spark_heal' ? 'cast_start' : 'spark_drain');
       for (const tid of ev.targetIds) {
         const tf = this.fighters.get(tid);
-        if (tf) this.beam(actor.root.position, tf.root.position, color, 0.55);
+        if (tf) this.vfx.spawnEnergyBeam(actor.root.position, tf.root.position, this.surfaceY(), color, 0.52);
       }
       await this.wait(0.28);
       await this.applyEffects(effects, actor);
@@ -1256,7 +1281,8 @@ export class BattleDirector {
     // 1. Block (section 13.3 + 13.5): stay in blocking loop until block ends
     if (ev.actionId === 'block') {
       anim.play('block');
-      this.burst(actor.root.position, 0x38bdf8, 1, 0.45, 1.1);
+      this.vfx.spawnShieldFlash(actor.root.position, this.surfaceY(), actor.root.rotation.y, 0x38bdf8);
+      playBattleSfx('block');
       this.floater(actor, 'Block', 'block');
       await this.wait(0.42);
       await this.applyEffects(effects, actor);
@@ -1272,7 +1298,9 @@ export class BattleDirector {
       const approach = isOffensive
         ? (ab?.approach ?? anim.getAbilityApproach(ev.abilityId))
         : 'ranged';
-      const fxColor = isOffensive ? elementColorHex(ab?.element) : 0x86efac;
+      const element = ab?.element;
+      const fxColor = isOffensive ? elementColorHex(element) : 0x86efac;
+      const isAoe = ev.targetIds.length > 1 || ab?.target === 'all_enemies_front_row' || ab?.target === 'all_enemies';
       const lanes = ev.targetIds.map(id => getCombatant(s, id)?.pos.lane ?? 1);
       const lane = lanes.length === 1 ? lanes[0] : 1;
 
@@ -1284,19 +1312,53 @@ export class BattleDirector {
       } else {
         this.faceEnemy(actor);
       }
-      this.burst(actor.root.position, fxColor, 1.0, 0.5, 1.35);
+      this.vfx.spawnCastAura(actor.root.position, this.surfaceY(), fxColor, 0.62);
+      playBattleSfx('cast_start', { element });
+      if (isOffensive && approach === 'melee') {
+        this.vfx.startWeaponTrail(actor.root, { color: fxColor, duration: 0.5 });
+      }
 
       const onCastImpact = async () => {
         if (isOffensive) {
-          for (const id of ev.targetIds) {
-            const tf = this.fighters.get(id);
-            if (tf) {
-              if (approach === 'ranged') this.beam(actor.root.position, tf.root.position, fxColor, 0.45);
-              this.burst(tf.root.position, fxColor, 1.25, 0.45, 1.1);
+          const targetFighters = ev.targetIds
+            .map(id => this.fighters.get(id))
+            .filter((f): f is Fighter => !!f);
+          if (approach === 'melee') {
+            this.vfx.spawnSlashArc({
+              origin: actor.root.position,
+              surfaceY: this.surfaceY(),
+              rotY: actor.root.rotation.y,
+              color: fxColor,
+              heavy: true,
+              aoe: isAoe,
+            });
+            playBattleSfx('swing_heavy', { weaponStyle });
+          } else {
+            playBattleSfx('ranged_shoot');
+            if (element === 'lightning') {
+              for (const tf of targetFighters) {
+                this.vfx.spawnLightning(actor.root.position, tf.root.position, this.surfaceY(), fxColor);
+              }
+            } else if (targetFighters.length > 0) {
+              await Promise.all(
+                targetFighters.map(tf =>
+                  this.vfx.spawnProjectile(actor.root.position, tf.root.position, this.surfaceY(), {
+                    color: fxColor,
+                    element,
+                    dur: 0.24,
+                  })
+                )
+              );
             }
           }
+          for (const tf of targetFighters) {
+            this.vfx.spawnImpactSparks(tf.root.position, this.surfaceY(), { color: fxColor, heavy: true });
+            this.flash(tf.root.position, fxColor);
+          }
+          playBattleSfx('element_impact', { element });
+          if (isAoe) void this.shakeCamera(0.16, 0.18);
         }
-        await this.applyEffects(effects, actor);
+        await this.applyEffects(effects, actor, { isAbility: true, element, weaponStyle });
       };
 
       const res = await anim.playAbilityOnceAndWait(ev.abilityId, {
@@ -1330,22 +1392,44 @@ export class BattleDirector {
       await this.moveTo(actor, this.edgePoint(actor.side, lane), 10.5, 0.34);
     }
     this.faceTarget(actor, ev.targetIds[0]);
+    if (!isRanged) {
+      this.vfx.startWeaponTrail(actor.root, {
+        color: isHeavy ? 0xfb923c : 0xe0f2fe,
+        duration: isHeavy ? 0.55 : 0.42,
+      });
+    }
 
     const onAttackImpact = async () => {
-      if (isRanged) {
-        for (const id of ev.targetIds) {
-          const tf = this.fighters.get(id);
-          if (tf) this.beam(actor.root.position, tf.root.position, isHeavy ? 0xfb923c : 0x38bdf8, 0.4);
+      const targetFighters = ev.targetIds
+        .map(id => this.fighters.get(id))
+        .filter((f): f is Fighter => !!f);
+      if (!isRanged) {
+        this.vfx.spawnSlashArc({
+          origin: actor.root.position,
+          surfaceY: this.surfaceY(),
+          rotY: actor.root.rotation.y,
+          color: isHeavy ? 0xfb923c : 0xe0f2fe,
+          heavy: isHeavy,
+        });
+        playBattleSfx(isHeavy ? 'swing_heavy' : 'swing', { weaponStyle });
+      } else {
+        playBattleSfx('ranged_shoot');
+        if (targetFighters.length > 0) {
+          await Promise.all(
+            targetFighters.map(tf =>
+              this.vfx.spawnProjectile(actor.root.position, tf.root.position, this.surfaceY(), {
+                color: isHeavy ? 0xfb923c : 0x38bdf8,
+                dur: 0.22,
+                scale: isHeavy ? 1.3 : 1.0,
+              })
+            )
+          );
         }
       }
       if (isHeavy) {
-        for (const id of ev.targetIds) {
-          const tf = this.fighters.get(id);
-          if (tf) this.burst(tf.root.position, 0xfb923c, 1.6, 0.5, 1.2);
-        }
         void this.shakeCamera(0.22, 0.22);
       }
-      await this.applyEffects(effects, actor);
+      await this.applyEffects(effects, actor, { isHeavy, weaponStyle });
     };
 
     const res = isHeavy
@@ -1379,7 +1463,11 @@ export class BattleDirector {
     void ab;
   }
 
-  private async applyEffects(effects: BattleEvent[], actor: Fighter | null) {
+  private async applyEffects(
+    effects: BattleEvent[],
+    actor: Fighter | null,
+    ctx?: { isHeavy?: boolean; isAbility?: boolean; element?: AbilityElement; weaponStyle?: BattleWeaponStyle }
+  ) {
     let reacted = false;
     for (const e of effects) {
       switch (e.type) {
@@ -1388,19 +1476,21 @@ export class BattleDirector {
           const t = this.fighters.get(e.targetId);
           const tc = this.state ? getCombatant(this.state, e.targetId) : undefined;
           if (g) {
-            this.burst(g.root.position, 0x38bdf8, 1.0, 0.45, 1.1);
+            this.vfx.spawnShieldFlash(g.root.position, this.surfaceY(), g.root.rotation.y, 0x38bdf8);
             this.floater(g, `Schildwall → ${tc?.name ?? ''} (${Math.round(e.chance * 100)} %)`, 'block');
           }
           if (t && g) {
-            this.beam(g.root.position, t.root.position, 0x38bdf8, 0.45);
+            this.vfx.spawnEnergyBeam(g.root.position, t.root.position, this.surfaceY(), 0x38bdf8, 0.48);
           }
+          playBattleSfx('shieldwall');
           break;
         }
         case 'intercept': {
           const g = this.fighters.get(e.guardianId);
           if (g) {
             if (e.success) {
-              this.burst(g.root.position, 0x38bdf8, 1.4, 0.5, 1.2);
+              this.vfx.spawnShieldFlash(g.root.position, this.surfaceY(), g.root.rotation.y, 0x38bdf8);
+              playBattleSfx('intercept');
               this.floater(g, 'ABGEFANGEN!', 'block');
             } else {
               this.floater(g, 'ZU SPÄT!', 'info');
@@ -1416,6 +1506,25 @@ export class BattleDirector {
             if (e.blocked) tags.push('Block');
             else if (e.covered) tags.push('Deckung');
             const label = tags.length ? `${e.amount} (${tags.join(' · ')})` : String(e.amount);
+            if (e.blocked) {
+              playBattleSfx('hit_blocked');
+              this.vfx.spawnShieldFlash(t.root.position, this.surfaceY(), t.root.rotation.y, 0x7dd3fc);
+            } else if (e.crit) {
+              playBattleSfx('hit_crit', { weaponStyle: ctx?.weaponStyle });
+            } else if (ctx?.isHeavy) {
+              playBattleSfx('hit_heavy', { weaponStyle: ctx?.weaponStyle });
+            } else if (!ctx?.isAbility) {
+              playBattleSfx('hit_melee', { weaponStyle: ctx?.weaponStyle });
+            }
+            this.vfx.spawnImpactSparks(t.root.position, this.surfaceY(), {
+              color: e.crit ? 0xfde047 : e.blocked ? 0x7dd3fc : ctx?.isHeavy ? 0xfb923c : 0xfff1f2,
+              crit: !!e.crit,
+              heavy: !!ctx?.isHeavy,
+            });
+            if (e.crit) {
+              void this.shakeCamera(0.2, 0.2);
+              this.flash(t.root.position, 0xfde047);
+            }
             this.floater(t, label, 'damage');
             this.hitReaction(t);
             reacted = true;
@@ -1426,13 +1535,22 @@ export class BattleDirector {
           const t = this.fighters.get(e.targetId);
           if (t) {
             this.floater(t, 'GNADENSTOSS', 'coup');
-            this.burst(t.root.position, 0xf43f5e, 1.5, 0.5, 1);
+            this.vfx.spawnImpactSparks(t.root.position, this.surfaceY(), {
+              color: 0xf43f5e,
+              count: 26,
+              heavy: true,
+              crit: true,
+            });
+            this.flash(t.root.position, 0xf43f5e);
+            void this.shakeCamera(0.26, 0.25);
+            playBattleSfx('coup_de_grace');
           }
           break;
         }
         case 'dizzy': {
           const t = this.fighters.get(e.id);
           if (t) {
+            playBattleSfx('dizzy');
             this.floater(t, e.reason === 'hard_hit' ? 'SCHWERER TREFFER! WANKT!' : 'WANKT!', 'coup');
           }
           break;
@@ -1441,7 +1559,8 @@ export class BattleDirector {
           const t = this.fighters.get(e.targetId);
           if (t) {
             this.floater(t, `Spark ✚ +${e.delta}% (${e.recovery}/${e.maxRecovery})`, 'heal');
-            this.burst(t.root.position, 0x4ade80, 1.0, 0.5, 1);
+            this.vfx.spawnHealPillar(t.root.position, this.surfaceY(), 0x4ade80, 0.6);
+            playBattleSfx('heal');
           }
           this.emit({ state: this.state });
           break;
@@ -1450,7 +1569,8 @@ export class BattleDirector {
           const t = this.fighters.get(e.id);
           if (t) {
             this.floater(t, `Steht auf! ${e.hp} LP`, 'heal');
-            this.burst(t.root.position, 0x4ade80, 1.3, 0.6, 1.1);
+            this.vfx.spawnHealPillar(t.root.position, this.surfaceY(), 0xfde047, 0.8);
+            playBattleSfx('revive');
           }
           this.emit({ state: this.state });
           break;
@@ -1459,7 +1579,8 @@ export class BattleDirector {
           const t = this.fighters.get(e.targetId);
           if (t) {
             this.floater(t, `+${e.amount} LP`, 'heal');
-            this.burst(t.root.position, 0x4ade80, 1, 0.5, 1);
+            this.vfx.spawnHealPillar(t.root.position, this.surfaceY(), 0x4ade80, 0.6);
+            playBattleSfx('heal');
           }
           this.emit({ state: this.state });
           break;
@@ -1474,7 +1595,11 @@ export class BattleDirector {
         }
         case 'buff': {
           const t = this.fighters.get(e.targetId);
-          if (t) this.floater(t, `ATK +${e.percent} %`, 'info');
+          if (t) {
+            this.vfx.spawnStatusBurst(t.root.position, this.surfaceY(), 'empower_next');
+            playBattleSfx('buff');
+            this.floater(t, `ATK +${e.percent} %`, 'info');
+          }
           break;
         }
         case 'kraft': {
@@ -1501,6 +1626,10 @@ export class BattleDirector {
               expose: `−${Math.round(e.value * 100)} % DEF`,
               empower_next: `Aufgeladen +${Math.round(e.value * 100)} %`,
             };
+            this.vfx.spawnStatusBurst(t.root.position, this.surfaceY(), e.kind);
+            if (e.kind === 'empower_next') playBattleSfx('buff');
+            else if (e.kind === 'poison') playBattleSfx('status_poison');
+            else if (e.kind === 'burn') playBattleSfx('status_burn');
             this.floater(t, labels[e.kind], e.kind === 'empower_next' ? 'heal' : 'info');
           }
           break;
@@ -1561,6 +1690,7 @@ export class BattleDirector {
       const prev = f.shownStatus;
       f.shownStatus = c.status;
       if (c.status === 'defeated') {
+        playBattleSfx('defeat');
         f.shield.visible = false;
         f.stars.visible = false;
         const baseY = f.baseY;
@@ -1595,30 +1725,6 @@ export class BattleDirector {
   }
 
   // ------------------------------------------------------------- fx
-  private burst(at: THREE.Vector3, color: number, scale: number, dur: number, y = 1) {
-    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false });
-    const m = new THREE.Mesh(new THREE.SphereGeometry(0.4, 16, 12), mat);
-    m.position.set(at.x, this.surfaceY() + y, at.z);
-    this.fx.add(m);
-    void this.tween(dur, k => {
-      m.scale.setScalar(0.4 + k * scale * 1.6);
-      mat.opacity = 0.55 * (1 - k);
-    }).then(() => { this.fx.remove(m); m.geometry.dispose(); mat.dispose(); });
-  }
-
-  private beam(from: THREE.Vector3, to: THREE.Vector3, color: number, dur: number) {
-    const y = this.surfaceY();
-    const geo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(from.x, y + 1.3, from.z),
-      new THREE.Vector3((from.x + to.x) / 2, y + 2.2, (from.z + to.z) / 2),
-      new THREE.Vector3(to.x, y + 1.1, to.z),
-    ]);
-    const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false });
-    const line = new THREE.Line(geo, mat);
-    this.fx.add(line);
-    void this.tween(dur, k => { mat.opacity = 1 - k; }).then(() => { this.fx.remove(line); geo.dispose(); mat.dispose(); });
-  }
-
   private flash(at: THREE.Vector3, color: number) {
     const light = new THREE.PointLight(color, 0, 3.5);
     light.position.set(at.x, this.surfaceY() + 1.2, at.z);
@@ -1655,6 +1761,7 @@ export class BattleDirector {
   }
 
   private cleanupScene() {
+    this.vfx.clear();
     for (const f of this.fighters.values()) {
       f.anim().cancelPending();
       if (!f.persistentAnimator) f.anim().dispose();
@@ -1688,6 +1795,7 @@ export class BattleDirector {
 
   private async finish(outcome: Outcome) {
     this.setInput(false);
+    playBattleSfx(outcome === 'victory' ? 'victory' : 'battle_defeat');
     const s = this.state!;
     const did = this.b.dungeonId();
     const party = this.b.party();

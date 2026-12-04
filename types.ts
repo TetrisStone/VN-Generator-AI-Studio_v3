@@ -550,6 +550,10 @@ export interface DungeonProject {
   requiredCharacterIds?: string[];
   /** Whether the player can pick/reorder companions before entering (default: true) */
   allowPartySelection?: boolean;
+  /** Background music asset ID / URL while exploring this dungeon (looped) */
+  bgmUrl?: string;
+  /** Background music asset ID / URL during battles in this dungeon (looped; falls back to bgmUrl if unset) */
+  battleBgmUrl?: string;
   createdAt: number;
   updatedAt: number;
 }

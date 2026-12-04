@@ -454,27 +454,66 @@ export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, onUpdateEnemi
                 </div>
               </div>
 
-              {selected.model3dSrc ? (
-                <div className="grid grid-cols-3 gap-2.5">
+              <div className="bg-gray-900/60 border border-gray-800 rounded-lg p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold uppercase text-gray-400">
+                    3D-Größe &amp; Ausrichtung im Dungeon
+                  </span>
+                  <span className="text-[11px] font-mono text-orange-300">
+                    {(selected.model3dScale ?? 1).toFixed(2)}×
+                    {((selected.model3dScale ?? 1) !== 1 || (selected.model3dOffsetY ?? 0) !== 0 || (selected.model3dRotationY ?? 0) !== 0) && (
+                      <button
+                        type="button"
+                        onClick={() => updateSelected({ model3dScale: 1, model3dOffsetY: 0, model3dRotationY: 0 })}
+                        className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
                   <div>
-                    <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Skalierung</label>
-                    <input
-                      type="number"
-                      step={0.05}
-                      min={0.1}
-                      max={5}
-                      value={selected.model3dScale ?? 1}
-                      onChange={e => updateSelected({ model3dScale: parseFloat(e.target.value) || 1 })}
-                      className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
-                    />
+                    <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">
+                      Skalierung (1.0 = ~1,85 m)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={3}
+                        step={0.05}
+                        value={Math.max(0.2, Math.min(3, selected.model3dScale ?? 1))}
+                        onChange={e => {
+                          const v = parseFloat(e.target.value);
+                          updateSelected({ model3dScale: Number.isFinite(v) && v > 0 ? v : 1 });
+                        }}
+                        className="w-full accent-orange-500 cursor-pointer"
+                      />
+                      <input
+                        type="number"
+                        step={0.05}
+                        min={0.1}
+                        max={5}
+                        value={selected.model3dScale ?? 1}
+                        onChange={e => {
+                          const v = parseFloat(e.target.value);
+                          updateSelected({ model3dScale: Number.isFinite(v) && v > 0 ? v : 1 });
+                        }}
+                        className="w-16 bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
+                      />
+                    </div>
                   </div>
                   <div>
-                    <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Y-Offset</label>
+                    <label className="text-[10px] font-bold uppercase text-gray-500 block mb-1">Y-Offset (m)</label>
                     <input
                       type="number"
                       step={0.05}
                       value={selected.model3dOffsetY ?? 0}
-                      onChange={e => updateSelected({ model3dOffsetY: parseFloat(e.target.value) || 0 })}
+                      onChange={e => {
+                        const v = parseFloat(e.target.value);
+                        updateSelected({ model3dOffsetY: Number.isFinite(v) ? v : 0 });
+                      }}
                       className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
                     />
                   </div>
@@ -484,16 +523,20 @@ export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, onUpdateEnemi
                       type="number"
                       step={15}
                       value={selected.model3dRotationY ?? 0}
-                      onChange={e => updateSelected({ model3dRotationY: parseFloat(e.target.value) || 0 })}
+                      onChange={e => {
+                        const v = parseFloat(e.target.value);
+                        updateSelected({ model3dRotationY: Number.isFinite(v) ? v : 0 });
+                      }}
                       className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2 py-1 text-xs text-center font-mono text-white"
                     />
                   </div>
                 </div>
-              ) : (
-                <div className="text-xs text-gray-500 bg-gray-900/50 border border-dashed border-gray-800 rounded-lg p-3">
-                  Kein eigenes GLB hinterlegt (im Dungeon kann optional trotzdem ein GLB aus der Dungeon-Figuren-Bibliothek zugewiesen werden).
-                </div>
-              )}
+                {!selected.model3dSrc && (
+                  <div className="text-[11px] text-gray-500 border-t border-gray-800 pt-2">
+                    Kein eigenes GLB hinterlegt – Skalierung, Offset &amp; Rotation gelten auch für zugewiesene Figuren aus der Dungeon-Bibliothek.
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Optional Lore / Notes */}

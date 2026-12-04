@@ -42,6 +42,8 @@ function proceduralHero(color: number): THREE.Group {
   return g;
 }
 
+export const createProceduralHero = (color = 0x3b82f6): THREE.Group => proceduralHero(color);
+
 function sparkOrb(): THREE.Group {
   const g = new THREE.Group();
   const core = new THREE.Mesh(new THREE.SphereGeometry(0.22, 20, 16), new THREE.MeshBasicMaterial({ color: 0xfff3c4 }));
@@ -81,6 +83,10 @@ function buildFigure(
   root.name = `Party_${entry.id}`;
   const inner = new THREE.Group();
   let animator = new BattleAnimator(null, [], { characterName: entry.name });
+  const userScale = character?.model3dScale ?? 1.0;
+  const userOffsetY = character?.model3dOffsetY ?? 0.0;
+  const userRotY = ((character?.model3dRotationY ?? 0) * Math.PI) / 180;
+
   if (glb) {
     const model = cloneSkeleton(glb.scene) as THREE.Group;
     model.traverse((o: any) => {
@@ -97,9 +103,6 @@ function buildFigure(
     model.position.set(-center.x, -box.min.y, -center.z);
 
     const baseScale = size.y > 0.001 ? 1.85 / size.y : 1;
-    const userScale = character?.model3dScale ?? 1.0;
-    const userOffsetY = character?.model3dOffsetY ?? 0.0;
-    const userRotY = ((character?.model3dRotationY ?? 0) * Math.PI) / 180;
 
     const scaler = new THREE.Group();
     scaler.add(model);
@@ -119,13 +122,17 @@ function buildFigure(
       animator.play('idle');
     }
   } else {
-    inner.add(entry.isSpark ? sparkOrb() : proceduralHero(entry.color));
+    const fallback = entry.isSpark ? sparkOrb() : proceduralHero(entry.color);
+    fallback.scale.setScalar(userScale);
+    fallback.position.y += userOffsetY;
+    fallback.rotation.y = userRotY;
+    inner.add(fallback);
   }
   // root.y = floor surface (follows async floor loads), inner/shadow are local
   root.position.y = surfaceY;
   root.add(inner);
   const shadow = new THREE.Mesh(
-    new THREE.CircleGeometry(0.42, 20),
+    new THREE.CircleGeometry(0.42 * Math.max(0.5, Math.min(2.5, userScale)), 20),
     new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: entry.isSpark ? 0.25 : 0.4, depthWrite: false })
   );
   shadow.rotation.x = -Math.PI / 2;
