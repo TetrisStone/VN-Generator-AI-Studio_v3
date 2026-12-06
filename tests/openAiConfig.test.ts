@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_OPENROUTER_MODEL,
   LEGACY_INVALID_OPENROUTER_MODEL,
+  buildOpenAiSamplingOptions,
   callOpenAiChatCompletion,
   isLocalEndpointUrl,
   resolveOpenAiConfig,
@@ -134,5 +135,35 @@ describe('OpenRouter & OpenAI-compatible config', () => {
     expect(resOk.ok).toBe(true);
     expect(resOk.model).toBe('google/gemini-2.5-flash');
     expect(resOk.replyPreview).toBe('OK');
+  });
+
+  it('builds local Qwen 4 / llama.cpp sampling options including reasoning_effort and chat_template_kwargs', () => {
+    const offOpts = buildOpenAiSamplingOptions(
+      {
+        openaiReasoningEffort: 'off',
+        openaiTemperature: 0.7,
+        openaiPresencePenalty: 1.5,
+        openaiMinP: 0.01,
+        openaiMaxTokens: 4096,
+      },
+      { isLocal: true }
+    );
+    expect(offOpts).toEqual({
+      temperature: 0.7,
+      presence_penalty: 1.5,
+      min_p: 0.01,
+      reasoning_effort: 'off',
+      chat_template_kwargs: { enable_thinking: false },
+      max_tokens: 4096,
+    });
+
+    const lowOpts = buildOpenAiSamplingOptions(
+      { openaiReasoningEffort: 'low' },
+      { isLocal: true }
+    );
+    expect(lowOpts.temperature).toBe(1.0);
+    expect(lowOpts.reasoning_effort).toBe('low');
+    expect(lowOpts.chat_template_kwargs).toBeUndefined();
+    expect(lowOpts.max_tokens).toBe(8192);
   });
 });

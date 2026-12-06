@@ -147,7 +147,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                         >
                             <option value="gemini">Gemini</option>
                             <option value="ollama">Local (Ollama)</option>
-                            <option value="openai">OpenAI Compatible (Router)</option>
+                            <option value="openai">OpenAI Compatible (llama.cpp / Strata / Router)</option>
                         </select>
                     </div>
                     {(!props.worldInfo.llmProvider || props.worldInfo.llmProvider === 'gemini') && (
@@ -217,10 +217,11 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-400">
                                     <span>Schnellwahl Base URL:</span>
                                     {[
+                                        { name: 'llama.cpp (Lokal)', url: 'http://127.0.0.1:8080/v1', defaultModel: 'qwen4-35b-a3b' },
+                                        { name: 'LM Studio (Lokal)', url: 'http://localhost:1234/v1', defaultModel: '' },
                                         { name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', defaultModel: DEFAULT_OPENROUTER_MODEL },
                                         { name: 'Requesty', url: 'https://router.requesty.ai/v1', defaultModel: '' },
-                                        { name: 'Groq', url: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
-                                        { name: 'Local (LM Studio / Ollama)', url: 'http://localhost:1234/v1', defaultModel: '' }
+                                        { name: 'Groq', url: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' }
                                     ].map(p => (
                                         <button
                                             key={p.name}
@@ -228,11 +229,12 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                             onClick={() => {
                                                 setOpenAiTestResult(null);
                                                 const currentModel = (props.worldInfo.openaiModel || '').trim();
-                                                const shouldReplaceModel = !currentModel || currentModel === LEGACY_INVALID_OPENROUTER_MODEL;
+                                                const isLocalPreset = isLocalEndpointUrl(p.url);
+                                                const shouldReplaceModel = !currentModel || currentModel === LEGACY_INVALID_OPENROUTER_MODEL || isLocalPreset;
                                                 props.onUpdateWorldInfo({
                                                     ...props.worldInfo,
                                                     openaiBaseUrl: p.url,
-                                                    openaiModel: shouldReplaceModel ? p.defaultModel : currentModel
+                                                    openaiModel: shouldReplaceModel && p.defaultModel ? p.defaultModel : currentModel
                                                 });
                                             }}
                                             className={`px-2 py-0.5 rounded border transition-colors ${
@@ -247,7 +249,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                 </div>
                                 <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-950 p-2.5 rounded border border-gray-800">
                                     <p className="text-[11px] text-gray-400">
-                                        Kompatibel mit OpenRouter, Requesty, Groq, LM Studio oder jedem OpenAI-kompatiblen API-Endpunkt.
+                                        Kompatibel mit lokalem <strong className="text-gray-200">llama-server (llama.cpp)</strong>, Strata/PolyStrata, LM Studio, OpenRouter, Requesty oder Groq.
                                     </p>
                                     <button
                                         type="button"
@@ -259,6 +261,107 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                         {isTestingOpenAi ? 'Teste Verbindung...' : 'Verbindung testen'}
                                     </button>
                                 </div>
+                                {isLocalUrl && (
+                                    <div className="bg-gray-950/70 p-3.5 rounded-lg border border-gray-800 space-y-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="text-xs font-bold text-gray-300 uppercase tracking-wider">
+                                                Lokales Modell / Qwen 4 Parameter
+                                            </span>
+                                            <div className="flex flex-wrap gap-1.5 text-[11px]">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => props.onUpdateWorldInfo({
+                                                        ...props.worldInfo,
+                                                        openaiReasoningEffort: 'off',
+                                                        openaiTemperature: 0.7,
+                                                        openaiPresencePenalty: 1.5,
+                                                        openaiMinP: 0.01,
+                                                        openaiMaxTokens: 4096,
+                                                    })}
+                                                    className="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/60"
+                                                    title="Schneller RPG-Dialog-Modus (Thinking aus, Anti-Loop)"
+                                                >
+                                                    Qwen 4 RP (Schnell)
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => props.onUpdateWorldInfo({
+                                                        ...props.worldInfo,
+                                                        openaiReasoningEffort: 'low',
+                                                        openaiTemperature: 1.0,
+                                                        openaiPresencePenalty: 0.5,
+                                                        openaiMinP: 0.01,
+                                                        openaiMaxTokens: 8192,
+                                                    })}
+                                                    className="px-2 py-0.5 rounded bg-sky-950/70 hover:bg-sky-900 text-sky-300 border border-sky-700/60"
+                                                    title="Kurzes Nachdenken für maximale Figuren-Logik & Kohärenz"
+                                                >
+                                                    Qwen 4 Logik (Low-Think)
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                                            <div>
+                                                <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">Thinking (Reasoning)</label>
+                                                <select
+                                                    className="w-full bg-gray-900 border border-gray-700 rounded p-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                                    value={props.worldInfo.openaiReasoningEffort || 'default'}
+                                                    onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiReasoningEffort: e.target.value as any })}
+                                                >
+                                                    <option value="default">Server-Standard</option>
+                                                    <option value="off">Aus (off · schnell)</option>
+                                                    <option value="low">Niedrig (low · Logik)</option>
+                                                    <option value="high">Hoch (high)</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">
+                                                    Temperatur ({(props.worldInfo.openaiTemperature ?? 0.7).toFixed(2)})
+                                                </label>
+                                                <input
+                                                    type="range"
+                                                    min="0.1"
+                                                    max="1.4"
+                                                    step="0.05"
+                                                    value={props.worldInfo.openaiTemperature ?? 0.7}
+                                                    onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiTemperature: parseFloat(e.target.value) })}
+                                                    className="w-full accent-emerald-500 mt-1.5"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">
+                                                    Presence Penalty ({(props.worldInfo.openaiPresencePenalty ?? 1.5).toFixed(2)})
+                                                </label>
+                                                <input
+                                                    type="range"
+                                                    min="0"
+                                                    max="2.0"
+                                                    step="0.1"
+                                                    value={props.worldInfo.openaiPresencePenalty ?? 1.5}
+                                                    onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiPresencePenalty: parseFloat(e.target.value) })}
+                                                    className="w-full accent-amber-500 mt-1.5"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">Max Tokens</label>
+                                                <select
+                                                    className="w-full bg-gray-900 border border-gray-700 rounded p-1.5 text-white text-xs outline-none focus:border-emerald-500 font-mono"
+                                                    value={props.worldInfo.openaiMaxTokens || 4096}
+                                                    onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiMaxTokens: parseInt(e.target.value, 10) })}
+                                                >
+                                                    <option value={2048}>2048</option>
+                                                    <option value={4096}>4096 (RP)</option>
+                                                    <option value={8192}>8192 (Low-Think)</option>
+                                                    <option value={16384}>16384 (High-Think)</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <p className="text-[10px] text-gray-500">
+                                            Tipp für Qwen 4: Bei <code className="text-gray-300">Presence Penalty = 1.5</code> &amp; <code className="text-gray-300">min_p = 0.01</code> werden Wiederholungsschleifen vermieden. Bei lokalem Server gilt automatisch ein 3-Minuten-Timeout.
+                                        </p>
+                                    </div>
+                                )}
                                 {openAiTestResult && (
                                     <div className={`text-xs p-2.5 rounded border flex items-start gap-2 ${
                                         openAiTestResult.ok

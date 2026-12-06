@@ -104,6 +104,7 @@ function indentBlock(text: string, spaces: number = 4): string {
 
 export const OLLAMA_TIMEOUT_MS = 90_000;
 export const CLOUD_TIMEOUT_MS = 65_000;
+export const LOCAL_OPENAI_TIMEOUT_MS = 180_000;
 
 /**
  * Wraps fetch with an AbortController timeout so local Ollama or remote API
@@ -269,12 +270,25 @@ export async function callOpenAiChatCompletion(
 
   let res = await send(payload);
 
-  // Many OpenRouter models do not support response_format: { type: 'json_object' } and return 400/422.
-  // Retry once without response_format; extractJson() still parses JSON cleanly from plain text.
-  if (!res.ok && (res.status === 400 || res.status === 422) && 'response_format' in payload) {
-    console.warn(`[OpenAI/Router] HTTP ${res.status} with response_format on model "${config.model}". Retrying without response_format...`);
-    const { response_format: _dropped, ...fallbackPayload } = payload;
-    res = await send(fallbackPayload);
+  // Many OpenRouter / OpenAI-compatible servers reject response_format or optional local fields with 400/422.
+  // Retry once without unsupported optional fields; extractJson() still parses JSON cleanly from plain text.
+  if (!res.ok && (res.status === 400 || res.status === 422)) {
+    const hasOptional =
+      'response_format' in payload ||
+      'reasoning_effort' in payload ||
+      'chat_template_kwargs' in payload ||
+      'min_p' in payload;
+    if (hasOptional) {
+      console.warn(`[OpenAI/Router] HTTP ${res.status} with optional fields on model "${config.model}". Retrying with standard payload...`);
+      const {
+        response_format: _droppedFormat,
+        reasoning_effort: _droppedEffort,
+        chat_template_kwargs: _droppedKwargs,
+        min_p: _droppedMinP,
+        ...fallbackPayload
+      } = payload;
+      res = await send(fallbackPayload);
+    }
   }
 
   if (!res.ok) {
@@ -293,6 +307,43 @@ export interface OpenAiConnectionTestResult {
   error?: string;
 }
 
+export function buildOpenAiSamplingOptions(
+  worldInfo: Pick<WorldInfo, 'openaiReasoningEffort' | 'openaiTemperature' | 'openaiPresencePenalty' | 'openaiMinP' | 'openaiMaxTokens'> | undefined,
+  config: Pick<ResolvedOpenAiConfig, 'isLocal'>,
+  defaultMaxTokens: number = 2048
+): Record<string, unknown> {
+  const opts: Record<string, unknown> = {};
+  const effort = worldInfo?.openaiReasoningEffort;
+
+  const defaultTemp =
+    effort === 'off' ? 0.7 : effort === 'low' || effort === 'high' ? 1.0 : 0.8;
+  opts.temperature =
+    typeof worldInfo?.openaiTemperature === 'number' ? worldInfo.openaiTemperature : defaultTemp;
+
+  if (typeof worldInfo?.openaiPresencePenalty === 'number') {
+    opts.presence_penalty = worldInfo.openaiPresencePenalty;
+  }
+  if (config.isLocal && typeof worldInfo?.openaiMinP === 'number') {
+    opts.min_p = worldInfo.openaiMinP;
+  }
+
+  if (effort && effort !== 'default') {
+    opts.reasoning_effort = effort;
+    if (config.isLocal && effort === 'off') {
+      opts.chat_template_kwargs = { enable_thinking: false };
+    }
+  }
+
+  const localAutoMax =
+    effort === 'low' || effort === 'high' ? 8192 : config.isLocal ? 4096 : defaultMaxTokens;
+  opts.max_tokens =
+    typeof worldInfo?.openaiMaxTokens === 'number' && worldInfo.openaiMaxTokens >= 256
+      ? worldInfo.openaiMaxTokens
+      : Math.max(defaultMaxTokens, localAutoMax);
+
+  return opts;
+}
+
 export async function testOpenAiConnection(
   worldInfo?: Pick<WorldInfo, 'openaiBaseUrl' | 'openaiApiKey' | 'openaiModel'>,
   fetchImpl: typeof fetch = fetch
@@ -300,18 +351,24 @@ export async function testOpenAiConnection(
   const startedAt = Date.now();
   try {
     const config = resolveOpenAiConfig(worldInfo);
+    const payload: Record<string, unknown> = {
+      model: config.model,
+      messages: [{ role: 'user', content: 'Reply with OK.' }],
+      max_tokens: config.isLocal ? 64 : 16,
+      temperature: 0,
+    };
+    if (config.isLocal) {
+      payload.reasoning_effort = 'off';
+      payload.chat_template_kwargs = { enable_thinking: false };
+    }
     const data = await callOpenAiChatCompletion(
       config,
-      {
-        model: config.model,
-        messages: [{ role: 'user', content: 'Reply with OK.' }],
-        max_tokens: 16,
-        temperature: 0,
-      },
-      15_000,
+      payload,
+      config.isLocal ? 45_000 : 15_000,
       fetchImpl
     );
-    const content = String(data?.choices?.[0]?.message?.content || '').trim();
+    const msg = data?.choices?.[0]?.message;
+    const content = String(msg?.content || msg?.reasoning_content || '').trim();
     return {
       ok: true,
       model: data?.model || config.model,
@@ -769,6 +826,7 @@ async function callLLM(
         if (isOpenai) {
             const config = resolveOpenAiConfig(worldInfo);
             const promptWithSchema = currentPrompt + '\n\nCRITICAL: You must output strictly valid JSON matching this schema:\n' + JSON.stringify(schema, null, 2);
+            const samplingOpts = buildOpenAiSamplingOptions(worldInfo, config, 2048);
 
             const data = await callOpenAiChatCompletion(
                 config,
@@ -779,10 +837,9 @@ async function callLLM(
                         { role: 'user', content: promptWithSchema }
                     ],
                     response_format: { type: 'json_object' },
-                    temperature: 0.8,
-                    max_tokens: 2048
+                    ...samplingOpts,
                 },
-                CLOUD_TIMEOUT_MS
+                config.isLocal ? LOCAL_OPENAI_TIMEOUT_MS : CLOUD_TIMEOUT_MS
             );
 
             const choice = data.choices?.[0];
@@ -1318,6 +1375,7 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
     const isOpenai = worldInfo?.llmProvider === 'openai';
     if (isOpenai) {
         const config = resolveOpenAiConfig(worldInfo);
+        const samplingOpts = buildOpenAiSamplingOptions(worldInfo, config, 512);
         const data = await callOpenAiChatCompletion(
             config,
             {
@@ -1325,12 +1383,12 @@ Antworte AUSSCHLIESSLICH mit den kommagetrennten Tags, ohne Erklärungen, ohne A
                 messages: [
                     { role: 'user', content: prompt }
                 ],
-                temperature: 0.8,
+                ...samplingOpts,
                 max_tokens: 512
             },
-            CLOUD_TIMEOUT_MS
+            config.isLocal ? LOCAL_OPENAI_TIMEOUT_MS : CLOUD_TIMEOUT_MS
         );
-        return (data.choices?.[0]?.message?.content || "").trim();
+        return (data.choices?.[0]?.message?.content || "").replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     } else if (isOllama) {
         const url = (worldInfo?.ollamaUrl || 'http://localhost:11434').replace(/\/$/, '');
         const model = worldInfo?.llmModel || 'llama3';

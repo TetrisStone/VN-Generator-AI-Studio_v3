@@ -316,6 +316,11 @@ export interface WorldInfo {
   openaiApiKey?: string;
   openaiBaseUrl?: string;
   openaiModel?: string;
+  openaiReasoningEffort?: 'default' | 'off' | 'low' | 'high';
+  openaiTemperature?: number;
+  openaiPresencePenalty?: number;
+  openaiMinP?: number;
+  openaiMaxTokens?: number;
   comfyUrl?: string;
   comfyEnabled?: boolean;
   comfyWorkflow?: string;
