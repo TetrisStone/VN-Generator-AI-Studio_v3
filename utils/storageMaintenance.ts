@@ -19,6 +19,7 @@ import {
 
 const DUNGEON_SANDBOX_KEYS = [
   'dungeon_chunk_library',
+  'dungeon_prop_placements',
   'dungeon_npc_library',
   'dungeon_custom_floor_glb',
   'dungeon_custom_wall_glb',

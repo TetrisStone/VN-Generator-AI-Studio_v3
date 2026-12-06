@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { EditorTab, ProjectMeta, Character, EnemyTemplate, AttackRange, CharacterImportance, CharacterAlignment, PlayerFieldRole, CompanionEffectAction, Scene, WorldMap, WorldInfo, BattleStats, Chapter, SceneEffect, MapSpot, WorldLocation, Faction, RelationshipTrigger, RelationshipThreshold, StoryLogEntry, AssetItem, DungeonProject, DungeonSection, DungeonBaseGLB, DungeonChunkLibraryEntry, DungeonChunkPlacement, DungeonNpcLibraryEntry, DungeonNpcPlacement, DungeonChunkType, DungeonNpcKind } from '../types';
+import { EditorTab, ProjectMeta, Character, EnemyTemplate, AttackRange, CharacterImportance, CharacterAlignment, PlayerFieldRole, CompanionEffectAction, Scene, WorldMap, WorldInfo, BattleStats, Chapter, SceneEffect, MapSpot, WorldLocation, Faction, RelationshipTrigger, RelationshipThreshold, StoryLogEntry, AssetItem, DungeonProject, DungeonSection, DungeonBaseGLB, DungeonChunkLibraryEntry, DungeonChunkPlacement, DungeonPropPlacement, DungeonNpcLibraryEntry, DungeonNpcPlacement, DungeonChunkType, DungeonNpcKind } from '../types';
 import { Button } from './ui/Button';
 import { Sidebar } from './layout/Sidebar';
 import { HomeView, ProjectSummary } from './HomeView';
@@ -30,6 +30,7 @@ import { CharacterModel3dAnimations } from './battle/CharacterModel3dAnimations'
 const DUNGEON_SANDBOX_KEYS = {
   chunkLibrary: 'dungeon_chunk_library',
   placedChunks: 'dungeon_chunk_placements',
+  placedProps: 'dungeon_prop_placements',
   sections: 'dungeon_sections',
   npcLibrary: 'dungeon_npc_library',
   placedNpcs: 'dungeon_npc_placements',
@@ -2775,7 +2776,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
             id: crypto.randomUUID(),
             name: `Dungeon ${list.length + 1}`,
             sections: [{ id: 'root', name: 'Abschnitt 1' }],
-            chunkLibrary: [], placedChunks: [], npcLibrary: [], placedNpcs: [],
+            chunkLibrary: [], placedChunks: [], placedProps: [], npcLibrary: [], placedNpcs: [],
             createdAt: Date.now(), updatedAt: Date.now()
         };
         updateDungeonProjects([...list, project]);
@@ -2786,10 +2787,11 @@ export const Editor: React.FC<EditorProps> = (props) => {
     const importSandboxToDungeon = async () => {
         setIsImportingSandbox(true);
         try {
-            const [storedSections, chunkLibrary, placedChunks, npcLibrary, placedNpcs, baseFloor, baseWall, baseDoor, baseCharacter] = await Promise.all([
+            const [storedSections, chunkLibrary, placedChunks, placedProps, npcLibrary, placedNpcs, baseFloor, baseWall, baseDoor, baseCharacter] = await Promise.all([
                 getItem<Array<{ id: string; name: string }>>(DUNGEON_SANDBOX_KEYS.sections),
                 getItem<DungeonChunkLibraryEntry[]>(DUNGEON_SANDBOX_KEYS.chunkLibrary),
                 getItem<DungeonChunkPlacement[]>(DUNGEON_SANDBOX_KEYS.placedChunks),
+                getItem<DungeonPropPlacement[]>(DUNGEON_SANDBOX_KEYS.placedProps),
                 getItem<DungeonNpcLibraryEntry[]>(DUNGEON_SANDBOX_KEYS.npcLibrary),
                 getItem<DungeonNpcPlacement[]>(DUNGEON_SANDBOX_KEYS.placedNpcs),
                 getItem<DungeonBaseGLB>(DUNGEON_SANDBOX_KEYS.baseFloor),
@@ -2798,7 +2800,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                 getItem<DungeonBaseGLB>(DUNGEON_SANDBOX_KEYS.baseCharacter)
             ]);
 
-            const emptySandbox = !chunkLibrary?.length && !placedChunks?.length && !npcLibrary?.length &&
+            const emptySandbox = !chunkLibrary?.length && !placedChunks?.length && !placedProps?.length && !npcLibrary?.length &&
                 !baseFloor && !baseWall && !baseDoor && !baseCharacter;
             if (emptySandbox) {
                 alert('Die Sandbox ist leer. Lege stattdessen einen neuen Dungeon an.');
@@ -2819,6 +2821,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                 baseCharacter: baseCharacter || null,
                 chunkLibrary: chunkLibrary || [],
                 placedChunks: placedChunks || [],
+                placedProps: placedProps || [],
                 npcLibrary: npcLibrary || [],
                 placedNpcs: placedNpcs || [],
                 createdAt: Date.now(),

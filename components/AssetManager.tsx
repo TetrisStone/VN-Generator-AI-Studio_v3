@@ -9,7 +9,7 @@ import { compressImage } from '../utils/compressImage';
 import { optimizeGlbBlob, formatBytes } from '../utils/optimizeGlb';
 import { generateComfyImageBlob, prepareComfyWorkflow } from '../services/comfyService';
 import { TagSelector } from './TagSelector';
-import { getEffectiveAssignment, PRESET_ARCHETYPES, getArchetypeLabel } from '../utils/assetUtils';
+import { getEffectiveAssignment, PRESET_ARCHETYPES, getArchetypeLabel, inferDungeonAssetType } from '../utils/assetUtils';
 import {
   ImageIcon,
   Plus,
@@ -35,7 +35,9 @@ import {
   BookOpen,
   Box,
   Square,
-  DoorClosed
+  DoorClosed,
+  Home,
+  Package
 } from 'lucide-react';
 
 interface AssetManagerProps {
@@ -266,13 +268,10 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     ])
   );
 
-  // Infer 3D chunk type from filename when uploading a GLB outside an explicit chunk selector
+  // Infer 3D chunk/prop type from filename when uploading a GLB outside an explicit chunk selector
   const inferChunkType = (fileName: string): DungeonChunkType => {
     if (subTab === 'dungeon_3d') return uploadChunkType;
-    const low = fileName.toLowerCase();
-    if (low.includes('wall') || low.includes('wand')) return 'wall';
-    if (low.includes('door') || low.includes('tuer') || low.includes('tür') || low.includes('tor')) return 'door';
-    return 'floor';
+    return inferDungeonAssetType(fileName);
   };
 
   // Handle Manual Upload (Images, Audio, and 3D Dungeon GLB models)
@@ -544,7 +543,9 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
       const matchArch = a.characterMeta?.archetype?.toLowerCase().includes(term);
       const matchSpecies = a.characterMeta?.species?.toLowerCase().includes(term);
       const matchAlign = a.characterMeta?.alignment?.toLowerCase().includes(term);
-      const matchChunk = a.dungeonChunkType?.toLowerCase().includes(term);
+      const matchChunk = a.dungeonChunkType?.toLowerCase().includes(term)
+        || (a.dungeonChunkType === 'building' && ('gebäude gebaeude haus building'.includes(term)))
+        || (a.dungeonChunkType === 'prop' && ('sonstige other prop deko truhe'.includes(term)));
       if (!matchName && !matchTags && !matchArch && !matchSpecies && !matchAlign && !matchChunk) return false;
     }
 
@@ -605,6 +606,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 <option value="floor">Upload als: Boden (8×8m)</option>
                 <option value="wall">Upload als: Wand (8m)</option>
                 <option value="door">Upload als: Tür</option>
+                <option value="building">Upload als: Gebäude (Buildings)</option>
+                <option value="prop">Upload als: Sonstige Assets</option>
               </select>
             )}
             <Button
@@ -695,19 +698,40 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
             <option value="assigned">Zugewiesen</option>
           </select>
 
-          {/* 3D Dungeon Chunk Type Filter */}
-          {subTab === 'dungeon_3d' && (
-            <select
-              value={dungeonChunkFilter}
-              onChange={e => setDungeonChunkFilter(e.target.value as 'all' | DungeonChunkType)}
-              className="bg-gray-950 border border-gray-800 rounded px-2.5 py-1 text-gray-300 text-xs focus:border-emerald-500 outline-none"
-            >
-              <option value="all">3D-Typ: Alle</option>
-              <option value="floor">Boden (8×8m)</option>
-              <option value="wall">Wand (8m)</option>
-              <option value="door">Tür</option>
-            </select>
-          )}
+          {/* 3D Dungeon Sub-Category Quick Pills */}
+          {subTab === 'dungeon_3d' && (() => {
+            const d3Assets = assets.filter(a => a.category === 'dungeon_3d');
+            const countOf = (ct: DungeonChunkType) => d3Assets.filter(a => (a.dungeonChunkType || 'floor') === ct).length;
+            const pills: Array<{ id: 'all' | DungeonChunkType; label: string; count: number; activeCls: string }> = [
+              { id: 'all', label: 'Alle 3D', count: d3Assets.length, activeCls: 'bg-gray-800 border-gray-500 text-white' },
+              { id: 'floor', label: 'Boden', count: countOf('floor'), activeCls: 'bg-emerald-950/90 border-emerald-500 text-emerald-200' },
+              { id: 'wall', label: 'Wand', count: countOf('wall'), activeCls: 'bg-amber-950/90 border-amber-500 text-amber-200' },
+              { id: 'door', label: 'Tür', count: countOf('door'), activeCls: 'bg-purple-950/90 border-purple-500 text-purple-200' },
+              { id: 'building', label: 'Gebäude (Buildings)', count: countOf('building'), activeCls: 'bg-sky-950/90 border-sky-500 text-sky-200' },
+              { id: 'prop', label: 'Sonstige Assets', count: countOf('prop'), activeCls: 'bg-teal-950/90 border-teal-500 text-teal-200' },
+            ];
+            return (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {pills.map(p => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setDungeonChunkFilter(p.id);
+                      if (p.id !== 'all') setUploadChunkType(p.id);
+                    }}
+                    className={`px-2.5 py-1 rounded-md border text-xs font-semibold transition-colors ${
+                      dungeonChunkFilter === p.id
+                        ? p.activeCls
+                        : 'bg-gray-950 border-gray-800 text-gray-400 hover:text-white hover:border-gray-700'
+                    }`}
+                  >
+                    {p.label} ({p.count})
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
 
           {/* Character specific filters */}
           {(subTab === 'all' || subTab === 'characters') && (
@@ -807,7 +831,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
             title={subTab === 'dungeon_3d' ? 'Noch keine 3D-Dungeon-Teile' : 'Keine Assets in dieser Ansicht'}
             text={
               subTab === 'dungeon_3d'
-                ? 'Lade hier deine Boden- (8×8m), Wand- (8m) und Tür-GLBs hoch. Sie stehen danach automatisch in allen Dungeons in den Auswahllisten zur Verfügung.'
+                ? 'Lade hier deine Boden- (8×8m), Wand- (8m), Tür-, Gebäude- (Buildings) und Sonstige 3D-Assets (.glb) hoch. Sie stehen danach automatisch in allen Dungeons im Bau-Menü zur Verfügung.'
                 : 'Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann.'
             }
             action={
@@ -840,11 +864,23 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                         ? 'bg-gradient-to-br from-emerald-950/60 to-gray-950 text-emerald-300'
                         : chunkType === 'wall'
                         ? 'bg-gradient-to-br from-amber-950/60 to-gray-950 text-amber-300'
-                        : 'bg-gradient-to-br from-purple-950/60 to-gray-950 text-purple-300'
+                        : chunkType === 'door'
+                        ? 'bg-gradient-to-br from-purple-950/60 to-gray-950 text-purple-300'
+                        : chunkType === 'building'
+                        ? 'bg-gradient-to-br from-sky-950/60 to-gray-950 text-sky-300'
+                        : 'bg-gradient-to-br from-teal-950/60 to-gray-950 text-teal-300'
                     }`}>
-                      {chunkType === 'floor' ? <Square size={30} /> : chunkType === 'wall' ? <Box size={30} /> : <DoorClosed size={30} />}
+                      {chunkType === 'floor' ? <Square size={30} />
+                        : chunkType === 'wall' ? <Box size={30} />
+                        : chunkType === 'door' ? <DoorClosed size={30} />
+                        : chunkType === 'building' ? <Home size={30} />
+                        : <Package size={30} />}
                       <span className="text-[10px] font-mono uppercase tracking-wider opacity-85">
-                        GLB · {chunkType === 'floor' ? 'Boden 8×8m' : chunkType === 'wall' ? 'Wand 8m' : 'Tür'}
+                        GLB · {chunkType === 'floor' ? 'Boden 8×8m'
+                          : chunkType === 'wall' ? 'Wand 8m'
+                          : chunkType === 'door' ? 'Tür'
+                          : chunkType === 'building' ? 'Gebäude'
+                          : 'Sonstiges Asset'}
                       </span>
                       {typeof asset.fileSize === 'number' && asset.fileSize > 0 && (
                         <span className="text-[10px] font-mono text-gray-400">{formatBytes(asset.fileSize)}</span>
@@ -894,25 +930,33 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       {asset.name}
                     </h4>
 
-                    {/* 3D Chunk Type Quick Switcher */}
+                    {/* 3D Chunk / Prop Type Quick Switcher */}
                     {isModel3d && (
-                      <div className="flex items-center gap-1 mt-2">
-                        {(['floor', 'wall', 'door'] as DungeonChunkType[]).map(ct => (
+                      <div className="flex flex-wrap items-center gap-1 mt-2">
+                        {(['floor', 'wall', 'door', 'building', 'prop'] as DungeonChunkType[]).map(ct => (
                           <button
                             key={ct}
                             type="button"
                             onClick={() => updateDungeonChunkType(asset.id, ct)}
-                            className={`flex-1 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                            className={`flex-1 min-w-[30%] py-0.5 px-1 rounded text-[10px] font-semibold border transition-colors ${
                               chunkType === ct
                                 ? ct === 'floor'
                                   ? 'bg-emerald-900/70 border-emerald-500 text-emerald-200'
                                   : ct === 'wall'
                                   ? 'bg-amber-900/70 border-amber-500 text-amber-200'
-                                  : 'bg-purple-900/70 border-purple-500 text-purple-200'
+                                  : ct === 'door'
+                                  ? 'bg-purple-900/70 border-purple-500 text-purple-200'
+                                  : ct === 'building'
+                                  ? 'bg-sky-900/70 border-sky-500 text-sky-200'
+                                  : 'bg-teal-900/70 border-teal-500 text-teal-200'
                                 : 'bg-gray-950 border-gray-800 text-gray-500 hover:text-gray-300'
                             }`}
                           >
-                            {ct === 'floor' ? 'Boden' : ct === 'wall' ? 'Wand' : 'Tür'}
+                            {ct === 'floor' ? 'Boden'
+                              : ct === 'wall' ? 'Wand'
+                              : ct === 'door' ? 'Tür'
+                              : ct === 'building' ? 'Gebäude'
+                              : 'Sonstige'}
                           </button>
                         ))}
                       </div>
@@ -1066,6 +1110,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                     <option value="floor">Boden (8×8m)</option>
                     <option value="wall">Wand (8m)</option>
                     <option value="door">Tür</option>
+                    <option value="building">Gebäude (Buildings)</option>
+                    <option value="prop">Sonstige Assets (Props)</option>
                   </select>
                 </div>
               )}

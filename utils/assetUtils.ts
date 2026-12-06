@@ -1,4 +1,18 @@
-import { AssetItem, Scene, WorldMap, Character, DungeonProject } from '../types';
+import { AssetItem, Scene, WorldMap, Character, DungeonProject, DungeonChunkType } from '../types';
+
+/** Infer the 3D dungeon asset role from a filename (floor, wall, door, building, prop). */
+export function inferDungeonAssetType(fileName: string): DungeonChunkType {
+  const low = fileName.toLowerCase();
+  if (/(wall|wand|mauer)/.test(low)) return 'wall';
+  if (/(door|tuer|tür|gate|portal|\btor\b)/.test(low)) return 'door';
+  if (/(house|haus|cottage|hut|hütte|huette|building|gebäude|gebaeude|tower|turm|tavern|taverne|inn|gasthaus|castle|burg|shop|laden|temple|tempel|barn|scheune|mill|mühle|muehle|church|kirche|fort|ruin|ruine|shack|cabin|villa|palace|palast)/.test(low)) {
+    return 'building';
+  }
+  if (/(chest|truhe|crate|kiste|barrel|fass|table|tisch|chair|stuhl|bed|bett|lamp|lampe|lantern|laterne|torch|fackel|tree|baum|rock|felsen|stone|stein|bush|busch|statue|pillar|säule|saeule|prop|deco|deko|altar|well|brunnen|sign|schild|wagon|wagen|tent|zelt|campfire|feuer|bench|bank|shelf|regal|pot|topf|vase|bridge|brücke|bruecke|fountain|crate|sack|book|buch)/.test(low)) {
+    return 'prop';
+  }
+  return 'floor';
+}
 
 export const PRESET_ARCHETYPES = [
   { id: 'buerger', label: 'Bürger' },
@@ -41,7 +55,8 @@ export function getEffectiveAssignment(
       d.baseWall?.assetId === fileUrl ||
       d.baseDoor?.assetId === fileUrl ||
       (d.chunkLibrary || []).some(c => c.assetId === fileUrl || c.id === id) ||
-      (d.placedChunks || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`)
+      (d.placedChunks || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`) ||
+      (d.placedProps || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`)
     );
     if (matchedDungeon) {
       return {

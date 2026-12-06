@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBlockedEdges,
   canStepBetween,
+  computePropBlockedTiles,
   edgeKey,
   findDungeonPath,
   tileKey,
 } from '../utils/dungeonPathfinding';
+import { getEffectiveAssignment, inferDungeonAssetType } from '../utils/assetUtils';
 
 function makeFloorGrid(cells: Array<[number, number]>): Set<string> {
   const keys = new Set<string>();
@@ -90,5 +92,90 @@ describe('Dungeon wall-aware pathfinding', () => {
     expect(path.length).toBeGreaterThan(2);
     expect(path).not.toContainEqual({ col: 1, row: 0 });
     expect(path[path.length - 1]).toEqual({ col: 2, row: 0 });
+  });
+});
+
+describe('Free-placed 3D buildings & props collision and classification', () => {
+  it('blocks overlapped tiles for a centered cottage while keeping outer walkway tiles walkable', () => {
+    const walkable = makeFloorGrid([[0, 0]]);
+    // Cottage ~4.15m x 4.17m centered on (0,0) -> halfX=2.08, halfZ=2.08
+    const blocked = computePropBlockedTiles(
+      [{ worldX: 0, worldZ: 0, halfX: 2.08, halfZ: 2.08, rotationY: 0, blocksMovement: true }],
+      walkable
+    );
+    expect(blocked.has(tileKey(0, 0))).toBe(true);
+    expect(blocked.has(tileKey(1, 0))).toBe(false);
+    expect(blocked.has(tileKey(-1, 0))).toBe(false);
+    expect(blocked.has(tileKey(0, 1))).toBe(false);
+    expect(blocked.has(tileKey(0, -1))).toBe(false);
+
+    // Path routes cleanly around the cottage from (-1, 0) to (1, 0)
+    const path = findDungeonPath({ col: -1, row: 0 }, { col: 1, row: 0 }, walkable, new Set(), { occupied: blocked });
+    expect(path.length).toBeGreaterThan(2);
+    expect(path).not.toContainEqual({ col: 0, row: 0 });
+    expect(path[path.length - 1]).toEqual({ col: 1, row: 0 });
+  });
+
+  it('respects rotated OBB footprints and non-blocking props', () => {
+    const walkable = makeFloorGrid([[0, 0], [1, 0]]);
+    const tileSize = 8.0 / 3;
+    // Long rectangular obstacle oriented along Z after 90° rotation
+    const blocked = computePropBlockedTiles(
+      [
+        { worldX: tileSize, worldZ: 0, halfX: 2.8, halfZ: 0.4, rotationY: 90, blocksMovement: true },
+        { worldX: 0, worldZ: 0, halfX: 1.5, halfZ: 1.5, rotationY: 0, blocksMovement: false },
+      ],
+      walkable,
+      tileSize
+    );
+    expect(blocked.has(tileKey(1, 0))).toBe(true);
+    expect(blocked.has(tileKey(1, 1))).toBe(true);
+    expect(blocked.has(tileKey(1, -1))).toBe(true);
+    // Should not spill into (0, 0) or (2, 0) since narrow dimension is along X after 90° rotation
+    expect(blocked.has(tileKey(0, 0))).toBe(false);
+    expect(blocked.has(tileKey(2, 0))).toBe(false);
+  });
+
+  it('classifies building and prop GLB filenames accurately and detects dungeon prop assignments', () => {
+    expect(inferDungeonAssetType('medieval cottage 3d model.glb')).toBe('building');
+    expect(inferDungeonAssetType('treasure chest 3d model.glb')).toBe('prop');
+    expect(inferDungeonAssetType('stone_wall_8m.glb')).toBe('wall');
+    expect(inferDungeonAssetType('wooden_door.glb')).toBe('door');
+    expect(inferDungeonAssetType('dungeon_floor_8x8.glb')).toBe('floor');
+
+    const asset = {
+      id: 'model3d_cottage',
+      name: 'medieval cottage 3d model',
+      category: 'dungeon_3d' as const,
+      fileUrl: 'model3d_cottage',
+      assetType: 'model' as const,
+      dungeonChunkType: 'building' as const,
+      createdAt: 1,
+    };
+    const dungeon = {
+      id: 'd1',
+      name: 'Dorfplatz',
+      sections: [{ id: 'root', name: 'Abschnitt 1' }],
+      chunkLibrary: [],
+      placedChunks: [],
+      placedProps: [{
+        id: 'ppl_1',
+        kind: 'building' as const,
+        libraryId: 'model3d_cottage',
+        worldX: 0,
+        worldZ: 0,
+        rotationY: 0,
+      }],
+      npcLibrary: [],
+      placedNpcs: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const assigned = getEffectiveAssignment(asset, [], [], [], [], [dungeon]);
+    expect(assigned).toEqual({
+      type: 'dungeon_chunk',
+      targetId: 'd1',
+      targetName: 'Dorfplatz',
+    });
   });
 });

@@ -5,9 +5,10 @@ import {
   ArrowLeft, RotateCcw, Upload, Compass, Shield, User, 
   ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
-  Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus
+  Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus,
+  Home, Package, Copy, Magnet
 } from 'lucide-react';
-import { AbilityAnimConfig, AssetItem, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB } from '../types';
+import { AbilityAnimConfig, AssetItem, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB, DungeonChunkType, DungeonPropKind, DungeonPropPlacement, DungeonStructuralChunkType } from '../types';
 import { isPassivePartyMember } from '../utils/companions';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
 import { Party, createProceduralHero } from './battle/figures';
@@ -24,7 +25,8 @@ import { DungeonBuilderSidebar } from './DungeonBuilderSidebar';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
-import { buildBlockedEdges, canStepBetween, findDungeonPath } from '../utils/dungeonPathfinding';
+import { buildBlockedEdges, canStepBetween, computePropBlockedTiles, findDungeonPath, type PropFootprintObstacle } from '../utils/dungeonPathfinding';
+import { inferDungeonAssetType } from '../utils/assetUtils';
 
 interface DungeonTestViewProps {
   onExit: () => void;
@@ -110,7 +112,16 @@ interface StoredEnvironmentGLBConfig {
 // CHUNK LIBRARY & MULTI-PLACEMENT (Grid-Snapping Editor)
 // =========================================================================
 
-type ChunkType = 'floor' | 'wall' | 'door';
+type StructuralChunkType = DungeonStructuralChunkType;
+type ChunkType = DungeonChunkType;
+
+const isPropKind = (t: string): t is DungeonPropKind => t === 'building' || t === 'prop';
+
+/** Target normalized max dimension (meters) at scale=1.0 for freely placed 3D props/buildings */
+const PROP_DEFAULT_TARGET_SIZE: Record<DungeonPropKind, number> = {
+  building: 4.6,
+  prop: 1.2,
+};
 
 // One uploaded GLB file, reusable for arbitrarily many placements
 interface ChunkLibraryEntry {
@@ -125,7 +136,7 @@ interface ChunkLibraryEntry {
 // One placed copy in the chunk grid (1 chunk = 1 cell of 8m x 8m)
 interface PlacedChunkInstance {
   id: string;
-  type: ChunkType;
+  type: StructuralChunkType;
   libraryId: string;
   cellX: number; // Chunk-grid cell, base chunk = (0, 0)
   cellZ: number;
@@ -134,6 +145,8 @@ interface PlacedChunkInstance {
   portalId?: string; // id of the paired door instance (section transition)
   pairColorIndex?: number; // shared color of the door pair in link mode
 }
+
+type PlacedPropInstance = DungeonPropPlacement;
 
 interface SectionInfo {
   id: string;
@@ -145,8 +158,12 @@ interface PlacementSession {
   libId: string;
   fileName: string;
   rotationY: number;
+  /** Scale multiplier for freely placed buildings/props */
+  scale?: number;
   /** Set while an existing placed instance is being moved (id of that instance) */
   moveInstanceId?: string;
+  /** Set while an existing placed building/prop is being moved (id of that instance) */
+  movePropId?: string;
   /** Set while an existing placed character is being moved (id of that instance) */
   moveNpcId?: string;
 }
@@ -197,6 +214,7 @@ interface PlacedNpcInstance {
 
 const CHUNK_LIBRARY_KEY = 'dungeon_chunk_library';
 const CHUNK_PLACEMENTS_KEY = 'dungeon_chunk_placements';
+const PROP_PLACEMENTS_KEY = 'dungeon_prop_placements';
 const CHUNK_SECTIONS_KEY = 'dungeon_sections';
 const NPC_LIBRARY_KEY = 'dungeon_npc_library';
 const NPC_PLACEMENTS_KEY = 'dungeon_npc_placements';
@@ -206,8 +224,8 @@ function makePlacementId(prefix: string): string {
 }
 
 // Ids for placing chunk copies (used by the pointerdown handler)
-// — shared helper so both chunk and npc placements use the same format
-const PLACEMENT_ID_PREFIX = { chunk: 'plt', npc: 'npl' } as const;
+// — shared helper so chunk, prop and npc placements use the same format
+const PLACEMENT_ID_PREFIX = { chunk: 'plt', prop: 'ppl', npc: 'npl' } as const;
 
 // Rotation -> which cell edge the door mesh sits on (left = north at 0,
 // upper = east at -90/270) and its interior approach tile offsets
@@ -634,6 +652,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const floorFileInputRef = useRef<HTMLInputElement>(null);
   const wallFileInputRef = useRef<HTMLInputElement>(null);
   const doorFileInputRef = useRef<HTMLInputElement>(null);
+  const buildingFileInputRef = useRef<HTMLInputElement>(null);
+  const propFileInputRef = useRef<HTMLInputElement>(null);
 
   // ---- Phase 2: project binding ----------------------------------------
   // The bound DungeonProject is the data source in project mode; the raw
@@ -812,41 +832,83 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Set once initEnvironment finished restoring (guards the save-back effect)
   const restoredInitRef = useRef<boolean>(false);
 
-  // Phase 3: pick the interactable figure — nearest placed figure (same
-  // section) within ~1.5 sub-tiles with unobstructed line of sight
+  // Phase 3: pick the interactable figure or interactive prop/building — nearest in
+  // active section within ~1.5 sub-tiles (for NPCs) or ~2.5m of surface (for buildings/props with a scene)
   const updateInteractable = useCallback(() => {
     if (!playModeRef.current) return;
     const cur = currentTileRef.current;
     const sect = activeSectionRef.current;
     const walkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
     const blocked = blockedEdgesRef.current;
-    let best: PlacedNpcInstance | null = null;
-    let bestD = Infinity;
+    let bestNpc: PlacedNpcInstance | null = null;
+    let bestNpcD = Infinity;
     for (const n of placedNpcsRef.current) {
       if ((n.sectionId ?? 'root') !== sect) continue;
       if (isEnemyGone(n) || battleRef.current?.active) continue;
       const d = Math.hypot(n.col - cur.col, n.row - cur.row);
-      if (d <= 1.5 && d < bestD && hasLineOfSight(cur, { col: n.col, row: n.row }, walkable, blocked)) {
-        bestD = d;
-        best = n;
+      if (d <= 1.5 && d < bestNpcD && hasLineOfSight(cur, { col: n.col, row: n.row }, walkable, blocked)) {
+        bestNpcD = d;
+        bestNpc = n;
       }
     }
-    if (!best) {
-      if (interactTargetRef.current) {
-        interactTargetRef.current = null;
-        setInteractTargetLabel(null);
+
+    let bestProp: PlacedPropInstance | null = null;
+    let bestPropTileDist = Infinity;
+    if (!battleRef.current?.active) {
+      const px = cur.col * BLENDER_TILE_SIZE;
+      const pz = cur.row * BLENDER_TILE_SIZE;
+      const propsGroup = placedPropsGroupRef.current;
+      for (const p of placedPropsRef.current) {
+        if ((p.sectionId ?? 'root') !== sect) continue;
+        if (!p.sceneId) continue;
+        const holder = propsGroup?.children.find(c => c.userData?.propId === p.id);
+        const scale = p.scale ?? 1.0;
+        const halfX = (holder?.userData?.baseHalfX ?? (p.kind === 'building' ? 2.0 : 0.55)) * scale;
+        const halfZ = (holder?.userData?.baseHalfZ ?? (p.kind === 'building' ? 2.0 : 0.55)) * scale;
+        const rad = -(p.rotationY * Math.PI) / 180;
+        const dx = px - p.worldX;
+        const dz = pz - p.worldZ;
+        const localX = dx * Math.cos(rad) + dz * Math.sin(rad);
+        const localZ = -dx * Math.sin(rad) + dz * Math.cos(rad);
+        const cx = Math.max(-halfX, Math.min(halfX, localX));
+        const cz = Math.max(-halfZ, Math.min(halfZ, localZ));
+        const surfDistMeters = Math.hypot(localX - cx, localZ - cz);
+        const surfDistTiles = surfDistMeters / BLENDER_TILE_SIZE;
+        if (surfDistTiles <= 1.15 && surfDistTiles < bestPropTileDist) {
+          bestPropTileDist = surfDistTiles;
+          bestProp = p;
+        }
       }
+    }
+
+    if (bestNpc && bestNpcD <= bestPropTileDist) {
+      if (interactTargetRef.current?.id === bestNpc.id) return;
+      interactTargetRef.current = { id: bestNpc.id, kind: bestNpc.kind, sceneId: bestNpc.sceneId };
+      const name =
+        (bestNpc.enemyTemplateId ? enemiesRef.current.find(e => e.id === bestNpc.enemyTemplateId)?.name : undefined)
+        ?? charactersRef.current.find(c => c.id === bestNpc.characterId)?.name
+        ?? npcLibraryRef.current.find(e => e.id === bestNpc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
+        ?? 'Figur';
+      setInteractTargetLabel({ id: bestNpc.id, kind: bestNpc.kind, name });
       return;
     }
-    if (interactTargetRef.current?.id === best.id) return;
-    interactTargetRef.current = best;
-    const name =
-      (best.enemyTemplateId ? enemiesRef.current.find(e => e.id === best.enemyTemplateId)?.name : undefined)
-      ?? charactersRef.current.find(c => c.id === best.characterId)?.name
-      ?? npcLibraryRef.current.find(e => e.id === best.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
-      ?? 'Figur';
-    setInteractTargetLabel({ id: best.id, kind: best.kind, name });
-  }, []);
+
+    if (bestProp) {
+      if (interactTargetRef.current?.id === bestProp.id) return;
+      interactTargetRef.current = { id: bestProp.id, kind: bestProp.kind, sceneId: bestProp.sceneId };
+      const entry = findChunkEntry(bestProp.libraryId);
+      const name = bestProp.label?.trim()
+        || entry?.fileName?.replace(/\.(glb|gltf)$/i, '')
+        || (bestProp.kind === 'building' ? 'Gebäude' : 'Objekt');
+      setInteractTargetLabel({ id: bestProp.id, kind: bestProp.kind, name });
+      return;
+    }
+
+    if (interactTargetRef.current) {
+      interactTargetRef.current = null;
+      setInteractTargetLabel(null);
+    }
+  }, [findChunkEntry]);
 
   useEffect(() => {
     updateInteractableRef.current = updateInteractable;
@@ -877,7 +939,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   }, []);
 
   // Active Asset Tab (still used for drag-and-drop fallback)
-  const [activeTab, setActiveTab] = useState<'character' | 'floor' | 'wall' | 'door'>('floor');
+  const [activeTab, setActiveTab] = useState<'character' | 'floor' | 'wall' | 'door' | 'building' | 'prop'>('floor');
 
   // Builder Test-Gruppe: 1–3 active characters + optional Spark walking together in builder mode
   const [builderPartyHeroIds, setBuilderPartyHeroIds] = useState<string[]>([]);
@@ -958,8 +1020,30 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const chunkLibraryRef = useRef<ChunkLibraryEntry[]>([]);
   const [placedChunks, setPlacedChunks] = useState<PlacedChunkInstance[]>([]);
   const placedChunksRef = useRef<PlacedChunkInstance[]>([]);
+  // ---- Freely placed buildings & props ----
+  const [placedProps, setPlacedProps] = useState<PlacedPropInstance[]>([]);
+  const placedPropsRef = useRef<PlacedPropInstance[]>([]);
+  const placedPropsGroupRef = useRef<THREE.Group | null>(null);
+  const [selectedPropId, setSelectedPropId] = useState<string | null>(null);
+  const [propGridSnap, setPropGridSnap] = useState<boolean>(false);
+  const propGridSnapRef = useRef<boolean>(false);
+  useEffect(() => {
+    propGridSnapRef.current = propGridSnap;
+  }, [propGridSnap]);
   const [placementMode, setPlacementMode] = useState<PlacementSession | null>(null);
-  const placementSceneRef = useRef<{ type: PlacementType; libId: string; gltfScene: THREE.Group; animations?: THREE.AnimationClip[]; characterId?: string; enemyTemplateId?: string; moveNpcId?: string } | null>(null);
+  const placementSceneRef = useRef<{
+    type: PlacementType;
+    libId: string;
+    gltfScene: THREE.Group;
+    animations?: THREE.AnimationClip[];
+    characterId?: string;
+    enemyTemplateId?: string;
+    moveNpcId?: string;
+    movePropId?: string;
+    propNormScale?: number;
+    propBaseHalfX?: number;
+    propBaseHalfZ?: number;
+  } | null>(null);
   const [showBalanceOverlay, setShowBalanceOverlay] = useState<boolean>(false);
   const showBalanceOverlayRef = useRef<boolean>(false);
   const balanceOverlayGroupRef = useRef<THREE.Group | null>(null);
@@ -970,6 +1054,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   }, [showBalanceOverlay]);
   const placementRequestSeqRef = useRef<number>(0);
   const ghostRotationRef = useRef<number>(0);
+  const ghostScaleRef = useRef<number>(1.0);
+  const ghostOffsetYRef = useRef<number>(0.0);
 
   // ---- NPC & enemy figures ----
   const [npcLibrary, setNpcLibrary] = useState<NpcLibraryEntry[]>([]);
@@ -1020,13 +1106,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   useEffect(() => {
     onSceneStartRef.current = onSceneStart ?? null;
   });
-  // The figure currently close enough to interact with (nearest neighbour)
-  const interactTargetRef = useRef<PlacedNpcInstance | null>(null);
-  const [interactTargetLabel, setInteractTargetLabel] = useState<{ id: string; kind: NpcKind; name: string } | null>(null);
+  // The figure or interactive building/prop currently close enough to interact with
+  const interactTargetRef = useRef<{ id: string; kind: NpcKind | DungeonPropKind; sceneId?: string } | null>(null);
+  const [interactTargetLabel, setInteractTargetLabel] = useState<{ id: string; kind: NpcKind | DungeonPropKind; name: string } | null>(null);
   const updateInteractableRef = useRef<() => void>(() => {});
   // The figure selected in the builder for quick settings (scene link)
   const [selectedNpcId, setSelectedNpcId] = useState<string | null>(null);
   const removePlacedNpcByIdRef = useRef<(id: string) => void>(() => {});
+  const removePlacedPropByIdRef = useRef<(id: string) => void>(() => {});
+  const startPropMoveByIdRef = useRef<(id: string) => void>(() => {});
+  const updatePropLiveTransformRef = useRef<(inst: PlacedPropInstance) => void>(() => {});
+  const updateGhostScaleVisualRef = useRef<() => void>(() => {});
 
   const runInteractRef = useRef<() => void>(() => {});
   useEffect(() => {
@@ -1082,6 +1172,60 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     setSelectedNpcId(null);
   }, [selectedNpcId]);
 
+  // Builder: selected freely placed building/prop quick inspector actions
+  const selectedProp = placedProps.find(p => p.id === selectedPropId) ?? null;
+  const updateSelectedProp = useCallback((propId: string, patch: Partial<PlacedPropInstance>) => {
+    let updatedInst: PlacedPropInstance | null = null;
+    const next = placedPropsRef.current.map(p => {
+      if (p.id !== propId) return p;
+      updatedInst = { ...p, ...patch };
+      return updatedInst;
+    });
+    placedPropsRef.current = next;
+    setPlacedProps(next);
+    if (updatedInst) updatePropLiveTransformRef.current(updatedInst);
+    setItem(PROP_PLACEMENTS_KEY, next).catch(err => console.warn('prop update save failed:', err));
+  }, [setItem]);
+
+  const removeSelectedProp = useCallback(() => {
+    if (!selectedPropId) return;
+    removePlacedPropByIdRef.current(selectedPropId);
+    setSelectedPropId(null);
+  }, [selectedPropId]);
+
+  const adjustGhostScale = useCallback((delta: number) => {
+    const placement = placementSceneRef.current;
+    if (!placement || !isPropKind(placement.type)) return;
+    const nextScale = Math.round(Math.max(0.2, Math.min(4.0, ghostScaleRef.current + delta)) * 100) / 100;
+    ghostScaleRef.current = nextScale;
+    setPlacementMode(prev => (prev ? { ...prev, scale: nextScale } : prev));
+    updateGhostScaleVisualRef.current();
+  }, []);
+
+  // Compute all sub-tiles blocked by solid placed buildings/props in the active section
+  const getPropBlockedTiles = useCallback((section?: string): Set<string> => {
+    const sec = section ?? activeSectionRef.current;
+    const propsGroup = placedPropsGroupRef.current;
+    const obstacles: PropFootprintObstacle[] = [];
+    for (const p of placedPropsRef.current) {
+      if ((p.sectionId ?? 'root') !== sec) continue;
+      if (p.blocksMovement === false) continue;
+      const holder = propsGroup?.children.find(c => c.userData?.propId === p.id);
+      const scale = p.scale ?? 1.0;
+      const baseHalfX = holder?.userData?.baseHalfX ?? (p.kind === 'building' ? 2.0 : 0.55);
+      const baseHalfZ = holder?.userData?.baseHalfZ ?? (p.kind === 'building' ? 2.0 : 0.55);
+      obstacles.push({
+        worldX: p.worldX,
+        worldZ: p.worldZ,
+        halfX: baseHalfX * scale,
+        halfZ: baseHalfZ * scale,
+        rotationY: p.rotationY,
+        blocksMovement: p.blocksMovement,
+      });
+    }
+    return computePropBlockedTiles(obstacles, walkableKeysRef.current, BLENDER_TILE_SIZE);
+  }, []);
+
   // Phase 2: debounced write-back of the whole dungeon bundle to the bound
   // project (fires after init restore, on every persisted edit)
   const onSaveProjectRef = useRef<((patch: Partial<DungeonProject>) => void) | null>(onSaveProject ?? null);
@@ -1097,6 +1241,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       sections: sectionsRef.current.map(s => ({ ...s })),
       chunkLibrary: chunkLibraryRef.current,
       placedChunks: placedChunksRef.current,
+      placedProps: placedPropsRef.current,
       npcLibrary: npcLibraryRef.current,
       placedNpcs: placedNpcsRef.current,
       baseFloor: bd.floor,
@@ -1114,7 +1259,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       flushProjectSave();
     }, 800);
     return () => clearTimeout(t);
-  }, [chunkLibrary, placedChunks, npcLibrary, placedNpcs, sections, baseDataState, flushProjectSave]);
+  }, [chunkLibrary, placedChunks, placedProps, npcLibrary, placedNpcs, sections, baseDataState, flushProjectSave]);
   useEffect(() => {
     return () => {
       if (dirtyProjectSaveRef.current) {
@@ -1148,6 +1293,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const placedChunksGroupRef = useRef<THREE.Group | null>(null);
 
   const syncPlacedGroupRef = useRef<(list: PlacedChunkInstance[]) => void>(null);
+  const syncPropsGroupRef = useRef<(list: PlacedPropInstance[]) => void>(null);
   const syncNpcGroupRef = useRef<(list: PlacedNpcInstance[]) => void>(null);
   const applyGhostRef = useRef<() => void>(null);
   const hideGhostRef = useRef<() => void>(() => {});
@@ -1201,7 +1347,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
   useEffect(() => {
     currentTileSizeRef.current = BLENDER_TILE_SIZE;
-    currentSurfaceYRef.current = customFloorLoaded ? (0.25 + floorOffsetY) : 0.05;
+    const sY = customFloorLoaded ? (0.25 + floorOffsetY) : 0.05;
+    currentSurfaceYRef.current = sY;
+    // Keep mounted buildings/props flush on the floor surface when floor offset changes
+    if (placedPropsGroupRef.current) {
+      for (const holder of placedPropsGroupRef.current.children) {
+        const inst = placedPropsRef.current.find(p => p.id === holder.userData?.propId);
+        const inner = holder.getObjectByName('PropInnerAdjuster');
+        if (inner && inst) {
+          inner.position.y = sY + (inst.offsetY ?? 0);
+        }
+      }
+    }
   }, [customFloorLoaded, floorOffsetY]);
 
   // Three.js mutable references
@@ -1688,6 +1845,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
     const matchPlacement = (p: PlacedChunkInstance) =>
       p.libraryId === id || (entry?.assetId && p.libraryId === entry.assetId);
+    const matchPropPlacement = (p: PlacedPropInstance) =>
+      p.libraryId === id || (entry?.assetId && p.libraryId === entry.assetId);
 
     const removed = placedChunksRef.current.filter(matchPlacement);
     // Free portal partners of removed linked doors
@@ -1709,6 +1868,20 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     }
     syncPlacedGroupRef.current?.(remaining);
     refreshWalkableTilesRef.current?.();
+
+    // Also remove any freely placed buildings/props that referenced this library entry
+    const remainingProps = placedPropsRef.current.filter(p => !matchPropPlacement(p));
+    if (remainingProps.length !== placedPropsRef.current.length) {
+      placedPropsRef.current = remainingProps;
+      setPlacedProps(remainingProps);
+      setSelectedPropId(prev => (prev && !remainingProps.some(p => p.id === prev) ? null : prev));
+      try {
+        await setItem(PROP_PLACEMENTS_KEY, remainingProps);
+      } catch (e) {
+        console.warn('Could not save prop placements:', e);
+      }
+      syncPropsGroupRef.current?.(remainingProps);
+    }
 
     if (isProjectAsset && onUpdateAssetsRef.current) {
       const nextAssets = assetsRef.current.filter(a => a.id !== id);
@@ -1794,7 +1967,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     if (entry) console.info(`Charakter "${entry.fileName}" aus der Bibliothek entfernt.`);
   }, [playTactileSfx]);
 
-  // Remove all placed copies of one type
+  // Remove all placed copies of one type (chunks OR buildings/props)
   const clearPlacementsOfType = useCallback(async (type: ChunkType) => {
     // Exit placement mode if a copy of this type was being placed
     if (placementSceneRef.current?.type === type) {
@@ -1802,6 +1975,20 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       placementRequestSeqRef.current += 1;
       setPlacementMode(null);
       hideGhostRef.current?.();
+    }
+    if (isPropKind(type)) {
+      const remainingProps = placedPropsRef.current.filter(p => p.kind !== type);
+      placedPropsRef.current = remainingProps;
+      setPlacedProps(remainingProps);
+      setSelectedPropId(prev => (prev && !remainingProps.some(p => p.id === prev) ? null : prev));
+      try {
+        await setItem(PROP_PLACEMENTS_KEY, remainingProps);
+      } catch (e) {
+        console.warn('Could not save prop placements:', e);
+      }
+      syncPropsGroupRef.current?.(remainingProps);
+      playTactileSfx('click');
+      return;
     }
     // Free portal partners of removed linked doors
     placedChunksRef.current
@@ -1830,8 +2017,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Works for chunk types (8m grid) and character kinds (sub-tile grid).
   // Phase 2: project characters pass their GLB ref via opts.assetRef and are
   // remembered in the scene via opts.characterId.
-  const startPlacement = useCallback(async (type: PlacementType, entry: ChunkLibraryEntry | NpcLibraryEntry, opts?: { assetRef?: string; characterId?: string; enemyTemplateId?: string }) => {
+  const startPlacement = useCallback(async (type: PlacementType, entry: ChunkLibraryEntry | NpcLibraryEntry, opts?: { assetRef?: string; characterId?: string; enemyTemplateId?: string; initialRotationY?: number; initialScale?: number; initialOffsetY?: number }) => {
     setHoveredCoord(null);
+    setSelectedNpcId(null);
+    setSelectedPropId(null);
     setIsLoadingModel(true);
     const labelName = opts?.enemyTemplateId
       ? (enemiesRef.current.find(e => e.id === opts.enemyTemplateId)?.name ?? entry.fileName)
@@ -1859,7 +2048,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           setIsLoadingModel(false);
           return;
         }
-        ghostRotationRef.current = 0;
+        const initRot = opts?.initialRotationY ?? 0;
+        const initScale = opts?.initialScale ?? 1.0;
+        const initOffsetY = opts?.initialOffsetY ?? 0.0;
+        ghostRotationRef.current = initRot;
+        ghostScaleRef.current = initScale;
+        ghostOffsetYRef.current = initOffsetY;
         placementSceneRef.current = {
           type,
           libId: entry.id,
@@ -1868,7 +2062,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           characterId: opts?.characterId,
           enemyTemplateId: opts?.enemyTemplateId,
         };
-        setPlacementMode({ type, libId: entry.id, fileName: labelName, rotationY: 0 });
+        setPlacementMode({
+          type,
+          libId: entry.id,
+          fileName: labelName,
+          rotationY: initRot,
+          scale: isPropKind(type) ? initScale : undefined,
+        });
         setIsLoadingModel(false);
         applyGhostRef.current?.();
         playTactileSfx('success');
@@ -2220,6 +2420,47 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     }
   }, [addChunkLibraryEntry, startPlacement]);
 
+  // Load Building / Other 3D Asset GLB File (freely placeable on any floor tile)
+  const processPropGLBFile = useCallback(async (file: File, kind: DungeonPropKind) => {
+    const label = kind === 'building' ? 'Gebäude' : '3D-Asset';
+    setIsLoadingModel(true);
+    setLoadingMessage(`Optimiere ${label} "${file.name}"...`);
+    try {
+      const { blob, buffer, report } = await optimizeGlbBlob(file, {
+        role: 'chunk',
+        maxTextureSize: 1024,
+        fileName: file.name
+      });
+      setLoadingMessage(`Lade ${label} "${file.name}"...`);
+
+      const loader = createGLTFLoader();
+      loader.parse(buffer, '', async () => {
+        const assetId = `model3d_${crypto.randomUUID()}`;
+        let createdEntry: ChunkLibraryEntry | null = null;
+        try {
+          await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
+          createdEntry = await addChunkLibraryEntry(kind, file.name, blob.size, assetId);
+        } catch (storageErr) {
+          console.warn(`Could not save ${label} GLB to IndexedDB:`, storageErr);
+        }
+
+        setGlbReport(report);
+        setIsLoadingModel(false);
+        if (createdEntry) {
+          void startPlacement(kind, createdEntry);
+        }
+      }, (err) => {
+        console.error(`${label} GLTF parse error:`, err);
+        alert(`Fehler beim Einlesen der ${label}-GLB: ` + err.message);
+        setIsLoadingModel(false);
+      });
+    } catch (err: any) {
+      console.error(`${label} file read error:`, err);
+      alert("Fehler beim Laden der Datei: " + err.message);
+      setIsLoadingModel(false);
+    }
+  }, [addChunkLibraryEntry, startPlacement]);
+
   // Load a character's 3D model from the project
   const loadCharacterFromProject = useCallback(async (char: Character) => {
     if (!char.model3dSrc) {
@@ -2565,7 +2806,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     refreshBlockedEdges();
     const walkable = walkableKeysRef.current;
     const sec = activeSectionRef.current;
-    const occupied = new Set<string>();
+    const occupied = getPropBlockedTiles(sec);
     for (const npc of placedNpcsRef.current) {
       if ((npc.sectionId ?? 'root') !== sec) continue;
       // Avoid walking straight through stationary neutral NPCs (enemies trigger combat on sight/contact)
@@ -2588,7 +2829,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     const isInFlight = !!targetWorldPosRef.current && moveQueueRef.current.length > 0;
     const inFlightStep = isInFlight ? moveQueueRef.current[0] : null;
 
-    if (!walkableKeysRef.current.has(`${targetCol},${targetRow}`)) {
+    const targetKey = `${targetCol},${targetRow}`;
+    if (!walkableKeysRef.current.has(targetKey) || getPropBlockedTiles().has(targetKey)) {
       playTactileSfx('hover');
       return;
     }
@@ -2812,6 +3054,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     placedChunksGroup.name = 'PlacedChunksGroup';
     scene.add(placedChunksGroup);
     placedChunksGroupRef.current = placedChunksGroup;
+
+    // Freely placed 3D buildings & props standing on floor tiles
+    const placedPropsGroup = new THREE.Group();
+    placedPropsGroup.name = 'PlacedPropsGroup';
+    scene.add(placedPropsGroup);
+    placedPropsGroupRef.current = placedPropsGroup;
 
     // Placed NPC/enemy characters (stand idle on walkable sub-tiles)
     const placedNpcsGroup = new THREE.Group();
@@ -3159,6 +3407,30 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           // Rebuild the walkable grid including all restored floor copies
           refreshWalkableTilesRef.current?.({ section: 'root' });
         }
+
+        // 4b. Restore freely placed 3D buildings & props
+        const storedProps = await loadDungeonData<PlacedPropInstance[]>(PROP_PLACEMENTS_KEY, 'placedProps');
+        if (disposed) return;
+        if (Array.isArray(storedProps) && storedProps.length > 0) {
+          for (const inst of storedProps) {
+            if (disposed) return;
+            const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
+            const entryRef = entry?.assetId || entry?.dataBase64;
+            if (!entry || !entryRef) continue;
+            const buffer = await loadGlbArrayBuffer(entryRef);
+            if (disposed) return;
+            if (!buffer) continue;
+            await new Promise<void>((resolve) => {
+              createGLTFLoader().parse(buffer, '', (gltf) => {
+                if (!disposed) mountPropInstance(inst, gltf.scene);
+                resolve();
+              }, () => resolve());
+            });
+          }
+          if (disposed) return;
+          placedPropsRef.current = storedProps;
+          setPlacedProps(storedProps);
+        }
       } catch (err) {
         console.warn('Failed to restore placed chunks:', err);
       }
@@ -3275,7 +3547,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
     // Floors: one per cell (per section). Walls/doors: free when no same-type
     // chunk of the active section uses the lane
-    const isCellOccupied = (t: ChunkType, cx: number, cz: number, rotY: number): boolean => {
+    const isCellOccupied = (t: StructuralChunkType, cx: number, cz: number, rotY: number): boolean => {
       if (t === 'floor') {
         if (placedChunksRef.current.some(p => p.type === 'floor' && sectOf(p) === activeSectionRef.current && p.cellX === cx && p.cellZ === cz)) return true;
         if (activeSectionRef.current === 'root' && cx === 0 && cz === 0) return customFloorLoadedRef.current;
@@ -3322,9 +3594,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     const hasEnemyArenaSpace = (col: number, row: number): boolean =>
       hasArenaSpaceAtTile({ col, row }, isChunkWalkable, blockedEdgesRef.current);
 
+    const canPlacePropAt = (worldX: number, worldZ: number): boolean => {
+      const col = Math.round(worldX / BLENDER_TILE_SIZE);
+      const row = Math.round(worldZ / BLENDER_TILE_SIZE);
+      return walkableKeysRef.current.has(`${col},${row}`);
+    };
+
     const canPlaceAt = (t: PlacementType, cx: number, cz: number, rotY: number): boolean => {
       if (t === 'npc') return isNpcCellFree(cx, cz);
       if (t === 'enemy') return isNpcCellFree(cx, cz) && hasEnemyArenaSpace(cx, cz);
+      if (isPropKind(t)) return canPlacePropAt(cx, cz);
       const sectionEmpty = !placedChunksRef.current.some(p => sectOf(p) === activeSectionRef.current);
       const noAnchor = activeSectionRef.current !== 'root' || !hasBaseAnchor();
       return !isCellOccupied(t, cx, cz, rotY) &&
@@ -3413,6 +3692,113 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
     };
     syncPlacedGroupRef.current = syncPlacedGroup;
+
+    // -----------------------------------------------------------------------
+    // Freely placed 3D buildings & props (anywhere on floor tiles)
+    // -----------------------------------------------------------------------
+    const mountPropInstance = (inst: PlacedPropInstance, gltfScene: THREE.Group) => {
+      // Remove previous holder with same id if re-mounting
+      for (let i = placedPropsGroup.children.length - 1; i >= 0; i--) {
+        if (placedPropsGroup.children[i].userData?.propId === inst.id) {
+          placedPropsGroup.remove(placedPropsGroup.children[i]);
+        }
+      }
+
+      const model = gltfScene.clone(true);
+      prepareChunkModel(model);
+      model.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(model);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+      const normScale = PROP_DEFAULT_TARGET_SIZE[inst.kind] / maxDim;
+
+      // Bottom-center pivot so every building/prop rests cleanly on top of the floor
+      model.position.set(-center.x, -box.min.y, -center.z);
+
+      const inner = new THREE.Group();
+      inner.name = 'PropInnerAdjuster';
+      inner.add(model);
+      const userScale = inst.scale ?? 1.0;
+      inner.scale.setScalar(normScale * userScale);
+      inner.position.y = getPickPlaneY() + (inst.offsetY ?? 0);
+
+      const holder = new THREE.Group();
+      holder.name = `PlacedProp_${inst.kind}_${inst.id}`;
+      holder.add(inner);
+      holder.position.set(inst.worldX, 0, inst.worldZ);
+      holder.rotation.y = (inst.rotationY * Math.PI) / 180;
+      holder.visible = (inst.sectionId ?? 'root') === activeSectionRef.current;
+      holder.userData = {
+        propId: inst.id,
+        libraryId: inst.libraryId,
+        propKind: inst.kind,
+        sectionId: inst.sectionId ?? 'root',
+        normScale,
+        baseHalfX: (size.x * normScale) / 2,
+        baseHalfZ: (size.z * normScale) / 2,
+      };
+      placedPropsGroup.add(holder);
+      return holder;
+    };
+
+    const syncPropsGroup = (list: PlacedPropInstance[]) => {
+      const keep = new Set(list.map(i => i.id));
+      for (let i = placedPropsGroup.children.length - 1; i >= 0; i--) {
+        const child = placedPropsGroup.children[i] as THREE.Group;
+        if (!keep.has(child.userData?.propId)) {
+          placedPropsGroup.remove(child);
+        }
+      }
+    };
+    syncPropsGroupRef.current = syncPropsGroup;
+
+    updatePropLiveTransformRef.current = (inst: PlacedPropInstance) => {
+      const holder = placedPropsGroup.children.find(c => c.userData?.propId === inst.id);
+      if (!holder) return;
+      holder.position.set(inst.worldX, 0, inst.worldZ);
+      holder.rotation.y = (inst.rotationY * Math.PI) / 180;
+      const inner = holder.getObjectByName('PropInnerAdjuster');
+      const normScale = (holder.userData?.normScale as number) || 1.0;
+      if (inner) {
+        inner.scale.setScalar(normScale * (inst.scale ?? 1.0));
+        inner.position.y = getPickPlaneY() + (inst.offsetY ?? 0);
+      }
+    };
+
+    const deletePlacedProp = (inst: PlacedPropInstance) => {
+      const next = placedPropsRef.current.filter(p => p.id !== inst.id);
+      placedPropsRef.current = next;
+      setPlacedProps(next);
+      setSelectedPropId(prev => (prev === inst.id ? null : prev));
+      syncPropsGroup(next);
+      setItem(PROP_PLACEMENTS_KEY, next).catch(err => console.warn('prop placement save failed:', err));
+      playTactileSfx('click');
+    };
+    removePlacedPropByIdRef.current = (id: string) => {
+      const inst = placedPropsRef.current.find(p => p.id === id);
+      if (inst) deletePlacedProp(inst);
+    };
+
+    // Raycast against freely placed buildings & props (active section only)
+    const findPlacedPropAtEvent = (e: MouseEvent): { inst: PlacedPropInstance } | null => {
+      if (placedPropsRef.current.length === 0) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, camera);
+      const visibleChildren = placedPropsGroup.children.filter(c => c.visible);
+      if (visibleChildren.length === 0) return null;
+      const hits = raycaster.intersectObjects(visibleChildren, true);
+      for (const h of hits) {
+        let obj: THREE.Object3D | null = h.object;
+        while (obj && !obj.userData?.propId) obj = obj.parent;
+        if (!obj) continue;
+        const inst = placedPropsRef.current.find(p => p.id === obj!.userData.propId);
+        if (inst) return { inst };
+      }
+      return null;
+    };
 
     // -----------------------------------------------------------------------
     // Placed NPC & enemy characters (idle figures on walkable sub-tiles)
@@ -3564,9 +3950,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
 
     // -----------------------------------------------------------------------
-    // Edit modes for placed chunks: pick up & move, or delete
+    // Edit modes for placed chunks, props & characters: pick up & move, or delete
     // -----------------------------------------------------------------------
     let moveSession: { inst: PlacedChunkInstance; gltfScene: THREE.Group } | null = null;
+    // Carried freely placed building/prop
+    let propMoveSession: { inst: PlacedPropInstance; gltfScene: THREE.Group } | null = null;
     // Carried placed character (same pattern as the chunk move session)
     let npcMoveSession: { inst: PlacedNpcInstance; gltfScene: THREE.Group; animations: THREE.AnimationClip[] } | null = null;
 
@@ -3582,6 +3970,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       if (src.inst.type === 'floor') refreshWalkableTiles();
     };
 
+    // Puts a carried building/prop back at its original position (aborted move)
+    const restorePropMoveSession = () => {
+      const src = propMoveSession;
+      if (!src) return;
+      propMoveSession = null;
+      mountPropInstance(src.inst, src.gltfScene);
+      const back = [...placedPropsRef.current, src.inst];
+      placedPropsRef.current = back;
+      setPlacedProps(back);
+    };
+
     // Puts a carried character back on its original tile (aborted move)
     const restoreNpcMoveSession = () => {
       const src = npcMoveSession;
@@ -3593,9 +3992,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       setPlacedNpcs(back);
     };
 
-    // Shared restore for every abort path (chunks AND characters)
+    // Shared restore for every abort path (chunks, props AND characters)
     const restoreActiveMove = () => {
       restoreMoveSession();
+      restorePropMoveSession();
       restoreNpcMoveSession();
     };
     restoreMoveRef.current = restoreActiveMove;
@@ -3689,6 +4089,66 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
     };
 
+    // Pick a placed building/prop up: follows cursor freely on floor until clicked
+    const startPropMoveSession = async (inst: PlacedPropInstance) => {
+      const entry = findChunkEntry(inst.libraryId);
+      const entryRef = entry?.assetId || entry?.dataBase64;
+      if (!entry || !entryRef) return;
+      setSelectedPropId(null);
+      setIsLoadingModel(true);
+      setLoadingMessage(`Objekt wird aufgenommen: "${entry.fileName}"...`);
+      try {
+        const requestToken = ++placementRequestSeqRef.current;
+        const buffer = await loadGlbArrayBuffer(entryRef);
+        if (!buffer) {
+          if (requestToken === placementRequestSeqRef.current) setIsLoadingModel(false);
+          return;
+        }
+        createGLTFLoader().parse(buffer, '', (gltf) => {
+          if (requestToken !== placementRequestSeqRef.current) {
+            setIsLoadingModel(false);
+            return;
+          }
+          setIsLoadingModel(false);
+          restoreActiveMove();
+          propMoveSession = { inst, gltfScene: gltf.scene };
+          const next = placedPropsRef.current.filter(p => p.id !== inst.id);
+          placedPropsRef.current = next;
+          setPlacedProps(next);
+          syncPropsGroup(next);
+          ghostRotationRef.current = inst.rotationY;
+          ghostScaleRef.current = inst.scale ?? 1.0;
+          ghostOffsetYRef.current = inst.offsetY ?? 0.0;
+          placementSceneRef.current = {
+            type: inst.kind,
+            libId: entry.id,
+            gltfScene: gltf.scene,
+            movePropId: inst.id,
+          };
+          setPlacementMode({
+            type: inst.kind,
+            libId: entry.id,
+            fileName: entry.fileName,
+            rotationY: inst.rotationY,
+            scale: inst.scale ?? 1.0,
+            movePropId: inst.id,
+          });
+          applyGhostRef.current?.();
+          playTactileSfx('success');
+        }, () => {
+          console.error('Prop GLTF parse error (move)');
+          setIsLoadingModel(false);
+        });
+      } catch (err: any) {
+        console.error('Prop file read error (move):', err);
+        setIsLoadingModel(false);
+      }
+    };
+    startPropMoveByIdRef.current = (id: string) => {
+      const inst = placedPropsRef.current.find(p => p.id === id);
+      if (inst) void startPropMoveSession(inst);
+    };
+
     // Pick a placed character up: it follows the cursor as ghost until the next
     // click commits the new tile. ESC / Right click restores the original tile.
     const startNpcMoveSession = async (inst: PlacedNpcInstance) => {
@@ -3753,9 +4213,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     // Dungeon sections
     // -----------------------------------------------------------------------
 
-    // Only chunks (and characters) of one section are visible at any time
+    // Only chunks, props (and characters) of one section are visible at any time
     const applySectionVisibility = (sectionId: string) => {
       placedChunksGroup.children.forEach(child => {
+        const childSect = (child.userData?.sectionId as string) ?? 'root';
+        child.visible = childSect === sectionId;
+      });
+      placedPropsGroup.children.forEach(child => {
         const childSect = (child.userData?.sectionId as string) ?? 'root';
         child.visible = childSect === sectionId;
       });
@@ -3985,6 +4449,26 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
     refreshLinkHighlights();
     refreshLinkHighlightsRef.current = refreshLinkHighlights;
+    const syncGhostPropVisual = () => {
+      const placement = placementSceneRef.current;
+      if (!placement || !isPropKind(placement.type)) return;
+      const inner = ghostModelHolder.getObjectByName('GhostPropInner');
+      const normScale = placement.propNormScale ?? 1.0;
+      const userScale = ghostScaleRef.current;
+      if (inner) {
+        inner.scale.setScalar(normScale * userScale);
+        inner.position.y = getPickPlaneY() + ghostOffsetYRef.current;
+      }
+      const fx = Math.max(0.4, (placement.propBaseHalfX ?? 0.5) * 2 * userScale) / CHUNK_CELL;
+      const fz = Math.max(0.4, (placement.propBaseHalfZ ?? 0.5) * 2 * userScale) / CHUNK_CELL;
+      ghostFootprint.scale.set(fx, fz, 1);
+      ghostBorder.scale.set(fx, fz, 1);
+      const rotRad = (ghostRotationRef.current * Math.PI) / 180;
+      ghostFootprint.rotation.z = rotRad;
+      ghostBorder.rotation.z = rotRad;
+    };
+    updateGhostScaleVisualRef.current = syncGhostPropVisual;
+
     // (Re)build the ghost model for the active placement session
     const applyGhost = () => {
       const placement = placementSceneRef.current;
@@ -3996,6 +4480,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       // keeps its skeleton bound to the ORIGINAL bones and would render at
       // the bind pose world position instead of following the cursor
       const isChar = placement.type === 'npc' || placement.type === 'enemy';
+      const isProp = isPropKind(placement.type);
       const model = isChar
         ? (cloneSkeleton(placement.gltfScene) as THREE.Group)
         : placement.gltfScene.clone(true);
@@ -4007,13 +4492,37 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           child.material = ghostMat;
         }
       });
-      ghostModelHolder.add(model);
-      ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
-      // Character ghosts show a single sub-tile footprint, chunks a full cell
-      const fs = isChar ? BLENDER_TILE_SIZE / CHUNK_CELL : 1;
-      ghostFootprint.scale.set(fs, fs, 1);
-      ghostBorder.scale.set(fs, fs, 1);
+
       const pickY = getPickPlaneY();
+      if (isProp) {
+        model.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+        const normScale = PROP_DEFAULT_TARGET_SIZE[placement.type] / maxDim;
+        model.position.set(-center.x, -box.min.y, -center.z);
+        const inner = new THREE.Group();
+        inner.name = 'GhostPropInner';
+        inner.add(model);
+        inner.scale.setScalar(normScale * ghostScaleRef.current);
+        inner.position.y = pickY + ghostOffsetYRef.current;
+        ghostModelHolder.add(inner);
+        placement.propNormScale = normScale;
+        placement.propBaseHalfX = (size.x * normScale) / 2;
+        placement.propBaseHalfZ = (size.z * normScale) / 2;
+        ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+        syncGhostPropVisual();
+      } else {
+        ghostModelHolder.add(model);
+        ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+        // Character ghosts show a single sub-tile footprint, chunks a full cell
+        const fs = isChar ? BLENDER_TILE_SIZE / CHUNK_CELL : 1;
+        ghostFootprint.scale.set(fs, fs, 1);
+        ghostBorder.scale.set(fs, fs, 1);
+        ghostFootprint.rotation.z = 0;
+        ghostBorder.rotation.z = 0;
+      }
       ghostFootprint.position.y = pickY + 0.02;
       ghostBorder.position.y = pickY + 0.025;
       ghostGroupRef.current.visible = false;
@@ -4045,6 +4554,30 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
       const tSize = BLENDER_TILE_SIZE;
       const isChar = placement.type === 'npc' || placement.type === 'enemy';
+      const isProp = isPropKind(placement.type);
+      const pickY = getPickPlaneY();
+
+      if (isProp) {
+        const snap = propGridSnapRef.current || e.shiftKey;
+        const wx = snap ? Math.round(rayHitVec.x / tSize) * tSize : rayHitVec.x;
+        const wz = snap ? Math.round(rayHitVec.z / tSize) * tSize : rayHitVec.z;
+        lastGhostCell = { x: wx, z: wz };
+        lastGhostValid = canPlacePropAt(wx, wz);
+
+        const ghostColor = lastGhostValid ? 0x38bdf8 : 0xef4444;
+        ghostMat.color.setHex(ghostColor);
+        ghostFootprintMat.color.setHex(ghostColor);
+        ghostBorderMat.color.setHex(ghostColor);
+
+        syncGhostPropVisual();
+        ghostFootprint.position.y = pickY + 0.02;
+        ghostBorder.position.y = pickY + 0.025;
+        ghostGroupRef.current.position.set(wx, 0, wz);
+        ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+        ghostGroupRef.current.visible = true;
+        return true;
+      }
+
       const step = isChar ? tSize : CHUNK_CELL;
       const cellX = Math.round(rayHitVec.x / step);
       const cellZ = Math.round(rayHitVec.z / step);
@@ -4062,8 +4595,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       const fs = isChar ? tSize / CHUNK_CELL : 1;
       ghostFootprint.scale.set(fs, fs, 1);
       ghostBorder.scale.set(fs, fs, 1);
+      ghostFootprint.rotation.z = 0;
+      ghostBorder.rotation.z = 0;
 
-      const pickY = getPickPlaneY();
       ghostFootprint.position.y = pickY + 0.02;
       ghostBorder.position.y = pickY + 0.025;
 
@@ -4127,9 +4661,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         return;
       }
 
-      // Edit modes: hovering a placed chunk or character signals "pickable"
+      // Edit modes: hovering a placed prop, chunk or character signals "pickable"
       if (editModeRef.current) {
-        const hit = findPlacedChunkAtEvent(e) || findPlacedNpcAtEvent(e);
+        const hit = findPlacedPropAtEvent(e) || findPlacedNpcAtEvent(e) || findPlacedChunkAtEvent(e);
         if (hit) {
           setHoveredCoord(null);
           if (hoverIndicatorRef.current) hoverIndicatorRef.current.visible = false;
@@ -4180,33 +4714,52 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
 
       // Left click in an edit mode: pick up (move), delete, or link doors.
-      // Characters can be deleted the same way as chunks.
+      // Props/buildings and characters sit on top of floors, so prioritize them in move/delete modes.
       if (e.button === 0 && !placementSceneRef.current && editModeRef.current) {
+        if (editModeRef.current === 'link') {
+          const hit = findPlacedChunkAtEvent(e);
+          if (hit) handleDoorLinkClickRef.current(hit.inst);
+          return;
+        }
+        const propHit = findPlacedPropAtEvent(e);
+        if (propHit) {
+          if (editModeRef.current === 'delete') deletePlacedProp(propHit.inst);
+          else void startPropMoveSession(propHit.inst);
+          return;
+        }
+        const npcHit = findPlacedNpcAtEvent(e);
+        if (npcHit) {
+          if (editModeRef.current === 'delete') deletePlacedNpc(npcHit.inst);
+          else void startNpcMoveSession(npcHit.inst);
+          return;
+        }
         const hit = findPlacedChunkAtEvent(e);
         if (hit) {
           if (editModeRef.current === 'delete') deletePlacedChunk(hit.inst);
-          else if (editModeRef.current === 'link') handleDoorLinkClickRef.current(hit.inst);
-          else startMoveSession(hit.inst);
-        } else if (editModeRef.current === 'delete') {
-          const npcHit = findPlacedNpcAtEvent(e);
-          if (npcHit) deletePlacedNpc(npcHit.inst);
-        } else {
-          // Move mode: characters can be picked up too
-          const npcHit = findPlacedNpcAtEvent(e);
-          if (npcHit) startNpcMoveSession(npcHit.inst);
+          else void startMoveSession(hit.inst);
         }
         return;
       }
 
-      // Builder only: click a placed character to open its quick settings
-      // (scene link). In play mode characters are never picked.
+      // Builder only: click a placed character or building/prop to open its quick settings.
+      // In play mode figures/props are never picked for editing.
       if (e.button === 0 && !playModeRef.current && !placementSceneRef.current && !editModeRef.current) {
         const npcSelHit = findPlacedNpcAtEvent(e);
         if (npcSelHit) {
+          setSelectedPropId(null);
           setSelectedNpcId(prev => (prev === npcSelHit.inst.id ? null : npcSelHit.inst.id));
           playTactileSfx('click');
           return;
         }
+        const propSelHit = findPlacedPropAtEvent(e);
+        if (propSelHit) {
+          setSelectedNpcId(null);
+          setSelectedPropId(prev => (prev === propSelHit.inst.id ? null : propSelHit.inst.id));
+          playTactileSfx('click');
+          return;
+        }
+        setSelectedNpcId(null);
+        setSelectedPropId(null);
       }
 
       // Click on a door of the active section: walk there and step through it
@@ -4260,6 +4813,47 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               npcMoveSession = null;
               repaintGhost();
               playTactileSfx('success');
+            } else if (isPropKind(placement.type)) {
+              // Freely placed building or prop on floor tiles
+              const carriedProp = placement.movePropId ? propMoveSession : null;
+              const instProp: PlacedPropInstance = carriedProp
+                ? {
+                    ...carriedProp.inst,
+                    worldX: Math.round(lastGhostCell.x * 1000) / 1000,
+                    worldZ: Math.round(lastGhostCell.z * 1000) / 1000,
+                    rotationY: ghostRotationRef.current,
+                    scale: ghostScaleRef.current,
+                    offsetY: ghostOffsetYRef.current,
+                  }
+                : {
+                    id: makePlacementId(PLACEMENT_ID_PREFIX.prop),
+                    kind: placement.type,
+                    libraryId: placement.libId,
+                    worldX: Math.round(lastGhostCell.x * 1000) / 1000,
+                    worldZ: Math.round(lastGhostCell.z * 1000) / 1000,
+                    offsetY: ghostOffsetYRef.current || 0,
+                    rotationY: ghostRotationRef.current,
+                    scale: ghostScaleRef.current,
+                    sectionId: activeSectionRef.current,
+                    blocksMovement: true,
+                  };
+              mountPropInstance(instProp, placement.gltfScene);
+              const nextPropList = [...placedPropsRef.current.filter(p => p.id !== instProp.id), instProp];
+              placedPropsRef.current = nextPropList;
+              setPlacedProps(nextPropList);
+              setItem(PROP_PLACEMENTS_KEY, nextPropList).catch(err => console.warn('prop placement save failed:', err));
+              propMoveSession = null;
+              playTactileSfx('success');
+              if (carriedProp) {
+                // Dropping a moved prop finishes the move cleanly
+                placementSceneRef.current = null;
+                placementRequestSeqRef.current += 1;
+                setPlacementMode(null);
+                if (ghostGroupRef.current) ghostGroupRef.current.visible = false;
+                renderer.domElement.style.cursor = 'default';
+              } else {
+                repaintGhost();
+              }
             } else {
             // A carried chunk keeps its identity, a fresh placement gets a new one
             const inst: PlacedChunkInstance = moveSession
@@ -4331,13 +4925,23 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       playTactileSfx('hover');
     };
 
-    // Mouse wheel: rotates ghost 90° in Placement Mode, zooms camera otherwise
+    // Mouse wheel: rotates ghost in Placement Mode (45° / Shift 15° for props, 90° for chunks), zooms camera otherwise
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (placementSceneRef.current) {
-        ghostRotationRef.current = (ghostRotationRef.current + 90) % 360;
-        if (ghostModelHolder) {
-          ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+        if (isPropKind(placementSceneRef.current.type)) {
+          const stepDeg = e.shiftKey ? 15 : 45;
+          const dir = e.deltaY > 0 ? 1 : -1;
+          ghostRotationRef.current = (((ghostRotationRef.current + dir * stepDeg) % 360) + 360) % 360;
+          if (ghostModelHolder) {
+            ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+          }
+          syncGhostPropVisual();
+        } else {
+          ghostRotationRef.current = (ghostRotationRef.current + 90) % 360;
+          if (ghostModelHolder) {
+            ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+          }
         }
         setPlacementMode(prev => (prev ? { ...prev, rotationY: ghostRotationRef.current } : prev));
         playTactileSfx('hover');
@@ -4376,6 +4980,31 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         e.preventDefault();
         runInteractRef.current();
         return;
+      }
+      // Live scale & snap hotkeys while placing a building or prop
+      if (placementSceneRef.current && isPropKind(placementSceneRef.current.type)) {
+        if (e.key === '+' || e.key === '=' || e.key === ']') {
+          e.preventDefault();
+          const next = Math.round(Math.min(4.0, ghostScaleRef.current + 0.1) * 100) / 100;
+          ghostScaleRef.current = next;
+          setPlacementMode(prev => (prev ? { ...prev, scale: next } : prev));
+          syncGhostPropVisual();
+          return;
+        }
+        if (e.key === '-' || e.key === '_' || e.key === '[') {
+          e.preventDefault();
+          const next = Math.round(Math.max(0.2, ghostScaleRef.current - 0.1) * 100) / 100;
+          ghostScaleRef.current = next;
+          setPlacementMode(prev => (prev ? { ...prev, scale: next } : prev));
+          syncGhostPropVisual();
+          return;
+        }
+        if (e.key === 'g' || e.key === 'G') {
+          e.preventDefault();
+          propGridSnapRef.current = !propGridSnapRef.current;
+          setPropGridSnap(propGridSnapRef.current);
+          return;
+        }
       }
       if (e.key !== 'Escape') return;
       exitPlacement();
@@ -4880,15 +5509,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       } else if (lower.includes('wall') || lower.includes('wand') || lower.includes('mauer')) {
         setActiveTab('wall');
         processWallGLBFile(file);
-      } else if (activeTab === 'floor') {
-        processFloorGLBFile(file);
-      } else if (activeTab === 'wall') {
-        processWallGLBFile(file);
-      } else if (activeTab === 'door') {
-        processDoorGLBFile(file);
       } else {
-        setActiveTab('character');
-        processGLBFile(file);
+        const inferred = inferDungeonAssetType(file.name);
+        if (inferred === 'building') {
+          setActiveTab('building');
+          processPropGLBFile(file, 'building');
+        } else if (inferred === 'prop') {
+          setActiveTab('prop');
+          processPropGLBFile(file, 'prop');
+        } else if (activeTab === 'floor') {
+          processFloorGLBFile(file);
+        } else if (activeTab === 'wall') {
+          processWallGLBFile(file);
+        } else if (activeTab === 'door') {
+          processDoorGLBFile(file);
+        } else if (activeTab === 'building') {
+          processPropGLBFile(file, 'building');
+        } else if (activeTab === 'prop') {
+          processPropGLBFile(file, 'prop');
+        } else {
+          setActiveTab('character');
+          processGLBFile(file);
+        }
       }
     } else {
       alert("Bitte ziehe eine 3D-Modelldatei im .glb- oder .gltf-Format auf die Bühne.");
@@ -5011,9 +5653,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const floorLibrary = mergeChunkEntries('floor');
   const wallLibrary = mergeChunkEntries('wall');
   const doorLibrary = mergeChunkEntries('door');
+  const buildingLibrary = mergeChunkEntries('building');
+  const propLibrary = mergeChunkEntries('prop');
   const floorPlacedCount = placedChunks.filter(p => p.type === 'floor').length;
   const wallPlacedCount = placedChunks.filter(p => p.type === 'wall').length;
   const doorPlacedCount = placedChunks.filter(p => p.type === 'door').length;
+  const buildingPlacedCount = placedProps.filter(p => p.kind === 'building').length;
+  const propPlacedCount = placedProps.filter(p => p.kind === 'prop').length;
 
   const placeableCharacters = characters.filter(c => !!c.model3dSrc);
   const placeableEnemies = enemies.filter(e => !!e.model3dSrc);
@@ -5055,6 +5701,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         className="hidden"
       />
       <input
+        ref={buildingFileInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) processPropGLBFile(f, 'building');
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+      <input
+        ref={propFileInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) processPropGLBFile(f, 'prop');
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+      <input
         ref={npcFileInputRef}
         type="file"
         accept=".glb,.gltf"
@@ -5085,25 +5753,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         <div className="absolute inset-0 z-50 bg-black/85 backdrop-blur-md flex flex-col items-center justify-center p-6 border-4 border-dashed border-cyan-400">
           <Upload size={54} className="text-cyan-400 mb-4 animate-bounce" />
           <h2 className="text-2xl font-bold text-white tracking-wide mb-2">GLB-Datei hier ablegen</h2>
-          <p className="text-gray-300 text-sm mb-6 text-center max-w-lg">
-            Dateien mit &apos;floor&apos;/&apos;boden&apos;, &apos;wall&apos;/&apos;wand&apos; oder &apos;door&apos;/&apos;tür&apos; im Namen werden automatisch erkannt, oder entsprechend des aktiven Tabs geladen.
+          <p className="text-gray-300 text-sm mb-6 text-center max-w-xl">
+            Dateinamen wie &apos;floor&apos;/&apos;boden&apos;, &apos;wall&apos;/&apos;wand&apos;, &apos;door&apos;/&apos;tür&apos;, &apos;house&apos;/&apos;cottage&apos;/&apos;building&apos; oder &apos;chest&apos;/&apos;truhe&apos;/&apos;prop&apos; werden automatisch erkannt.
           </p>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 w-full max-w-3xl">
-            <div className={`p-4 rounded-xl border flex flex-col items-center text-center transition-all ${
-              activeTab === 'character' ? 'bg-cyan-950/60 border-cyan-400 text-cyan-200' : 'bg-gray-900/60 border-gray-700 text-gray-300'
-            }`}>
-              <User size={28} className="text-cyan-400 mb-2" />
-              <span className="font-bold text-sm">Charakter (.glb)</span>
-              <span className="text-[11px] text-gray-400 mt-1">1:1 Originalmaßstab mit Animationen</span>
-            </div>
-
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-4 w-full max-w-3xl">
             <div className={`p-4 rounded-xl border flex flex-col items-center text-center transition-all ${
               activeTab === 'floor' ? 'bg-emerald-950/60 border-emerald-400 text-emerald-200' : 'bg-gray-900/60 border-gray-700 text-gray-300'
             }`}>
               <Square size={28} className="text-emerald-400 mb-2" />
-              <span className="font-bold text-sm">Bodenplatte (8x8m)</span>
-              <span className="text-[11px] text-gray-400 mt-1">Basis-Chunk 8x8m, Kopien rastern aufs Grid</span>
+              <span className="font-bold text-sm">Bodenplatte (8×8m)</span>
+              <span className="text-[11px] text-gray-400 mt-1">Basis-Chunk 8×8m, Kopien rastern aufs Grid</span>
             </div>
 
             <div className={`p-4 rounded-xl border flex flex-col items-center text-center transition-all ${
@@ -5120,6 +5780,30 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               <DoorClosed size={28} className="text-purple-400 mb-2" />
               <span className="font-bold text-sm">Tür (.glb)</span>
               <span className="text-[11px] text-gray-400 mt-1">Mitte linke Wand / 90° obere Wand</span>
+            </div>
+
+            <div className={`p-4 rounded-xl border flex flex-col items-center text-center transition-all ${
+              activeTab === 'building' ? 'bg-sky-950/60 border-sky-400 text-sky-200' : 'bg-gray-900/60 border-gray-700 text-gray-300'
+            }`}>
+              <Home size={28} className="text-sky-400 mb-2" />
+              <span className="font-bold text-sm">Gebäude (Buildings)</span>
+              <span className="text-[11px] text-gray-400 mt-1">Häuser &amp; Bauwerke frei auf Boden-Kacheln</span>
+            </div>
+
+            <div className={`p-4 rounded-xl border flex flex-col items-center text-center transition-all ${
+              activeTab === 'prop' ? 'bg-teal-950/60 border-teal-400 text-teal-200' : 'bg-gray-900/60 border-gray-700 text-gray-300'
+            }`}>
+              <Package size={28} className="text-teal-400 mb-2" />
+              <span className="font-bold text-sm">Sonstige Assets</span>
+              <span className="text-[11px] text-gray-400 mt-1">Truhen, Deko &amp; Objekte frei platzierbar</span>
+            </div>
+
+            <div className={`p-4 rounded-xl border flex flex-col items-center text-center transition-all ${
+              activeTab === 'character' ? 'bg-cyan-950/60 border-cyan-400 text-cyan-200' : 'bg-gray-900/60 border-gray-700 text-gray-300'
+            }`}>
+              <User size={28} className="text-cyan-400 mb-2" />
+              <span className="font-bold text-sm">Charakter (.glb)</span>
+              <span className="text-[11px] text-gray-400 mt-1">1:1 Originalmaßstab mit Animationen</span>
             </div>
           </div>
         </div>
@@ -5289,11 +5973,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       {placementMode && (
         <div className="absolute inset-x-0 top-16 flex justify-center px-4 pointer-events-none z-30">
           <div className="pointer-events-auto bg-gray-900/95 backdrop-blur-md border border-cyan-500/60 rounded-2xl px-4 py-2.5 shadow-2xl flex flex-wrap items-center gap-3 max-w-full">
-            <div className={`flex items-center gap-2 ${placementMode.moveInstanceId ? 'text-amber-300' : 'text-cyan-300'}`}>
+            <div className={`flex items-center gap-2 ${(placementMode.moveInstanceId || placementMode.movePropId || placementMode.moveNpcId) ? 'text-amber-300' : 'text-cyan-300'}`}>
               <Move size={18} />
               <span className="font-bold text-sm tracking-wide">
                 {placementMode.moveInstanceId ? 'Chunk verschieben — Zielfeld wählen'
+                  : placementMode.movePropId ? 'Objekt verschieben — Boden-Position wählen'
                   : placementMode.moveNpcId ? 'Figur verschieben — Zielfeld wählen'
+                  : placementMode.type === 'building' ? 'Gebäude platzieren'
+                  : placementMode.type === 'prop' ? 'Asset platzieren'
                   : placementMode.type === 'npc' || placementMode.type === 'enemy' ? 'Charakter platzieren'
                   : 'Platzierungsmodus'}
               </span>
@@ -5304,19 +5991,63 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             <span className="text-xs text-amber-300 font-mono font-bold bg-amber-950/60 border border-amber-700/60 px-2 py-1 rounded-lg">
               Drehung: {placementMode.rotationY}°
             </span>
+            {isPropKind(placementMode.type) && (
+              <>
+                <div className="flex items-center gap-1 bg-gray-800/90 border border-gray-700 rounded-lg px-1.5 py-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => adjustGhostScale(-0.1)}
+                    className="px-1.5 py-0.5 text-gray-300 hover:text-white hover:bg-gray-700 rounded font-bold"
+                    title="Verkleinern (-)"
+                  >
+                    −
+                  </button>
+                  <span className="font-mono text-sky-300 font-bold px-1 min-w-[44px] text-center">
+                    {(placementMode.scale ?? 1.0).toFixed(2)}×
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => adjustGhostScale(0.1)}
+                    className="px-1.5 py-0.5 text-gray-300 hover:text-white hover:bg-gray-700 rounded font-bold"
+                    title="Vergrößern (+)"
+                  >
+                    +
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPropGridSnap(v => !v)}
+                  className={`px-2 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1 transition-colors ${
+                    propGridSnap
+                      ? 'bg-sky-600 text-white border-sky-400'
+                      : 'bg-gray-800 text-gray-300 border-gray-700 hover:text-white'
+                  }`}
+                  title="Zwischen freier Platzierung und Kachel-Raster umschalten (Taste G oder Shift gedrückt halten)"
+                >
+                  <Magnet size={12} />
+                  <span>{propGridSnap ? 'Raster' : 'Frei'}</span>
+                </button>
+              </>
+            )}
             <div className="hidden md:flex items-center gap-1.5 text-[11px] text-gray-400">
-              <span className="text-cyan-400 font-semibold">Linksklick</span> = {placementMode.moveInstanceId ? 'ablegen' : 'platzieren'}
+              <span className="text-cyan-400 font-semibold">Linksklick</span> = {(placementMode.moveInstanceId || placementMode.movePropId) ? 'ablegen' : 'platzieren'}
               <span className="text-gray-600">•</span>
-              <span className="text-cyan-400 font-semibold">Mausrad</span> = 90° drehen
+              <span className="text-cyan-400 font-semibold">Mausrad</span> = {isPropKind(placementMode.type) ? '45° (Shift 15°)' : '90° drehen'}
+              {isPropKind(placementMode.type) && (
+                <>
+                  <span className="text-gray-600">•</span>
+                  <span className="text-cyan-400 font-semibold">+/−</span> = Größe
+                </>
+              )}
               <span className="text-gray-600">•</span>
-              <span className="text-rose-400 font-semibold">ESC / Rechtsklick</span> = {placementMode.moveInstanceId ? 'alte Position' : 'fertig'}
+              <span className="text-rose-400 font-semibold">ESC / Rechtsklick</span> = {(placementMode.moveInstanceId || placementMode.movePropId) ? 'alte Position' : 'fertig'}
             </div>
             <button
               onClick={cancelPlacement}
               className="ml-auto px-2.5 py-1 bg-red-950/50 hover:bg-red-900/70 text-red-300 hover:text-white border border-red-800/60 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
             >
               <X size={13} />
-              <span>{placementMode.moveInstanceId ? 'Abbrechen' : 'Fertig'}</span>
+              <span>{(placementMode.moveInstanceId || placementMode.movePropId) ? 'Abbrechen' : 'Fertig'}</span>
             </button>
           </div>
         </div>
@@ -5387,7 +6118,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             </button>
             <button
               onClick={() => { toggleEditMode('move'); playTactileSfx('click'); }}
-              disabled={placedChunks.length === 0 && placedNpcs.length === 0}
+              disabled={placedChunks.length === 0 && placedProps.length === 0 && placedNpcs.length === 0}
               className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
                 editMode === 'move'
                   ? 'bg-amber-600 text-white border-amber-400'
@@ -5398,7 +6129,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             </button>
             <button
               onClick={() => { toggleEditMode('delete'); playTactileSfx('click'); }}
-              disabled={placedChunks.length === 0 && placedNpcs.length === 0}
+              disabled={placedChunks.length === 0 && placedProps.length === 0 && placedNpcs.length === 0}
               className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
                 editMode === 'delete'
                   ? 'bg-rose-600 text-white border-rose-400'
@@ -5508,7 +6239,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               E
             </kbd>
             <span className="text-sm font-semibold text-white tracking-wide">
-              {interactTargetLabel.kind === 'enemy' ? 'Kämpfen' : 'Sprechen'} — {interactTargetLabel.name}
+              {interactTargetLabel.kind === 'enemy' ? 'Kämpfen'
+                : interactTargetLabel.kind === 'building' ? 'Betreten'
+                : interactTargetLabel.kind === 'prop' ? 'Untersuchen'
+                : 'Sprechen'} — {interactTargetLabel.name}
             </span>
             {interactTargetLabel.kind === 'enemy' && (
               <span className="text-[10px] uppercase tracking-wider font-bold text-rose-300 bg-rose-950/70 border border-rose-700/60 px-1.5 py-0.5 rounded">
@@ -5591,6 +6325,175 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         </div>
       )}
 
+      {/* BUILDER: quick inspector for a clicked building or prop (scale, rotation, height, collision, scene, move, duplicate, delete) */}
+      {!playMode && selectedProp && (() => {
+        const entry = findChunkEntry(selectedProp.libraryId);
+        const displayName = selectedProp.label?.trim()
+          || entry?.fileName?.replace(/\.(glb|gltf)$/i, '')
+          || (selectedProp.kind === 'building' ? 'Gebäude' : 'Objekt');
+        const scaleVal = selectedProp.scale ?? 1.0;
+        const offsetYVal = selectedProp.offsetY ?? 0.0;
+        const blocks = selectedProp.blocksMovement !== false;
+        return (
+          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[95vw]">
+            <div className="bg-gray-900/95 backdrop-blur-md border border-sky-500/50 rounded-2xl px-4 py-3 shadow-2xl space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  {selectedProp.kind === 'building'
+                    ? <Home size={15} className="text-sky-400 shrink-0" />
+                    : <Package size={15} className="text-teal-400 shrink-0" />}
+                  <div className="min-w-0">
+                    <div className="font-bold text-white truncate max-w-[180px]" title={displayName}>{displayName}</div>
+                    <div className="text-[10px] uppercase tracking-wider text-gray-500 font-bold">
+                      {selectedProp.kind === 'building' ? 'Gebäude' : 'Sonstiges Asset'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Scale */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Größe</span>
+                  <input
+                    type="range"
+                    min="0.2"
+                    max="4.0"
+                    step="0.05"
+                    value={scaleVal}
+                    onChange={(e) => updateSelectedProp(selectedProp.id, { scale: parseFloat(e.target.value) })}
+                    className="w-20 accent-sky-500"
+                  />
+                  <span className="font-mono text-sky-300 w-9 text-right">{scaleVal.toFixed(2)}×</span>
+                  <button
+                    type="button"
+                    onClick={() => updateSelectedProp(selectedProp.id, { scale: 1.0 })}
+                    className="text-[10px] text-gray-500 hover:text-white underline"
+                    title="Größe zurücksetzen"
+                  >
+                    1×
+                  </button>
+                </div>
+
+                {/* Rotation */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Drehung</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="355"
+                    step="5"
+                    value={((Math.round(selectedProp.rotationY) % 360) + 360) % 360}
+                    onChange={(e) => updateSelectedProp(selectedProp.id, { rotationY: parseInt(e.target.value, 10) })}
+                    className="w-20 accent-amber-500"
+                  />
+                  <span className="font-mono text-amber-300 w-9 text-right">{Math.round(selectedProp.rotationY)}°</span>
+                  <button
+                    type="button"
+                    onClick={() => updateSelectedProp(selectedProp.id, { rotationY: (selectedProp.rotationY + 45) % 360 })}
+                    className="px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-mono text-[10px]"
+                    title="Um 45° weiterdrehen"
+                  >
+                    +45°
+                  </button>
+                </div>
+
+                {/* Height Offset Y */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Höhe</span>
+                  <input
+                    type="range"
+                    min="-1.0"
+                    max="3.0"
+                    step="0.05"
+                    value={offsetYVal}
+                    onChange={(e) => updateSelectedProp(selectedProp.id, { offsetY: parseFloat(e.target.value) })}
+                    className="w-16 accent-emerald-500"
+                  />
+                  <span className="font-mono text-emerald-300 w-10 text-right">{offsetYVal.toFixed(2)}m</span>
+                  <button
+                    type="button"
+                    onClick={() => updateSelectedProp(selectedProp.id, { offsetY: 0 })}
+                    className="text-[10px] text-gray-500 hover:text-white underline"
+                    title="Auf Boden absetzen"
+                  >
+                    0m
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-gray-800/80">
+                <button
+                  type="button"
+                  onClick={() => updateSelectedProp(selectedProp.id, { blocksMovement: !blocks })}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    blocks
+                      ? 'bg-amber-950/60 border-amber-700/60 text-amber-200 hover:bg-amber-900/70'
+                      : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200 hover:bg-emerald-900/70'
+                  }`}
+                  title="Ob Spieler um dieses Objekt herumlaufen müssen oder hindurchgehen können"
+                >
+                  <Shield size={12} />
+                  <span>{blocks ? 'Kollision: An' : 'Kollision: Aus'}</span>
+                </button>
+
+                <select
+                  value={selectedProp.sceneId ?? ''}
+                  onChange={(e) => updateSelectedProp(selectedProp.id, { sceneId: e.target.value || undefined })}
+                  className="px-2 py-1 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 max-w-[200px]"
+                  title="Optionale Szene, die im Spiel-Modus mit E vor diesem Objekt gestartet wird"
+                >
+                  <option value="">— Keine Szene (E: inaktiv) —</option>
+                  {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => startPropMoveByIdRef.current(selectedProp.id)}
+                    className="px-2.5 py-1 bg-amber-950/60 hover:bg-amber-800 text-amber-200 border border-amber-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                    title="Objekt neu positionieren"
+                  >
+                    <Move size={12} />
+                    <span>Verschieben</span>
+                  </button>
+                  {entry && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void startPlacement(selectedProp.kind, entry, {
+                          initialRotationY: selectedProp.rotationY,
+                          initialScale: scaleVal,
+                          initialOffsetY: offsetYVal,
+                        });
+                      }}
+                      className="px-2.5 py-1 bg-sky-950/60 hover:bg-sky-800 text-sky-200 border border-sky-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                      title="Kopie mit gleicher Größe & Drehung platzieren"
+                    >
+                      <Copy size={12} />
+                      <span>Duplizieren</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={removeSelectedProp}
+                    className="px-2 py-1 bg-rose-950/70 hover:bg-rose-800 text-rose-200 border border-rose-700/60 rounded-lg text-xs font-semibold transition-colors"
+                    title="Objekt entfernen"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPropId(null)}
+                    className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs font-semibold transition-colors"
+                  >
+                    Schließen
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* TRANSIENT HINT PILL (e.g. door leads nowhere) */}
       {portalHint && (
         <div className="absolute inset-x-0 top-28 flex justify-center px-4 pointer-events-none z-30">
@@ -5633,16 +6536,22 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           floorLibrary={floorLibrary}
           wallLibrary={wallLibrary}
           doorLibrary={doorLibrary}
+          buildingLibrary={buildingLibrary}
+          propLibrary={propLibrary}
           floorPlacedCount={floorPlacedCount}
           wallPlacedCount={wallPlacedCount}
           doorPlacedCount={doorPlacedCount}
+          buildingPlacedCount={buildingPlacedCount}
+          propPlacedCount={propPlacedCount}
           onStartChunkPlacement={(type, entry) => { void startPlacement(type, entry); }}
           onRemoveChunkEntry={(id, isProjectAsset) => { void removeChunkLibraryEntry(id, isProjectAsset); }}
           onClearPlacementsOfType={(type) => { void clearPlacementsOfType(type); }}
           onUploadChunk={(type) => {
             if (type === 'floor') floorFileInputRef.current?.click();
             else if (type === 'wall') wallFileInputRef.current?.click();
-            else doorFileInputRef.current?.click();
+            else if (type === 'door') doorFileInputRef.current?.click();
+            else if (type === 'building') buildingFileInputRef.current?.click();
+            else propFileInputRef.current?.click();
           }}
           baseFloor={{
             loaded: customFloorLoaded,

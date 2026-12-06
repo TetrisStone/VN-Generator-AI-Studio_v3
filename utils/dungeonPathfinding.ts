@@ -243,3 +243,66 @@ export function findDungeonPath(
   path.reverse();
   return path;
 }
+
+export interface PropFootprintObstacle {
+  worldX: number;
+  worldZ: number;
+  /** Unrotated horizontal half-extent along local X (already scaled) */
+  halfX: number;
+  /** Unrotated horizontal half-extent along local Z (already scaled) */
+  halfZ: number;
+  /** Rotation around Y axis in degrees */
+  rotationY: number;
+  blocksMovement?: boolean;
+}
+
+/**
+ * Computes all walkable sub-tile keys ("col,row") blocked by placed 3D buildings/props
+ * using exact 2D oriented bounding box (OBB) overlap against each tile's center.
+ */
+export function computePropBlockedTiles(
+  obstacles: ReadonlyArray<PropFootprintObstacle>,
+  walkable: ReadonlySet<string>,
+  tileSize: number = 8.0 / 3,
+  characterPadding: number = 0.22
+): Set<string> {
+  const blocked = new Set<string>();
+  if (obstacles.length === 0 || walkable.size === 0) return blocked;
+
+  const active = obstacles.filter(o => o.blocksMovement !== false);
+  if (active.length === 0) return blocked;
+
+  const prepped = active.map(o => {
+    const rad = -(o.rotationY * Math.PI) / 180;
+    return {
+      worldX: o.worldX,
+      worldZ: o.worldZ,
+      cos: Math.cos(rad),
+      sin: Math.sin(rad),
+      extX: Math.max(0.15, o.halfX) + characterPadding,
+      extZ: Math.max(0.15, o.halfZ) + characterPadding,
+    };
+  });
+
+  for (const key of walkable) {
+    const comma = key.indexOf(',');
+    if (comma === -1) continue;
+    const col = Number(key.slice(0, comma));
+    const row = Number(key.slice(comma + 1));
+    const tx = col * tileSize;
+    const tz = row * tileSize;
+
+    for (const o of prepped) {
+      const dx = tx - o.worldX;
+      const dz = tz - o.worldZ;
+      const localX = dx * o.cos + dz * o.sin;
+      const localZ = -dx * o.sin + dz * o.cos;
+      if (Math.abs(localX) < o.extX && Math.abs(localZ) < o.extZ) {
+        blocked.add(key);
+        break;
+      }
+    }
+  }
+
+  return blocked;
+}

@@ -4,7 +4,9 @@ import {
   ChevronDown,
   ChevronRight,
   DoorClosed,
+  Home,
   Move,
+  Package,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -33,19 +35,23 @@ export interface DungeonBuilderSidebarProps {
 
   // Placement state
   placementMode: {
-    type: 'floor' | 'wall' | 'door' | 'npc' | 'enemy';
+    type: 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'npc' | 'enemy';
     libId: string;
     rotationY: number;
   } | null;
   onCancelPlacement: () => void;
 
-  // Chunks (project-wide Assets + legacy local)
+  // Chunks & free-placed 3D props (project-wide Assets + legacy local)
   floorLibrary: SidebarChunkItem[];
   wallLibrary: SidebarChunkItem[];
   doorLibrary: SidebarChunkItem[];
+  buildingLibrary: SidebarChunkItem[];
+  propLibrary: SidebarChunkItem[];
   floorPlacedCount: number;
   wallPlacedCount: number;
   doorPlacedCount: number;
+  buildingPlacedCount: number;
+  propPlacedCount: number;
   onStartChunkPlacement: (type: DungeonChunkType, entry: SidebarChunkItem) => void;
   onRemoveChunkEntry: (id: string, isProjectAsset: boolean) => void;
   onClearPlacementsOfType: (type: DungeonChunkType) => void;
@@ -125,7 +131,7 @@ export interface DungeonBuilderSidebarProps {
   onResetToCenter: () => void;
 }
 
-type SectionKey = 'floor' | 'wall' | 'door' | 'characters' | 'bestiary' | 'testParty';
+type SectionKey = 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'characters' | 'bestiary' | 'testParty';
 
 const stripExt = (name: string) => name.replace(/\.(glb|gltf)$/i, '');
 
@@ -137,9 +143,13 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
   floorLibrary,
   wallLibrary,
   doorLibrary,
+  buildingLibrary,
+  propLibrary,
   floorPlacedCount,
   wallPlacedCount,
   doorPlacedCount,
+  buildingPlacedCount,
+  propPlacedCount,
   onStartChunkPlacement,
   onRemoveChunkEntry,
   onClearPlacementsOfType,
@@ -168,6 +178,8 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
     floor: true,
     wall: false,
     door: false,
+    building: false,
+    prop: false,
     characters: false,
     bestiary: false,
     testParty: false,
@@ -198,13 +210,14 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
   }
 
   const renderChunkSection = (
-    key: 'floor' | 'wall' | 'door',
+    key: DungeonChunkType,
     title: string,
     icon: React.ReactNode,
     accent: { activeRow: string; badge: string; uploadBtn: string; slider: string },
     items: SidebarChunkItem[],
     placedCount: number,
-    basePanel: React.ReactNode | null
+    basePanel: React.ReactNode | null,
+    hintText?: string
   ) => {
     const isOpen = open[key];
     return (
@@ -299,6 +312,11 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
             )}
 
             {basePanel}
+            {hintText && (
+              <p className="text-[10px] text-gray-500 px-1 pt-0.5 leading-snug">
+                {hintText}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -490,7 +508,41 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
           ) : null
         )}
 
-        {/* 4. CHARAKTERE (NPCs aus Projekt mit 3D-GLB zum Platzieren) */}
+        {/* 4. GEBÄUDE (BUILDINGS) — frei auf Boden-Kacheln platzierbar */}
+        {renderChunkSection(
+          'building',
+          'Gebäude (Buildings)',
+          <Home size={13} className="text-sky-400 shrink-0" />,
+          {
+            activeRow: 'bg-sky-600 border-sky-400 text-white',
+            badge: 'bg-sky-950 text-sky-300 border border-sky-800/70',
+            uploadBtn: 'bg-sky-900/70 hover:bg-sky-600 text-sky-200 hover:text-white border border-sky-700/60',
+            slider: 'accent-sky-500',
+          },
+          buildingLibrary,
+          buildingPlacedCount,
+          null,
+          'Frei auf beliebigen Boden-Kacheln platzierbar. Mausrad dreht, +/- skaliert, Klick im Raum öffnet Größe, Höhe & Szene.'
+        )}
+
+        {/* 5. SONSTIGE ASSETS (PROPS) — frei auf Boden-Kacheln platzierbar */}
+        {renderChunkSection(
+          'prop',
+          'Sonstige Assets',
+          <Package size={13} className="text-teal-400 shrink-0" />,
+          {
+            activeRow: 'bg-teal-600 border-teal-400 text-white',
+            badge: 'bg-teal-950 text-teal-300 border border-teal-800/70',
+            uploadBtn: 'bg-teal-900/70 hover:bg-teal-600 text-teal-200 hover:text-white border border-teal-700/60',
+            slider: 'accent-teal-500',
+          },
+          propLibrary,
+          propPlacedCount,
+          null,
+          'Truhen, Deko & Objekte frei auf Boden-Kacheln setzen (Shift = Raster). Klick im Raum für Größe, Drehung, Kollision & Szene.'
+        )}
+
+        {/* 6. CHARAKTERE (NPCs aus Projekt mit 3D-GLB zum Platzieren) */}
         <div>
           <button
             type="button"

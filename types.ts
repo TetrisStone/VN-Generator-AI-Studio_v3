@@ -428,7 +428,7 @@ export interface AssetItem {
   category: AssetCategory;
   fileUrl: string | null; // Image/Audio/Model ID or DataURL in IndexedDB
   assetType?: 'image' | 'audio' | 'model';
-  /** Chunk role for category === 'dungeon_3d' (floor 8x8m, wall 8m, door) */
+  /** Chunk/prop role for category === 'dungeon_3d' (floor 8x8m, wall 8m, door, building, prop) */
   dungeonChunkType?: DungeonChunkType;
   fileSize?: number;
   characterMeta?: CharacterAssetMeta;
@@ -452,10 +452,12 @@ export interface DungeonSection {
   name: string;
 }
 
-export type DungeonChunkType = 'floor' | 'wall' | 'door';
+export type DungeonStructuralChunkType = 'floor' | 'wall' | 'door';
+export type DungeonPropKind = 'building' | 'prop';
+export type DungeonChunkType = DungeonStructuralChunkType | DungeonPropKind;
 export type DungeonNpcKind = 'npc' | 'enemy';
 
-/** One uploaded chunk GLB file, reusable for arbitrarily many placements */
+/** One uploaded chunk/prop GLB file, reusable for arbitrarily many placements */
 export interface DungeonChunkLibraryEntry {
   id: string;
   type: DungeonChunkType;
@@ -465,10 +467,10 @@ export interface DungeonChunkLibraryEntry {
   dataBase64?: string; // Legacy Data URL fallback
 }
 
-/** One placed chunk copy on the 8m chunk grid (base copies excluded) */
+/** One placed structural chunk copy on the 8m chunk grid (base copies excluded) */
 export interface DungeonChunkPlacement {
   id: string;
-  type: DungeonChunkType;
+  type: DungeonStructuralChunkType;
   libraryId: string;
   cellX: number;
   cellZ: number;
@@ -476,6 +478,31 @@ export interface DungeonChunkPlacement {
   sectionId?: string; // undefined = root section
   portalId?: string; // paired door instance (section transition)
   pairColorIndex?: number;
+}
+
+/** One freely placed 3D building or prop standing on floor tiles */
+export interface DungeonPropPlacement {
+  id: string;
+  kind: DungeonPropKind;
+  libraryId: string;
+  /** World X coordinate on the floor plane (meters) */
+  worldX: number;
+  /** World Z coordinate on the floor plane (meters) */
+  worldZ: number;
+  /** Vertical offset above floor surface (meters, default 0) */
+  offsetY?: number;
+  /** Rotation around Y axis in degrees (0..360) */
+  rotationY: number;
+  /** Scale multiplier relative to category-normalized default size (default 1.0) */
+  scale?: number;
+  /** Dungeon section id; undefined = root section */
+  sectionId?: string;
+  /** Whether overlapping walkable sub-tiles block movement (default true) */
+  blocksMovement?: boolean;
+  /** Optional scene opened when pressing E near this building/prop in Play Mode */
+  sceneId?: string;
+  /** Optional custom label shown in Play Mode interaction HUD */
+  label?: string;
 }
 
 /** One uploaded character GLB (neutral NPC or enemy), re-placable */
@@ -544,6 +571,7 @@ export interface DungeonProject {
   baseCharacter?: DungeonBaseGLB | null;
   chunkLibrary: DungeonChunkLibraryEntry[];
   placedChunks: DungeonChunkPlacement[];
+  placedProps?: DungeonPropPlacement[];
   npcLibrary: DungeonNpcLibraryEntry[];
   placedNpcs: DungeonNpcPlacement[];
   /** Fixed / mandatory character IDs for this dungeon */
