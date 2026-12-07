@@ -18,6 +18,8 @@ import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
 import { AssetManager } from './AssetManager';
 import { AssetSelectorModal } from './AssetSelectorModal';
+import { SceneJsonImportModal } from './SceneJsonImportModal';
+import { serializeSceneForExport } from '../utils/sceneImport';
 
 import { saveAsset } from '../utils/assetStore';
 import { compressImage, ImagePreset } from '../utils/compressImage';
@@ -1916,12 +1918,31 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
         onChange({ effects });
     };
 
+    const handleExportSceneJson = () => {
+        const json = serializeSceneForExport(scene, characters);
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const safeName = (scene.id || scene.name || 'scene').replace(/[^a-zA-Z0-9_-]+/g, '_');
+        a.href = url;
+        a.download = `${safeName}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+    };
+
     return (
         <div className="space-y-6 max-w-3xl vn-panel bg-gray-900/80 p-6">
-            <div className="flex justify-between items-center">
+            <div className="flex justify-between items-center gap-2">
                 <h3 className="text-xl font-bold text-emerald-400">Editing: {scene.name}</h3>
-                <div className="flex gap-2">
-                    <label className="flex items-center gap-2 text-xs bg-gray-800 px-3 py-1 rounded border border-gray-700">
+                <div className="flex items-center gap-2">
+                    <button
+                        onClick={handleExportSceneJson}
+                        className="flex items-center gap-1.5 text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 px-3 py-1.5 rounded border border-gray-700 transition-colors"
+                        title="Szene als JSON exportieren"
+                    >
+                        <Download size={13}/> JSON
+                    </button>
+                    <label className="flex items-center gap-2 text-xs bg-gray-800 px-3 py-1.5 rounded border border-gray-700">
                         <input type="checkbox" checked={scene.isRepeatable} onChange={e => onChange({ isRepeatable: e.target.checked })} />
                         Repeatable
                     </label>
@@ -2076,9 +2097,10 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
                                 {groupChars.map(c => {
                                     const inScene = scene.characters.find((sc) => sc.characterId === c.id);
                                     return (
-                                        <div key={c.id} className={`flex items-center gap-3 p-2 rounded border ${inScene ? 'bg-emerald-900/30 border-emerald-500' : 'bg-gray-900 border-gray-700 opacity-60'}`}>
+                                        <div key={c.id} className={`flex items-start gap-3 p-2 rounded border ${inScene ? 'bg-emerald-900/30 border-emerald-500' : 'bg-gray-900 border-gray-700 opacity-60'}`}>
                                             <input 
                                                 type="checkbox" 
+                                                className="mt-1"
                                                 checked={!!inScene} 
                                                 onChange={(e) => {
                                                     if (e.target.checked) {
@@ -2088,9 +2110,10 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
                                                     }
                                                 }}
                                             />
-                                            <div className="w-28 font-bold truncate text-white text-xs">{c.name}</div>
-                                            <input 
-                                                className="flex-1 bg-transparent border-b border-gray-600 text-xs focus:border-emerald-500 outline-none text-white" 
+                                            <div className="w-28 font-bold truncate text-white text-xs mt-0.5">{c.name}</div>
+                                            <textarea 
+                                                rows={inScene && (inScene.roleInScene?.length || 0) > 90 ? 3 : 1}
+                                                className="flex-1 bg-transparent border-b border-gray-600 text-xs focus:border-emerald-500 outline-none text-white resize-y min-h-[24px]" 
                                                 placeholder="Role in this scene..."
                                                 disabled={!inScene}
                                                 value={inScene?.roleInScene || ''}
@@ -2728,6 +2751,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [isGenerating, setIsGenerating] = useState(false);
     const [scenePrompt, setScenePrompt] = useState("");
+    const [isSceneJsonImportOpen, setIsSceneJsonImportOpen] = useState(false);
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);
     const [isSubSidebarOpen, setIsSubSidebarOpen] = useState(true);
 
@@ -2835,6 +2859,27 @@ export const Editor: React.FC<EditorProps> = (props) => {
         } finally {
             setIsImportingSandbox(false);
         }
+    };
+
+    const handleImportScenesFromJson = (importedScenes: Scene[], newChapters: Chapter[]) => {
+        if (importedScenes.length === 0) return;
+
+        if (newChapters.length > 0) {
+            props.onUpdateChapters([...props.chapters, ...newChapters]);
+        }
+
+        const merged = [...props.scenes];
+        for (const incoming of importedScenes) {
+            const idx = merged.findIndex(s => s.id === incoming.id);
+            if (idx >= 0) {
+                merged[idx] = { ...merged[idx], ...incoming };
+            } else {
+                merged.push(incoming);
+            }
+        }
+
+        props.onUpdateScenes(merged);
+        setSelectedId(importedScenes[0].id);
     };
 
     const handleGenerateScene = async () => {
@@ -3464,6 +3509,14 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                         }]); 
                                         setSelectedId(id); 
                                     }}><Plus size={14}/> {t('add.scene')}</Button>
+                                    <Button
+                                        variant="secondary"
+                                        className="py-1.5 px-2.5 text-sm"
+                                        title={t('scenes.import.json')}
+                                        onClick={() => setIsSceneJsonImportOpen(true)}
+                                    >
+                                        <Upload size={14}/>
+                                    </Button>
                                     <Button 
                                         className="bg-emerald-600 hover:bg-emerald-500 shadow-emerald-500/20 py-1.5" 
                                         title="Auto-Generate Scene from Story Log"
@@ -3804,6 +3857,14 @@ export const Editor: React.FC<EditorProps> = (props) => {
                 </div>
             </div>
         </div>
+        <SceneJsonImportModal
+            isOpen={isSceneJsonImportOpen}
+            onClose={() => setIsSceneJsonImportOpen(false)}
+            existingScenes={props.scenes}
+            characters={props.characters}
+            chapters={props.chapters}
+            onImport={handleImportScenesFromJson}
+        />
         </WorldInfoContext.Provider>
     );
 };
