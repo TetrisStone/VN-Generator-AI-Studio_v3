@@ -9,6 +9,7 @@ import { AsyncVideo } from './ui/AsyncVideo';
 import { generateComfyImageBlob, prepareComfyWorkflow, getAvailableLoras, getAvailableCheckpoints } from '../services/comfyService';
 import { saveAsset } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
+import { computeStageLayout, parseDialogueSegments } from '../utils/vnStage';
 
 const KEY_MOMENT_THRESHOLD = 5;
 const COMFY_STANDARD_PROMPT = "masterpiece, best quality, score_9, anime, simple_background";
@@ -180,17 +181,18 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     setComfyParticipants('');
   };
 
-  const hasPortraitImage = (c: Character) =>
-    !!c.imageSrc || !!(c.emotions && Object.values(c.emotions).some(v => !!v));
-
-  // Logic: Visible characters are strictly those with an imageSrc or any emotion image.
-  // The player character is shown on stage only if explicitly enabled per project.
-  const visibleCharacters = [
-    ...activeCharacters.filter(hasPortraitImage),
-    ...(playerCharacter && playerCharacter.showPlayerPortraitInScene && hasPortraitImage(playerCharacter)
-      ? [playerCharacter]
-      : []),
-  ];
+  // Dynamic VN stage casting: show at most 3 portraits at once (respecting startOnStage & LRU speaker rotation)
+  // and track which portrait currently has foreground speaker focus.
+  const { stageCharacters, activeSpeakerId } = React.useMemo(
+    () =>
+      computeStageLayout({
+        scene: currentScene,
+        activeNpcCharacters: activeCharacters,
+        playerCharacter,
+        history: state.history,
+      }),
+    [currentScene, activeCharacters, playerCharacter, state.history]
+  );
 
   // Derive latest emotion for each character from chat history
   const latestEmotions = React.useMemo(() => {
@@ -783,36 +785,52 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
           ))}
       </div>
 
-      {/* Character Layer - Full-body portraits anchored to the bottom edge */}
-      {/* We use visibleCharacters map to ensure characters without portraits don't take up layout space */}
+      {/* Character Layer - Full-body portraits anchored to the bottom edge (max 3 on stage, dynamic speaker focus) */}
       <div className="absolute bottom-0 left-0 right-0 z-20 flex justify-center items-end px-10 h-[92vh] pointer-events-none">
-        {visibleCharacters.map((char, idx) => {
+        {stageCharacters.map((char, idx) => {
            const currentEmotion = latestEmotions[char.id] || 'idle';
            let currentSrc = char.imageSrc;
            if (currentEmotion !== 'idle' && char.emotions && char.emotions[currentEmotion as keyof typeof char.emotions]) {
                currentSrc = char.emotions[currentEmotion as keyof typeof char.emotions] || char.imageSrc;
            }
 
+           const hasSpeakerFocus = activeSpeakerId !== null;
+           const isActiveSpeaker = hasSpeakerFocus && char.id === activeSpeakerId;
+           const isBackgroundChar = hasSpeakerFocus && !isActiveSpeaker;
+
+           const filterStyle = state.isProcessing
+             ? (isBackgroundChar ? 'brightness(0.48) saturate(0.8)' : 'brightness(0.75)')
+             : isActiveSpeaker
+               ? 'brightness(1.04)'
+               : isBackgroundChar
+                 ? 'brightness(0.6) saturate(0.82)'
+                 : 'brightness(1)';
+
+           const transformStyle = isActiveSpeaker
+             ? 'scale(1.04) translateY(0px)'
+             : isBackgroundChar
+               ? 'scale(0.93) translateY(10px)'
+               : 'scale(1) translateY(0px)';
+
            return (
-             <div 
-                key={char.id} 
-                className="relative transition-transform duration-500 transform flex items-end"
-                style={{ 
-                   zIndex: 20 + idx, 
+             <div
+                key={char.id}
+                className="relative transition-all duration-500 ease-out transform flex items-end animate-in fade-in"
+                style={{
+                   zIndex: isActiveSpeaker ? 35 : 20 + idx,
                    marginLeft: idx > 0 ? '-50px' : '0',
-                   filter: state.isProcessing ? 'brightness(0.7)' : 'brightness(1)' 
+                   filter: filterStyle,
+                   transform: transformStyle,
+                   opacity: isBackgroundChar ? 0.92 : 1,
                 }}
              >
                 {currentSrc && (
-                  <AsyncImage 
-                    src={currentSrc} 
-                    alt={char.name} 
+                  <AsyncImage
+                    src={currentSrc}
+                    alt={char.name}
                     className="max-h-[90vh] w-auto object-contain object-bottom drop-shadow-2xl"
                   />
                 )}
-               <div className="absolute bottom-[27vh] left-0 right-0 text-center">
-                  <span className="bg-black/60 text-white px-2 py-0.5 rounded text-xs md:text-sm backdrop-blur-sm">{char.name}</span>
-               </div>
              </div>
            );
         })}
@@ -845,6 +863,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
               const char = characters.find(c => c.id === msg.characterId);
               const isUser = msg.sender === 'user';
               const isSystem = msg.sender === 'system';
+              const isNarrator = !isUser && !isSystem && (msg.characterId === 'narrator' || !char);
               
               if (isSystem) return (
                 <div key={i} className="text-center my-2 md:my-3 px-4 md:px-8">
@@ -857,27 +876,54 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
               // Apply custom visual styles
               const bubbleStyle: React.CSSProperties = {};
               
-              if (!isUser && char) {
+              if (!isUser && !isNarrator && char) {
                   const bgColor = char.bubbleColor || char.rpgColor;
                   if (bgColor) bubbleStyle.backgroundColor = bgColor;
                   bubbleStyle.color = 'white'; 
                   if (char.isItalic) bubbleStyle.fontStyle = 'italic';
               }
 
+              const segments = parseDialogueSegments(msg.text, { parseThoughts: isUser });
+
               return (
                 <div key={i} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-                   <div className="text-[10px] md:text-xs text-gray-200 mb-0.5 md:mb-1 px-1.5 py-0.5 rounded bg-black/55 font-medium shadow-sm">
-                     {isUser ? (playerCharacter?.name || 'You') : (char?.name || 'Unknown')}
+                   <div className={`text-[10px] md:text-xs mb-0.5 md:mb-1 px-1.5 py-0.5 rounded bg-black/55 font-medium shadow-sm ${isNarrator ? 'text-amber-200/90 italic' : 'text-gray-200'}`}>
+                     {isUser ? (playerCharacter?.name || 'You') : isNarrator ? 'Narrator' : char!.name}
                    </div>
                    <div 
                       className={`px-3 py-1.5 md:px-4 md:py-2 rounded-lg max-w-[90%] md:max-w-[85%] text-xs md:text-sm leading-relaxed shadow-md ${
                         isUser 
                           ? 'bg-emerald-600 text-white rounded-br-none' 
-                          : 'bg-gray-800 text-white rounded-bl-none border border-gray-700'
+                          : isNarrator
+                            ? 'bg-black/75 text-gray-200 italic rounded-bl-none border border-white/20 backdrop-blur-sm'
+                            : 'bg-gray-800 text-white rounded-bl-none border border-gray-700'
                       }`}
-                      style={!isUser ? bubbleStyle : undefined}
+                      style={!isUser && !isNarrator ? bubbleStyle : undefined}
                    >
-                     {msg.text}
+                     {segments.map((seg, segIdx) => {
+                       if (seg.type === 'action') {
+                         return (
+                           <span
+                             key={segIdx}
+                             className="italic opacity-75 text-[0.92em]"
+                           >
+                             *{seg.text}*
+                           </span>
+                         );
+                       }
+                       if (seg.type === 'thought') {
+                         return (
+                           <span
+                             key={segIdx}
+                             className="italic opacity-80 text-emerald-100/90 text-[0.94em]"
+                             title="Stiller Gedanke – NPCs hören dies nicht"
+                           >
+                             ({seg.text})
+                           </span>
+                         );
+                       }
+                       return <React.Fragment key={segIdx}>{seg.text}</React.Fragment>;
+                     })}
                    </div>
                 </div>
               );
@@ -932,7 +978,8 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                 <input
                   type="text"
                   className="flex-1 bg-gray-900/75 border border-white/30 rounded-lg px-3 py-2 md:px-4 md:py-3 text-xs md:text-sm text-white placeholder-gray-300 focus:border-emerald-400 outline-none transition-colors"
-                  placeholder={goalReached ? "Keep chatting or leave..." : isLoreLoading ? "Lore wird geladen..." : "What do you say/do?"}
+                  placeholder={goalReached ? "Keep chatting or leave..." : isLoreLoading ? "Lore wird geladen..." : "Sprechen, *Aktion* oder (stiller Gedanke)..."}
+                  title="Normaler Text = laut gesprochen | *Text* = sichtbare Aktion | (Text) = stiller Gedanke (NPCs hören das nicht)"
                   value={userInput}
                   onChange={(e) => setUserInput(e.target.value)}
                   onKeyDown={handleKeyDown}
@@ -944,7 +991,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                    onClick={handleContinueDialogue}
                    disabled={state.isProcessing || isLoreLoading || playingVideo}
                    className="bg-indigo-600/90 hover:bg-indigo-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white px-2.5 py-2 md:px-3.5 md:py-3 rounded-lg border border-indigo-400/40 transition-colors flex items-center justify-center gap-1.5 text-xs md:text-sm font-semibold flex-shrink-0"
-                   title="Zuhören – Charaktere sprechen untereinander weiter"
+                   title="Zuhören – nächsten NPC reagieren lassen"
                 >
                    <FastForward size={15} />
                    <span className="hidden sm:inline">Weiter</span>

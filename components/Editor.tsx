@@ -11,8 +11,9 @@ import { useI18n } from '../utils/i18n';
 import { HERO_CLASSES, getHeroClassDef } from '../battle/classes';
 import { DEFAULT_ENEMY_STATS, DEFAULT_HERO_STATS, DEFAULT_SPARK_STATS } from '../battle/config';
 import { getPlayerFieldRole, isPassivePartyMember } from '../utils/companions';
-import { Trash, Sword, Scaling, Plus, Save, Play, Download, Upload, Monitor, Map as MapIcon, Users, Target, Book, Layout, MessageSquare, Unlock, Lock, Waypoints, Image as ImageIcon, XCircle, Terminal, MapPin, Heart, EyeOff, Video, Music, Sparkles, Loader2, ArrowLeft, Cpu, Check, FolderOpen, ChevronUp, ChevronDown, ExternalLink, X, Move, ChevronLeft, ChevronRight, Search, Compass, Boxes, Castle, Skull } from 'lucide-react';
+import { Trash, Sword, Scaling, Plus, Save, Play, Download, Upload, Monitor, Map as MapIcon, Users, Target, Book, Layout, MessageSquare, Unlock, Lock, Waypoints, Image as ImageIcon, XCircle, Terminal, MapPin, Heart, Eye, EyeOff, Video, Music, Sparkles, Loader2, ArrowLeft, Cpu, Check, FolderOpen, ChevronUp, ChevronDown, ExternalLink, X, Move, ChevronLeft, ChevronRight, Search, Compass, Boxes, Castle, Skull } from 'lucide-react';
 import { CHARACTER_GROUPS, getCharacterGroupKey, getCharacterGroup, CharacterGroupKey } from '../utils/characterUtils';
+import { getMaxInitialStageNpcSlots, hasPortraitImage } from '../utils/vnStage';
 import { generateAutoScene, generateLoreTeaser } from '../services/geminiService';
 import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
@@ -2075,60 +2076,122 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
             </div>
 
             <div className="bg-gray-800 p-4 rounded-xl border border-gray-700">
-                <label className="flex items-center gap-2 text-sm font-bold text-emerald-400 mb-4"><Users size={18} /> CHARACTERS & ROLES</label>
                 {(() => {
                     const playerChar = characters.find(c => c.isPlayer);
-                    if (!playerChar) return null;
+                    const maxInitialNpcSlots = getMaxInitialStageNpcSlots(playerChar);
+                    const markedStageCount = scene.characters.filter(sc => {
+                        if (!sc.startOnStage) return false;
+                        const ch = characters.find(c => c.id === sc.characterId && !c.isPlayer);
+                        return hasPortraitImage(ch);
+                    }).length;
+
                     return (
-                        <div className="mb-4 px-3 py-2 rounded-lg bg-indigo-950/50 border border-indigo-500/40 text-xs text-indigo-200 flex items-center justify-between gap-2">
-                            <span>🎮 <b>Spieler-Charakter: {playerChar.name}</b> — nimmt automatisch als Spieler teil (wird nicht von der KI gesteuert).</span>
-                        </div>
-                    );
-                })()}
-                <div className="space-y-4">
-                    {CHARACTER_GROUPS.map(group => {
-                        const groupChars = characters.filter(c => !c.isPlayer && getCharacterGroupKey(c) === group.id);
-                        if (groupChars.length === 0) return null;
-                        return (
-                            <div key={group.id} className="space-y-1.5">
-                                <div className="text-xs font-bold text-gray-400 flex items-center gap-1.5 pb-1 border-b border-gray-700/60">
-                                    <span>{group.icon}</span> <span>{group.label}</span>
+                        <>
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                                <label className="flex items-center gap-2 text-sm font-bold text-emerald-400">
+                                    <Users size={18} /> CHARACTERS &amp; ROLES
+                                </label>
+                                <span
+                                    className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-gray-900 border border-gray-700 text-gray-300"
+                                    title="Wähle mit dem Augen-Symbol aus, welche Charaktere direkt am Szenenstart vorne sichtbar sind. Ohne Auswahl werden automatisch die ersten Charaktere gezeigt."
+                                >
+                                    <Eye size={12} className="text-emerald-400" />
+                                    {markedStageCount > 0
+                                        ? `Start-Bühne: ${markedStageCount}/${maxInitialNpcSlots}`
+                                        : `Start-Bühne: Auto (erste ${maxInitialNpcSlots})`}
+                                </span>
+                            </div>
+                            {playerChar && (
+                                <div className="mb-4 px-3 py-2 rounded-lg bg-indigo-950/50 border border-indigo-500/40 text-xs text-indigo-200 flex items-center justify-between gap-2">
+                                    <span>
+                                        🎮 <b>Spieler-Charakter: {playerChar.name}</b> — nimmt automatisch als Spieler teil (wird nicht von der KI gesteuert).
+                                        {playerChar.showPlayerPortraitInScene && hasPortraitImage(playerChar) && (
+                                            <span className="text-indigo-300/90"> (Portrait belegt 1 von 3 Bühnenplätzen)</span>
+                                        )}
+                                    </span>
                                 </div>
-                                {groupChars.map(c => {
-                                    const inScene = scene.characters.find((sc) => sc.characterId === c.id);
+                            )}
+                            <div className="space-y-4">
+                                {CHARACTER_GROUPS.map(group => {
+                                    const groupChars = characters.filter(c => !c.isPlayer && getCharacterGroupKey(c) === group.id);
+                                    if (groupChars.length === 0) return null;
                                     return (
-                                        <div key={c.id} className={`flex items-start gap-3 p-2 rounded border ${inScene ? 'bg-emerald-900/30 border-emerald-500' : 'bg-gray-900 border-gray-700 opacity-60'}`}>
-                                            <input 
-                                                type="checkbox" 
-                                                className="mt-1"
-                                                checked={!!inScene} 
-                                                onChange={(e) => {
-                                                    if (e.target.checked) {
-                                                        onChange({ characters: [...scene.characters, { characterId: c.id, roleInScene: 'Default' }] });
-                                                    } else {
-                                                        onChange({ characters: scene.characters.filter((sc) => sc.characterId !== c.id) });
-                                                    }
-                                                }}
-                                            />
-                                            <div className="w-28 font-bold truncate text-white text-xs mt-0.5">{c.name}</div>
-                                            <textarea 
-                                                rows={inScene && (inScene.roleInScene?.length || 0) > 90 ? 3 : 1}
-                                                className="flex-1 bg-transparent border-b border-gray-600 text-xs focus:border-emerald-500 outline-none text-white resize-y min-h-[24px]" 
-                                                placeholder="Role in this scene..."
-                                                disabled={!inScene}
-                                                value={inScene?.roleInScene || ''}
-                                                onChange={(e) => {
-                                                    const newChars = scene.characters.map((sc) => sc.characterId === c.id ? { ...sc, roleInScene: e.target.value } : sc);
-                                                    onChange({ characters: newChars });
-                                                }}
-                                            />
+                                        <div key={group.id} className="space-y-1.5">
+                                            <div className="text-xs font-bold text-gray-400 flex items-center gap-1.5 pb-1 border-b border-gray-700/60">
+                                                <span>{group.icon}</span> <span>{group.label}</span>
+                                            </div>
+                                            {groupChars.map(c => {
+                                                const inScene = scene.characters.find((sc) => sc.characterId === c.id);
+                                                const canShowPortrait = hasPortraitImage(c);
+                                                const isStartOnStage = !!inScene?.startOnStage;
+                                                const stageFull = !isStartOnStage && markedStageCount >= maxInitialNpcSlots;
+
+                                                return (
+                                                    <div key={c.id} className={`flex items-start gap-3 p-2 rounded border ${inScene ? 'bg-emerald-900/30 border-emerald-500' : 'bg-gray-900 border-gray-700 opacity-60'}`}>
+                                                        <input 
+                                                            type="checkbox" 
+                                                            className="mt-1"
+                                                            checked={!!inScene} 
+                                                            onChange={(e) => {
+                                                                if (e.target.checked) {
+                                                                    onChange({ characters: [...scene.characters, { characterId: c.id, roleInScene: 'Default' }] });
+                                                                } else {
+                                                                    onChange({ characters: scene.characters.filter((sc) => sc.characterId !== c.id) });
+                                                                }
+                                                            }}
+                                                        />
+                                                        <div className="w-28 font-bold truncate text-white text-xs mt-0.5">{c.name}</div>
+                                                        <textarea 
+                                                            rows={inScene && (inScene.roleInScene?.length || 0) > 90 ? 3 : 1}
+                                                            className="flex-1 bg-transparent border-b border-gray-600 text-xs focus:border-emerald-500 outline-none text-white resize-y min-h-[24px]" 
+                                                            placeholder="Role in this scene..."
+                                                            disabled={!inScene}
+                                                            value={inScene?.roleInScene || ''}
+                                                            onChange={(e) => {
+                                                                const newChars = scene.characters.map((sc) => sc.characterId === c.id ? { ...sc, roleInScene: e.target.value } : sc);
+                                                                onChange({ characters: newChars });
+                                                            }}
+                                                        />
+                                                        {inScene && canShowPortrait && (
+                                                            <button
+                                                                type="button"
+                                                                disabled={stageFull}
+                                                                onClick={() => {
+                                                                    const newChars = scene.characters.map((sc) =>
+                                                                        sc.characterId === c.id
+                                                                            ? { ...sc, startOnStage: !sc.startOnStage }
+                                                                            : sc
+                                                                    );
+                                                                    onChange({ characters: newChars });
+                                                                }}
+                                                                className={`mt-0.5 p-1.5 rounded border text-xs transition-colors flex-shrink-0 ${
+                                                                    isStartOnStage
+                                                                        ? 'bg-emerald-600/35 border-emerald-400 text-emerald-200 hover:bg-emerald-600/50'
+                                                                        : stageFull
+                                                                            ? 'bg-gray-900/60 border-gray-700 text-gray-600 cursor-not-allowed'
+                                                                            : 'bg-gray-800 border-gray-600 text-gray-400 hover:text-white hover:border-gray-400'
+                                                                }`}
+                                                                title={
+                                                                    isStartOnStage
+                                                                        ? 'Am Szenenstart sichtbar (klicken zum Entfernen)'
+                                                                        : stageFull
+                                                                            ? `Maximal ${maxInitialNpcSlots} Start-Charaktere gewählt – erst einen anderen abwählen`
+                                                                            : `Am Szenenstart vorne anzeigen (max. ${maxInitialNpcSlots})`
+                                                                }
+                                                            >
+                                                                {isStartOnStage ? <Eye size={14} /> : <EyeOff size={14} />}
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
                                     );
                                 })}
                             </div>
-                        );
-                    })}
-                </div>
+                        </>
+                    );
+                })()}
             </div>
 
             <div className="bg-gray-800 p-4 rounded-xl border border-gray-700">

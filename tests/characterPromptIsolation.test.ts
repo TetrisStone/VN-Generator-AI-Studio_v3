@@ -72,7 +72,7 @@ describe('Character alias mapping and prompt isolation', () => {
     expect(output).not.toContain('<lore>\n\n  </lore>');
   });
 
-  it('maps characterResponses and relationshipUpdates from aliases back to real UUIDs', () => {
+  it('maps single-speaker characterResponse and caps legacy multi-entry arrays to 1 speaker', () => {
     const chars = [
       { id: '11111111-1111-1111-1111-111111111111', name: 'Anna' },
       { id: '22222222-2222-2222-2222-222222222222', name: 'Ben' },
@@ -80,14 +80,10 @@ describe('Character alias mapping and prompt isolation', () => {
     const aliasMap = createCharacterAliasMap(chars);
     const activeIds = chars.map(c => c.id);
 
-    const validated = validateAndSanitizeGameTurnResponse(
+    // Primary single-speaker object schema
+    const singleValidated = validateAndSanitizeGameTurnResponse(
       {
-        characterResponses: [
-          { characterId: 'anna', emotion: 'happy', text: 'Hallo!' },
-          { characterId: 'ben', emotion: 'invalid_emotion', text: 'Na?' },
-          { characterId: 'narrator', emotion: 'idle', text: 'Stille.' },
-          { characterId: 'hallucinated', emotion: 'idle', text: 'Ignorieren.' },
-        ],
+        characterResponse: { characterId: 'ben', emotion: 'invalid_emotion', text: '  Na?  ' },
         relationshipUpdates: [
           { characterId: 'anna', change: 5, reason: 'Freundliche Begrüßung' },
           { characterId: 'narrator', change: 10, reason: 'Ungültig für Narrator' },
@@ -98,14 +94,31 @@ describe('Character alias mapping and prompt isolation', () => {
       aliasMap
     );
 
-    expect(validated).not.toBeNull();
-    expect(validated!.characterResponses).toEqual([
-      { characterId: '11111111-1111-1111-1111-111111111111', emotion: 'happy', text: 'Hallo!' },
+    expect(singleValidated).not.toBeNull();
+    expect(singleValidated!.characterResponses).toEqual([
       { characterId: '22222222-2222-2222-2222-222222222222', emotion: 'idle', text: 'Na?' },
-      { characterId: 'narrator', emotion: 'idle', text: 'Stille.' },
     ]);
-    expect(validated!.relationshipUpdates).toEqual([
+    expect(singleValidated!.relationshipUpdates).toEqual([
       { characterId: '11111111-1111-1111-1111-111111111111', change: 5, reason: 'Freundliche Begrüßung' },
+    ]);
+
+    // Legacy array fallback is strictly capped to 1 speaker and skips hallucinated entries
+    const legacyValidated = validateAndSanitizeGameTurnResponse(
+      {
+        characterResponses: [
+          { characterId: 'hallucinated', emotion: 'idle', text: 'Ignorieren.' },
+          { characterId: 'anna', emotion: 'happy', text: 'Hallo!' },
+          { characterId: 'ben', emotion: 'angry', text: 'Zweiter Sprecher wird abgeschnitten.' },
+        ],
+        sceneGoalReached: false,
+      },
+      activeIds,
+      aliasMap
+    );
+
+    expect(legacyValidated).not.toBeNull();
+    expect(legacyValidated!.characterResponses).toEqual([
+      { characterId: '11111111-1111-1111-1111-111111111111', emotion: 'happy', text: 'Hallo!' },
     ]);
   });
 

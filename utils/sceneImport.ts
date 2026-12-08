@@ -9,6 +9,7 @@ export interface ImportedCharacterMapping {
   rawCharacterId?: string;
   rawName?: string;
   roleInScene: string;
+  startOnStage?: boolean;
   matchedCharacterId: string | null;
   matchedCharacterName: string | null;
   matchSource: CharacterMatchSource;
@@ -195,6 +196,7 @@ function parseCharacterEntries(
       asOptionalString(obj.role) ??
       asOptionalString(obj.instructions) ??
       '';
+    const startOnStage = typeof obj.startOnStage === 'boolean' ? obj.startOnStage : undefined;
 
     const { character, source } = matchCharacter(rawCharacterId, rawName, projectCharacters);
     mappings.push({
@@ -202,6 +204,7 @@ function parseCharacterEntries(
       rawCharacterId: rawCharacterId?.trim() || undefined,
       rawName: rawName?.trim() || undefined,
       roleInScene,
+      ...(startOnStage !== undefined ? { startOnStage } : {}),
       matchedCharacterId: character?.id ?? null,
       matchedCharacterName: character?.name ?? null,
       matchSource: source,
@@ -355,6 +358,9 @@ export function buildSceneFromDraft(
           ? `${existing.roleInScene}\n\n${mapping.roleInScene}`
           : mapping.roleInScene;
       }
+      if (existing && mapping.startOnStage) {
+        existing.startOnStage = true;
+      }
       continue;
     }
 
@@ -362,6 +368,7 @@ export function buildSceneFromDraft(
     resolvedChars.push({
       characterId: resolvedId,
       roleInScene: mapping.roleInScene,
+      ...(mapping.startOnStage !== undefined ? { startOnStage: mapping.startOnStage } : {}),
     });
   }
 
@@ -426,6 +433,7 @@ export function serializeSceneForExport(scene: Scene, characters: Character[]): 
       characterId: sc.characterId,
       name: charById.get(sc.characterId)?.name ?? '',
       roleInScene: sc.roleInScene ?? '',
+      ...(sc.startOnStage ? { startOnStage: true } : {}),
     })),
   };
 

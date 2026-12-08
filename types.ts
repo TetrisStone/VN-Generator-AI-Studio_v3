@@ -2,6 +2,8 @@
 export interface SceneCharacterConfig {
   characterId: string;
   roleInScene?: string;
+  /** If true, this character starts visible on the VN stage (up to 3 total stage portraits). */
+  startOnStage?: boolean;
 }
 
 export type CompanionEffectAction = 'join' | 'leave' | 'unavailable' | 'available';

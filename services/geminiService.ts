@@ -517,36 +517,109 @@ export function formatPlayerPrompt(playerChar?: Pick<Character, 'name' | 'defaul
   return `PLAYER CHARACTER (Controlled by the User):\n<player name="${safeName}">\n${sections.join('\n')}\n</player>\n`;
 }
 
-function buildResponseSchema(activeCharacterIds: string[]): Schema {
-  // 'narrator' and 'system' always allowed for narration and system messages
-  const allowedCharacterIds = Array.from(new Set([...activeCharacterIds, 'narrator', 'system']));
+export interface LastTurnSpeaker {
+  kind: 'scene_start' | 'player' | 'npc' | 'narrator';
+  id?: string;
+  alias?: string;
+  name?: string;
+  label: string;
+}
+
+/**
+ * Inspects the most recent message in chat history to tell the LLM who just spoke
+ * and to decide whether 'narrator' should be temporarily locked out of the schema.
+ */
+export function getLastTurnSpeaker(
+  history: ReadonlyArray<ChatMessage>,
+  allCharacters: ReadonlyArray<Pick<Character, 'id' | 'name'>>,
+  aliasMap: CharacterAliasMap,
+  playerDisplayLabel: string = 'Player'
+): LastTurnSpeaker {
+  if (!history || history.length === 0) {
+    return { kind: 'scene_start', label: 'Scene start (intro description)' };
+  }
+  const lastMsg = history[history.length - 1];
+  if (!lastMsg || lastMsg.sender === 'system') {
+    return { kind: 'scene_start', label: 'Scene start (intro description)' };
+  }
+  if (lastMsg.sender === 'user') {
+    return { kind: 'player', label: playerDisplayLabel };
+  }
+  if (lastMsg.characterId === 'narrator' || lastMsg.characterId === 'system' || !lastMsg.characterId) {
+    return { kind: 'narrator', id: 'narrator', label: 'Narrator' };
+  }
+  const speaker = allCharacters.find(c => c.id === lastMsg.characterId);
+  if (!speaker) {
+    return { kind: 'narrator', id: 'narrator', label: 'Narrator' };
+  }
+  const alias = aliasMap.idToAlias.get(speaker.id);
+  return {
+    kind: 'npc',
+    id: speaker.id,
+    alias,
+    name: speaker.name,
+    label: alias ? `${speaker.name} [id="${alias}"]` : speaker.name,
+  };
+}
+
+/**
+ * Variante 1 (Narrator-Schranke):
+ * - If no NPCs are present in the scene, 'narrator' must be allowed.
+ * - Immediately after the scene intro description ('scene_start') or immediately after
+ *   a 'narrator' turn, 'narrator' is removed from the schema enum so an NPC is guaranteed
+ *   to speak next.
+ * - Otherwise, 'narrator' remains available only for rare external events.
+ */
+export function shouldAllowNarrator(
+  activeCharacterIds: ReadonlyArray<string>,
+  lastSpeaker: Pick<LastTurnSpeaker, 'kind'>
+): boolean {
+  if (activeCharacterIds.length === 0) return true;
+  if (lastSpeaker.kind === 'scene_start' || lastSpeaker.kind === 'narrator') return false;
+  return true;
+}
+
+export function buildResponseSchema(
+  activeCharacterIds: string[],
+  options?: { allowNarrator?: boolean }
+): Schema {
+  const allowNarrator = options?.allowNarrator ?? (activeCharacterIds.length === 0);
+  const allowedCharacterIds = Array.from(
+    new Set(
+      allowNarrator || activeCharacterIds.length === 0
+        ? [...activeCharacterIds, 'narrator']
+        : [...activeCharacterIds]
+    )
+  );
   const relationshipCharacterIds = activeCharacterIds.length > 0
     ? Array.from(new Set(activeCharacterIds))
     : allowedCharacterIds;
-  
+
   return {
     type: Type.OBJECT,
     properties: {
-      characterResponses: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            characterId: {
-              type: Type.STRING,
-              enum: allowedCharacterIds,
-              description: "Exact 'id' attribute of the speaking <character> block, or 'narrator' for descriptive narration.",
-            },
-            emotion: {
-              type: Type.STRING,
-              enum: [...EMOTION_ENUM],
-              description: "Emotion of the character during this line. Use 'idle' for normal/neutral state.",
-            },
-            text: { type: Type.STRING, description: "The dialogue line or narration." },
+      characterResponse: {
+        type: Type.OBJECT,
+        properties: {
+          characterId: {
+            type: Type.STRING,
+            enum: allowedCharacterIds,
+            description: allowNarrator && activeCharacterIds.length > 0
+              ? "Exact 'id' attribute of the ONE speaking <character> block. Strongly prefer an NPC; use 'narrator' ONLY for major external events not caused by an NPC."
+              : "Exact 'id' attribute of the ONE speaking <character> block.",
           },
-          required: ["characterId", "text"],
+          emotion: {
+            type: Type.STRING,
+            enum: [...EMOTION_ENUM],
+            description: "Emotion of the speaking character during this line. Use 'idle' for normal/neutral state.",
+          },
+          text: {
+            type: Type.STRING,
+            description: "Spoken dialogue of this single character (1–3 crisp sentences). Wrap any brief physical action or gesture in *asterisks*.",
+          },
         },
-        description: "List of responses from characters in the scene. Can be empty if only narrator speaks or no one speaks.",
+        required: ["characterId", "text"],
+        description: "The single response for this turn (exactly ONE speaking character).",
       },
       relationshipUpdates: {
         type: Type.ARRAY,
@@ -574,7 +647,7 @@ function buildResponseSchema(activeCharacterIds: string[]): Schema {
         description: "Brief explanation if the scene goal is reached or scene is ending.",
       },
     },
-    required: ["characterResponses", "sceneGoalReached"],
+    required: ["characterResponse", "sceneGoalReached"],
   };
 }
 
@@ -745,13 +818,27 @@ function toOllamaJsonSchema(schema: any): any {
 export function validateAndSanitizeGameTurnResponse(
   rawJson: any,
   activeCharacterIds: string[],
-  aliasMap?: CharacterAliasMap
+  aliasMap?: CharacterAliasMap,
+  options?: { allowNarrator?: boolean }
 ): AIResponse | null {
   if (!rawJson || typeof rawJson !== 'object') return null;
-  if (!Array.isArray(rawJson.characterResponses)) return null;
 
+  const rawItems: any[] = [];
+  if (rawJson.characterResponse && typeof rawJson.characterResponse === 'object' && !Array.isArray(rawJson.characterResponse)) {
+    rawItems.push(rawJson.characterResponse);
+  } else if (Array.isArray(rawJson.characterResponses)) {
+    rawItems.push(...rawJson.characterResponses);
+  } else {
+    return null;
+  }
+
+  const allowNarrator = options?.allowNarrator ?? true;
   const activeRealIdSet = new Set(activeCharacterIds);
-  const allowedSet = new Set([...activeCharacterIds, 'narrator', 'system']);
+  const allowedSet = new Set<string>(
+    allowNarrator || activeCharacterIds.length === 0
+      ? [...activeCharacterIds, 'narrator']
+      : [...activeCharacterIds]
+  );
   const validEmotions = new Set<string>(EMOTION_ENUM as readonly string[]);
 
   const resolveSpeakerId = (rawId: unknown): string | null => {
@@ -765,7 +852,7 @@ export function validateAndSanitizeGameTurnResponse(
 
   const validResponses: any[] = [];
 
-  for (const item of rawJson.characterResponses) {
+  for (const item of rawItems) {
     if (!item || typeof item !== 'object') continue;
     const resolvedId = resolveSpeakerId(item.characterId);
     if (!resolvedId) continue;
@@ -778,11 +865,20 @@ export function validateAndSanitizeGameTurnResponse(
     validResponses.push({
       ...item,
       characterId: resolvedId,
-      emotion
+      emotion,
+      text: item.text.trim(),
     });
   }
 
   if (validResponses.length === 0) return null;
+
+  // Strictly enforce a single speaker per turn.
+  // If a model returned a legacy multi-entry array starting with 'narrator' followed by an NPC,
+  // prefer the first actual NPC line instead of letting the narrator steal the turn.
+  const chosenResponse =
+    validResponses.length > 1 && validResponses[0].characterId === 'narrator'
+      ? (validResponses.find(r => activeRealIdSet.has(r.characterId)) ?? validResponses[0])
+      : validResponses[0];
 
   const validRelationshipUpdates = Array.isArray(rawJson.relationshipUpdates)
     ? rawJson.relationshipUpdates
@@ -805,7 +901,7 @@ export function validateAndSanitizeGameTurnResponse(
 
   return {
     ...rawJson,
-    characterResponses: validResponses,
+    characterResponses: [chosenResponse],
     ...(validRelationshipUpdates ? { relationshipUpdates: validRelationshipUpdates } : {}),
     sceneGoalReached: isGoalReached,
     sceneTransitionReason: typeof rawJson.sceneTransitionReason === 'string' ? rawJson.sceneTransitionReason : (typeof rawJson.goalReason === 'string' ? rawJson.goalReason : undefined)
@@ -1665,6 +1761,17 @@ export const generateGameTurn = async (
   const activeCharactersBlock = formatActiveCharactersPrompt(promptCharacters, { hasStoryLog });
   const playerContextBlock = formatPlayerPrompt(playerChar);
   const playerDisplayLabel = playerChar?.name?.trim() ? `${playerChar.name.trim()} (Player)` : 'Player';
+  const activeCharacterIds = promptCharacters.map(c => c.id);
+  const activeAliasIds = promptCharacters.map(c => c.alias);
+
+  const lastSpeaker = getLastTurnSpeaker(history, allCharacters, aliasMap, playerDisplayLabel);
+  const allowNarrator = shouldAllowNarrator(activeCharacterIds, lastSpeaker);
+
+  const narratorPolicyLine = activeCharacterIds.length === 0
+    ? `Use "narrator" since no NPCs are present in this scene.`
+    : allowNarrator
+      ? `NEVER use "narrator" to describe an NPC's facial expression, reaction, gesture, or mood — let the NPC express it directly. Use "narrator" ONLY for major external events not caused by an NPC (e.g., a door bursting open, a distant sound, an abrupt environmental shift). In normal dialogue, ALWAYS pick an NPC.`
+      : `An NPC MUST speak on this turn ("narrator" is disabled for this turn). Do NOT narrate from a third-person narrator perspective.`;
 
   const systemPrompt = `
     You are the Game Master and Engine for a Visual Novel.
@@ -1689,20 +1796,23 @@ export const generateGameTurn = async (
     ${activeCharactersBlock}
     
     INSTRUCTIONS:
-    1. Respond strictly in valid JSON format matching the schema. Use each character's exact 'id' attribute from their <character id="..."> block as "characterId".
-    2. STRICT CHARACTER ISOLATION: Each <character> block applies ONLY to that specific character. NEVER apply one character's <playing_instructions>, personality, speech style, or secrets to another character. Before writing each response line, verify that "characterId" matches the exact character who is speaking.
-    3. STRICT KNOWLEDGE ISOLATION: Each character ONLY knows their own <lore>, their own <known_memories>, and what has been spoken aloud in RECENT CHAT HISTORY. NEVER let a character know events or secrets from another character's <known_memories> or unseen scenes unless someone tells them aloud in this conversation.
-    4. NATURAL GROUP CONVERSATION: Not every present character has to speak on every turn. Prefer 1–3 focused lines per turn rather than having all characters answer the player simultaneously. Characters MUST listen to each other — when generating 2–3 lines, let later lines react directly to the immediately preceding character's statement (agreeing, contradicting, teasing, interrupting, or asking follow-ups) like a real Visual Novel scene.
-    5. CONCISE VN PACING: Keep each dialogue line crisp and readable (typically 1–3 sentences per speech bubble), unless a longer explanation is genuinely required by the story.
-    6. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's action against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
-    7. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
-    8. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
-    9. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes.
+    1. Respond strictly in valid JSON format matching the schema with a single "characterResponse" object for ONE speaker. Use that character's exact 'id' attribute from their <character id="..."> block as "characterId".
+    2. STRICT CHARACTER ISOLATION: Each <character> block applies ONLY to that specific character. NEVER apply one character's <playing_instructions>, personality, speech style, or secrets to another character. Verify that "characterId" matches the exact character who is speaking.
+    3. STRICT KNOWLEDGE ISOLATION: Each character ONLY knows their own <lore>, their own <known_memories>, and what has been spoken aloud or visibly done in RECENT CHAT HISTORY. NEVER let a character know events or secrets from another character's <known_memories> or unseen scenes unless someone tells them aloud in this conversation.
+    4. SINGLE-SPEAKER VN TURN: Output EXACTLY ONE character's response per turn (never combine multiple characters speaking in one text field). Choose the ONE present NPC for whom reacting right now is most natural. If the player addresses a specific NPC by name, that NPC should normally respond — unless another present NPC jumping in first makes strong narrative sense.
+    5. DIRECT VN DIALOGUE & SPARSE STAGE DIRECTIONS: Write crisp, spoken Visual Novel / RPG dialogue (typically 1–3 sentences). Avoid novel-style prose narration. Keep physical actions/gestures minimal and only include one when genuinely meaningful — and ALWAYS wrap any physical action or gesture in *asterisks* (e.g., *runzelt die Stirn* »Das meinst du nicht ernst.«), never blending unspoken prose seamlessly into dialogue. ${narratorPolicyLine}
+    6. PLAYER INPUT CONVENTIONS (SPEECH vs. ACTION vs. SILENT THOUGHTS): In the player's input and chat history, plain text is spoken ALOUD (NPCs hear it), text inside *asterisks* is a VISIBLE physical action/gesture (NPCs can see it), and text inside (parentheses) is a SILENT INTERNAL THOUGHT of the player. NPCs CANNOT hear, read, or sense text inside (parentheses) and MUST NEVER reply to, quote, or acknowledge unspoken thoughts in (parentheses).
+    7. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's spoken words or visible actions (NEVER silent thoughts in parentheses) against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
+    8. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
+    9. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
+    10. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes (or plain spoken text without quotation marks).
   `;
 
   // 2. Format History for Gemini
   const recentHistory = history.slice(-10).map(msg => {
     if (msg.sender === 'user') return `${playerDisplayLabel}: ${msg.text}`;
+    if (msg.sender === 'system') return `[Scene Intro]: ${msg.text}`;
+    if (msg.characterId === 'narrator') return `Narrator: ${msg.text}`;
     const speaker = allCharacters.find(c => c.id === msg.characterId);
     if (!speaker) return `Narrator: ${msg.text}`;
     const alias = aliasMap.idToAlias.get(speaker.id);
@@ -1720,13 +1830,18 @@ export const generateGameTurn = async (
   const currentSituationBlock = `CURRENT SITUATION (most important – always respect this):
     - Location: ${scene.locationName || 'Unknown Location'} – ${locationSummary}
     ${playerChar?.name?.trim() ? `- Player character: ${playerChar.name.trim()}\n    ` : ''}- NPCs present: ${charactersPresentText || 'None'}
+    - Last speaker: ${lastSpeaker.label}
     - Scene goal: ${sceneGoalText}`;
 
   const turnDirectiveBlock = turnMode === 'continue'
-    ? `SCENE CONTINUATION (${playerDisplayLabel} listens silently):
-    The player stays quiet and observes. Continue the scene naturally: let 1–3 present NPCs talk directly to EACH OTHER, react to the last spoken line, or advance the moment. Do NOT invent dialogue or actions for the player.`
+    ? (lastSpeaker.kind === 'npc' && promptCharacters.length > 1
+        ? `SCENE CONTINUATION (${playerDisplayLabel} listens silently):
+    The player stays quiet and observes. Pick ONE present NPC — preferably someone OTHER than ${lastSpeaker.name} — to react directly to ${lastSpeaker.name}'s last statement (agreeing, contradicting, teasing, interrupting, or asking a follow-up). Only let ${lastSpeaker.name} speak again if nobody else would plausibly respond. Do NOT invent dialogue or actions for the player.`
+        : `SCENE CONTINUATION (${playerDisplayLabel} listens silently):
+    The player stays quiet and observes. Let ONE present NPC speak directly to advance the scene naturally. Do NOT invent dialogue or actions for the player.`)
     : `CURRENT PLAYER INPUT (${playerDisplayLabel}):
-    "${currentInput}"`;
+    "${currentInput}"
+    (Reminder: plain text = spoken aloud, *asterisks* = visible action, (parentheses) = SILENT internal thought that NPCs CANNOT hear.)`;
 
   const fullPrompt = `
     ${systemPrompt}
@@ -1742,20 +1857,20 @@ export const generateGameTurn = async (
   console.log("[generateGameTurn] Prompt:", fullPrompt);
 
   try {
-    const activeCharacterIds = promptCharacters.map(c => c.id);
-    const activeAliasIds = promptCharacters.map(c => c.alias);
-    const responseSchema = buildResponseSchema(activeAliasIds);
+    const responseSchema = buildResponseSchema(activeAliasIds, { allowNarrator });
 
     const { json, tokenStats } = await callLLM(worldInfo, fullPrompt, responseSchema, "gemini-3.6-flash", false);
     
-    let validated = validateAndSanitizeGameTurnResponse(json, activeCharacterIds, aliasMap);
+    let validated = validateAndSanitizeGameTurnResponse(json, activeCharacterIds, aliasMap, { allowNarrator });
 
     if (!validated) {
-      console.warn("generateGameTurn: Empty or hallucinated characterResponses. Executing 1 re-prompt...");
-      const rePromptText = `${fullPrompt}\n\nYour previous response contained no visible dialogue. Respond with at least one characterResponse with non-empty text.`;
+      console.warn("generateGameTurn: Empty, disallowed narrator, or hallucinated characterResponse. Executing 1 re-prompt...");
+      const rePromptText = allowNarrator
+        ? `${fullPrompt}\n\nYour previous response contained no valid dialogue. Respond with a valid "characterResponse" object containing a valid characterId and non-empty text.`
+        : `${fullPrompt}\n\nYour previous response was invalid or used 'narrator' when an NPC must speak. Respond with a valid "characterResponse" object using one of these NPC IDs: ${activeAliasIds.join(', ')}.`;
       
       const retryResult = await callLLM(worldInfo, rePromptText, responseSchema, "gemini-3.6-flash", false);
-      validated = validateAndSanitizeGameTurnResponse(retryResult.json, activeCharacterIds, aliasMap);
+      validated = validateAndSanitizeGameTurnResponse(retryResult.json, activeCharacterIds, aliasMap, { allowNarrator });
 
       if (validated) {
         const combinedStats = {
@@ -1769,7 +1884,7 @@ export const generateGameTurn = async (
       return { ...validated, tokenStats } as AIResponse;
     }
 
-    throw new Error("Empty characterResponses after re-prompt.");
+    throw new Error("Empty characterResponse after re-prompt.");
 
   } catch (error: any) {
     console.error("LLM Turn Error:", error);
