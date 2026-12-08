@@ -39,6 +39,7 @@ import { generateSceneSummary } from './services/geminiService';
 import { Loader2, AlertTriangle, X } from 'lucide-react';
 import { extractImagesFromProject } from './utils/migrateImages';
 import { runAssetMigrationV1, MigrationProgress } from './utils/migrateAssets';
+import { pruneDeletedAssetsFromDungeons } from './utils/dungeonCleanup';
 
 // Default Data for quick start
 const DEFAULT_CHAPTERS: Chapter[] = [
@@ -109,6 +110,22 @@ const App: React.FC = () => {
   const [playingDungeonId, setPlayingDungeonId] = useState<string | null>(null);
   const [editorInitialTab, setEditorInitialTab] = useState<EditorTab>('home');
   const [assets, setAssets] = useState<AssetItem[]>([]);
+
+  // When a project-wide 3D dungeon asset is removed, also prune any placements
+  // referencing it across all dungeons so no invisible phantom chunks remain.
+  const handleUpdateAssets = (nextAssets: AssetItem[]) => {
+    const nextIds = new Set(nextAssets.map(a => a.id));
+    const removedDungeonAssets = assets.filter(
+      a => (a.category === 'dungeon_3d' || a.assetType === 'model') && !nextIds.has(a.id)
+    );
+    setAssets(nextAssets);
+    if (removedDungeonAssets.length > 0) {
+      setDungeonProjects(prev => {
+        const res = pruneDeletedAssetsFromDungeons(prev, removedDungeonAssets);
+        return res.changed ? res.dungeons : prev;
+      });
+    }
+  };
   
   // Game Play State
   const [rpgState, setRpgState] = useState<RPGState>({ 
@@ -1296,7 +1313,7 @@ const App: React.FC = () => {
               onUpdateMaps={setMaps}
               dungeonProjects={dungeonProjects}
               onUpdateDungeonProjects={setDungeonProjects}
-              onUpdateAssets={setAssets}
+              onUpdateAssets={handleUpdateAssets}
               onPlay={handleStartNewGame}
               onQuickSave={handleQuickSave}
               onExportProject={handleExportProject}
@@ -1399,7 +1416,7 @@ const App: React.FC = () => {
                 enemies={enemies}
                 scenes={scenes}
                 assets={assets}
-                onUpdateAssets={setAssets}
+                onUpdateAssets={handleUpdateAssets}
                 dungeonProject={dungeonProjects.find(d => d.id === activeDungeonBuildId) || undefined}
                 onBattleActiveChange={setIsDungeonBattleActive}
                 onSaveProject={(patch) => {

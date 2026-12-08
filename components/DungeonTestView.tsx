@@ -55,6 +55,7 @@ import {
   resolvePropInteraction,
   resolveZoneEvent,
 } from '../utils/dungeonEvents';
+import { pruneUnmountedChunks } from '../utils/dungeonCleanup';
 
 interface DungeonTestViewProps {
   onExit: () => void;
@@ -2528,6 +2529,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     setLoadingMessage(type === 'npc' || type === 'enemy'
       ? `Platzierungsmodus: "${labelName}"...`
       : `Platzierungsmodus: "${entry.fileName}"...`);
+    // Restore any in-flight move session before starting a new placement so
+    // switching items mid-move never reuses the old chunk's type/libraryId
+    restoreMoveRef.current?.();
     // Placing something leaves any chunk edit mode
     editModeRef.current = null;
     setEditMode(null);
@@ -3986,6 +3990,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       if (disposed) return;
 
       // 4. Restore chunk library and all previously placed grid copies
+      let prunedOrphans = false;
+      const droppedChunkIds = new Set<string>();
       try {
         const [storedLibrary, storedPlaced, storedSections] = await Promise.all([
           loadDungeonData<ChunkLibraryEntry[]>(CHUNK_LIBRARY_KEY, 'chunkLibrary'),
@@ -4010,6 +4016,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         }
 
         if (Array.isArray(storedPlaced) && storedPlaced.length > 0) {
+          const mountedChunkIds = new Set<string>();
           for (const inst of storedPlaced) {
             if (disposed) return;
             const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
@@ -4018,16 +4025,39 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             const buffer = await loadGlbArrayBuffer(entryRef);
             if (disposed) return;
             if (!buffer) continue;
-            await new Promise<void>((resolve) => {
+            const mounted = await new Promise<boolean>((resolve) => {
               createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (!disposed) placeChunkInstance(inst, gltf.scene);
-                resolve();
-              }, () => resolve());
+                if (disposed) {
+                  resolve(false);
+                  return;
+                }
+                let hasMesh = false;
+                gltf.scene.traverse((child: any) => {
+                  if (child.isMesh) hasMesh = true;
+                });
+                if (!hasMesh) {
+                  resolve(false);
+                  return;
+                }
+                placeChunkInstance(inst, gltf.scene);
+                resolve(true);
+              }, () => resolve(false));
             });
+            if (mounted) mountedChunkIds.add(inst.id);
           }
           if (disposed) return;
-          placedChunksRef.current = storedPlaced;
-          setPlacedChunks(storedPlaced);
+          const { kept, dropped } = pruneUnmountedChunks(storedPlaced, mountedChunkIds);
+          if (dropped.length > 0) {
+            prunedOrphans = true;
+            dropped.forEach(d => droppedChunkIds.add(d.id));
+            console.warn(
+              `[DungeonBuilder] ${dropped.length} verwaiste(n) Chunk(s) ohne ladbares 3D-Modell entfernt:`,
+              dropped.map(d => ({ id: d.id, type: d.type, cellX: d.cellX, cellZ: d.cellZ, libraryId: d.libraryId }))
+            );
+            setItem(CHUNK_PLACEMENTS_KEY, kept).catch(err => console.warn('placement cleanup save failed:', err));
+          }
+          placedChunksRef.current = kept;
+          setPlacedChunks(kept);
           // Rebuild the walkable grid including all restored floor copies
           refreshWalkableTilesRef.current?.({ section: 'root' });
         }
@@ -4036,6 +4066,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         const storedProps = await loadDungeonData<PlacedPropInstance[]>(PROP_PLACEMENTS_KEY, 'placedProps');
         if (disposed) return;
         if (Array.isArray(storedProps) && storedProps.length > 0) {
+          const mountedPropIds = new Set<string>();
           for (const inst of storedProps) {
             if (disposed) return;
             const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
@@ -4044,25 +4075,45 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             const buffer = await loadGlbArrayBuffer(entryRef);
             if (disposed) return;
             if (!buffer) continue;
-            await new Promise<void>((resolve) => {
+            const mounted = await new Promise<boolean>((resolve) => {
               createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (!disposed) mountPropInstance(inst, gltf.scene);
-                resolve();
-              }, () => resolve());
+                if (disposed) {
+                  resolve(false);
+                  return;
+                }
+                mountPropInstance(inst, gltf.scene);
+                resolve(true);
+              }, () => resolve(false));
             });
+            if (mounted) mountedPropIds.add(inst.id);
           }
           if (disposed) return;
-          placedPropsRef.current = storedProps;
-          setPlacedProps(storedProps);
+          const keptProps = storedProps.filter(p => mountedPropIds.has(p.id));
+          if (keptProps.length !== storedProps.length) {
+            prunedOrphans = true;
+            setItem(PROP_PLACEMENTS_KEY, keptProps).catch(err => console.warn('prop cleanup save failed:', err));
+          }
+          placedPropsRef.current = keptProps;
+          setPlacedProps(keptProps);
         }
 
         // 4c. Restore freely placed invisible portal & event zones
         const storedZones = await loadDungeonData<PlacedZoneInstance[]>(ZONE_PLACEMENTS_KEY, 'placedZones');
         if (disposed) return;
         if (Array.isArray(storedZones) && storedZones.length > 0) {
-          placedZonesRef.current = storedZones;
-          setPlacedZones(storedZones);
-          for (const z of storedZones) {
+          const cleanedZones = droppedChunkIds.size > 0
+            ? storedZones.map(z =>
+                z.portalId && droppedChunkIds.has(z.portalId)
+                  ? { ...z, portalId: undefined, pairColorIndex: undefined }
+                  : z
+              )
+            : storedZones;
+          if (cleanedZones.some((z, i) => z !== storedZones[i])) {
+            setItem(ZONE_PLACEMENTS_KEY, cleanedZones).catch(err => console.warn('zone cleanup save failed:', err));
+          }
+          placedZonesRef.current = cleanedZones;
+          setPlacedZones(cleanedZones);
+          for (const z of cleanedZones) {
             mountZoneInstanceRef.current(z);
           }
         }
@@ -4128,6 +4179,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
       // From here on every edit flows into the project save-back
       restoredInitRef.current = true;
+      if (prunedOrphans) {
+        dirtyProjectSaveRef.current = true;
+        flushProjectSave();
+      }
 
       // If returning from a VN story scene launched in this village/dungeon, restore exact section & tile
       const spawn = playModeRef.current ? initialSpawnRef.current : undefined;
@@ -4181,12 +4236,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     // Section of a placement ('root' when unset)
     const sectOf = (p: PlacedChunkInstance): string => p.sectionId ?? 'root';
 
+    // Only chunks that actually have a mounted 3D holder in the scene can occupy a cell
+    const hasMountedChunkHolder = (id: string): boolean =>
+      placedChunksGroup.children.some(c => c.userData?.instanceId === id);
+
     // Lanes of one barrier type per cell within the ACTIVE section: walls never
     // block doors and vice versa (doors overlap walls). Only same-type
     // same-lane conflicts.
     const isBarrierLaneFree = (t: 'wall' | 'door', lane: 0 | 90, cx: number, cz: number): boolean => {
       const empty = placedChunksRef.current.every(
-        p => !(p.type === t && sectOf(p) === activeSectionRef.current && p.cellX === cx && p.cellZ === cz && orientOf(p.rotationY) === lane)
+        p => !(p.type === t && sectOf(p) === activeSectionRef.current && p.cellX === cx && p.cellZ === cz && orientOf(p.rotationY) === lane && hasMountedChunkHolder(p.id))
       );
       if (!empty) return false;
       // Base chunk instances at origin block their lane for the same type
@@ -4206,7 +4265,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     // chunk of the active section uses the lane
     const isCellOccupied = (t: StructuralChunkType, cx: number, cz: number, rotY: number): boolean => {
       if (t === 'floor') {
-        if (placedChunksRef.current.some(p => p.type === 'floor' && sectOf(p) === activeSectionRef.current && p.cellX === cx && p.cellZ === cz)) return true;
+        if (placedChunksRef.current.some(
+          p => p.type === 'floor' && sectOf(p) === activeSectionRef.current && p.cellX === cx && p.cellZ === cz && hasMountedChunkHolder(p.id)
+        )) return true;
         if (activeSectionRef.current === 'root' && cx === 0 && cz === 0) return customFloorLoadedRef.current;
         return false;
       }
@@ -4737,7 +4798,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(mouse, camera);
-      const hits = raycaster.intersectObjects(placedNpcsGroup.children, true);
+      const visibleNpcs = placedNpcsGroup.children.filter(c => c.visible);
+      if (visibleNpcs.length === 0) return null;
+      const hits = raycaster.intersectObjects(visibleNpcs, true);
       for (const h of hits) {
         let obj: THREE.Object3D | null = h.object;
         while (obj && !obj.userData?.npcId) obj = obj.parent;
@@ -4769,6 +4832,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       placedChunksRef.current = back;
       setPlacedChunks(back);
       if (src.inst.type === 'floor') refreshWalkableTiles();
+      else refreshBlockedEdges();
     };
 
     // Puts a carried building/prop back at its original position (aborted move)
@@ -4859,7 +4923,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(mouse, camera);
-      const hits = raycaster.intersectObjects(placedChunksGroup.children, true);
+      const visibleChunks = placedChunksGroup.children.filter(c => c.visible);
+      if (visibleChunks.length === 0) return null;
+      const hits = raycaster.intersectObjects(visibleChunks, true);
       for (const h of hits) {
         let obj: THREE.Object3D | null = h.object;
         while (obj && !obj.userData?.instanceId) obj = obj.parent;
@@ -4887,6 +4953,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       syncPlacedGroup(next);
       setItem(CHUNK_PLACEMENTS_KEY, next).catch(err => console.warn('placement save failed:', err));
       if (inst.type === 'floor') refreshWalkableTiles();
+      else refreshBlockedEdges();
       refreshLinkHighlightsRef.current?.();
       playTactileSfx('click');
     };
@@ -4919,8 +4986,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           placedChunksRef.current = next;
           setPlacedChunks(next);
           syncPlacedGroup(next);
-          // Removed floor extends/shortens the walkable grid at once
+          // Removed floor extends/shortens the walkable grid at once; walls/doors update blocked edges
           if (inst.type === 'floor') refreshWalkableTiles();
+          else refreshBlockedEdges();
           ghostRotationRef.current = inst.rotationY;
           placementSceneRef.current = { type: inst.type, libId: entry.id, gltfScene: gltf.scene };
           setPlacementMode({
@@ -5908,7 +5976,23 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                   sectionId: activeSectionRef.current
                 };
             placeChunkInstance(inst, placement.gltfScene);
-            const nextList = [...placedChunksRef.current.filter(p => p.id !== inst.id), inst];
+            const nextList = [
+              ...placedChunksRef.current.filter(p => {
+                if (p.id === inst.id) return false;
+                // Clean up any stale unmounted phantom chunk on the same cell/type
+                if (
+                  !hasMountedChunkHolder(p.id) &&
+                  p.type === inst.type &&
+                  sectOf(p) === sectOf(inst) &&
+                  p.cellX === inst.cellX &&
+                  p.cellZ === inst.cellZ
+                ) {
+                  return false;
+                }
+                return true;
+              }),
+              inst
+            ];
             placedChunksRef.current = nextList;
             setPlacedChunks(nextList);
             setItem(CHUNK_PLACEMENTS_KEY, nextList).catch(err => console.warn('placement save failed:', err));
