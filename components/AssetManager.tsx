@@ -608,6 +608,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 <option value="door">Upload als: Tür</option>
                 <option value="building">Upload als: Gebäude (Buildings)</option>
                 <option value="prop">Upload als: Sonstige Assets</option>
+                <option value="npc">Upload als: Dorf-NPC (3D-Figur)</option>
               </select>
             )}
             <Button
@@ -709,6 +710,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               { id: 'door', label: 'Tür', count: countOf('door'), activeCls: 'bg-purple-950/90 border-purple-500 text-purple-200' },
               { id: 'building', label: 'Gebäude (Buildings)', count: countOf('building'), activeCls: 'bg-sky-950/90 border-sky-500 text-sky-200' },
               { id: 'prop', label: 'Sonstige Assets', count: countOf('prop'), activeCls: 'bg-teal-950/90 border-teal-500 text-teal-200' },
+              { id: 'npc', label: 'Dorf-NPCs', count: countOf('npc'), activeCls: 'bg-indigo-950/90 border-indigo-500 text-indigo-200' },
             ];
             return (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -930,10 +932,10 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       {asset.name}
                     </h4>
 
-                    {/* 3D Chunk / Prop Type Quick Switcher */}
+                    {/* 3D Chunk / Prop / NPC Type Quick Switcher */}
                     {isModel3d && (
                       <div className="flex flex-wrap items-center gap-1 mt-2">
-                        {(['floor', 'wall', 'door', 'building', 'prop'] as DungeonChunkType[]).map(ct => (
+                        {(['floor', 'wall', 'door', 'building', 'prop', 'npc'] as DungeonChunkType[]).map(ct => (
                           <button
                             key={ct}
                             type="button"
@@ -948,7 +950,9 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                                   ? 'bg-purple-900/70 border-purple-500 text-purple-200'
                                   : ct === 'building'
                                   ? 'bg-sky-900/70 border-sky-500 text-sky-200'
-                                  : 'bg-teal-900/70 border-teal-500 text-teal-200'
+                                  : ct === 'prop'
+                                  ? 'bg-teal-900/70 border-teal-500 text-teal-200'
+                                  : 'bg-indigo-900/70 border-indigo-500 text-indigo-200'
                                 : 'bg-gray-950 border-gray-800 text-gray-500 hover:text-gray-300'
                             }`}
                           >
@@ -956,7 +960,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                               : ct === 'wall' ? 'Wand'
                               : ct === 'door' ? 'Tür'
                               : ct === 'building' ? 'Gebäude'
-                              : 'Sonstige'}
+                              : ct === 'prop' ? 'Sonstige'
+                              : 'Dorf-NPC'}
                           </button>
                         ))}
                       </div>
@@ -1112,6 +1117,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                     <option value="door">Tür</option>
                     <option value="building">Gebäude (Buildings)</option>
                     <option value="prop">Sonstige Assets (Props)</option>
+                    <option value="npc">Dorf-NPC (3D-Figur)</option>
                   </select>
                 </div>
               )}

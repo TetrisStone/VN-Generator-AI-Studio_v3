@@ -11,8 +11,9 @@ import { SettingsOverlay } from './components/SettingsOverlay';
 import { DungeonTestView } from './components/DungeonTestView';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { audioManager } from './utils/audioManager';
-import { Character, EnemyTemplate, Scene, GameSaveData, RPGState, WorldMap, ChatMessage, WorldInfo, Chapter, StoryLogEntry, AssetItem, DungeonProject, FormationSlotPos } from './types';
+import { Character, EnemyTemplate, Scene, GameSaveData, RPGState, WorldMap, ChatMessage, WorldInfo, Chapter, StoryLogEntry, AssetItem, DungeonProject, DungeonReturnPoint, FormationSlotPos } from './types';
 import { initCompanionState, applyCompanionSceneEffects, sanitizePartyIds } from './utils/companions';
+import { isScenePlayable } from './utils/dungeonEvents';
 import { getItem, setItem } from './utils/db';
 import {
   dataUrlToBlob,
@@ -151,6 +152,7 @@ const App: React.FC = () => {
   const [showJournal, setShowJournal] = useState(false);
   const [showCompanions, setShowCompanions] = useState(false);
   const [pendingDungeonId, setPendingDungeonId] = useState<string | null>(null);
+  const [dungeonReturnPoint, setDungeonReturnPoint] = useState<DungeonReturnPoint | null>(null);
   const [activeDungeonPartyIds, setActiveDungeonPartyIds] = useState<string[] | undefined>(undefined);
   const [activeDungeonFormation, setActiveDungeonFormation] = useState<Record<string, FormationSlotPos> | undefined>(undefined);
   const [generatingSummary, setGeneratingSummary] = useState(false);
@@ -909,19 +911,10 @@ const App: React.FC = () => {
 
           const availableScenes = scenes.filter(s => s.characters.some(c => c.characterId === charId));
           
-          const playableScene = availableScenes.find(s => {
-              // Check visibility/lock logic strictly
-              const isCompleted = rpgState.completedSceneIds.includes(s.id);
-              if (isCompleted && !s.isRepeatable) return false;
-              if (rpgState.hiddenIds.includes(s.id)) return false;
-              
-              const isLockedByOthers = scenes.some(other => other.effects?.some(u => u.type === 'scene' && u.targetId === s.id && u.action === 'unlock'));
-              const isUnlocked = rpgState.unlockedIds.includes(s.id);
-
-              return !isLockedByOthers || isUnlocked;
-          });
+          const playableScene = availableScenes.find(s => isScenePlayable(s, scenes, rpgState));
 
           if (playableScene) {
+             setDungeonReturnPoint(null);
              startScene(playableScene);
           } else {
              alert(`${char.name} has nothing new to say right now.`);
@@ -935,7 +928,10 @@ const App: React.FC = () => {
          }
       } else {
           const scene = scenes.find(s => s.id === id);
-          if (scene) startScene(scene);
+          if (scene) {
+              setDungeonReturnPoint(null);
+              startScene(scene);
+          }
       }
   };
 
@@ -1030,7 +1026,12 @@ const App: React.FC = () => {
       
       setRpgState(newState);
       await handleSaveGameInternal(newState, null);
-      setMode('rpg');
+      if (dungeonReturnPoint) {
+          setPlayingDungeonId(dungeonReturnPoint.dungeonId);
+          setMode('dungeon_play');
+      } else {
+          setMode('rpg');
+      }
   };
 
   const handleUpdateJournal = (entryId: string, newSummary: string) => {
@@ -1074,6 +1075,7 @@ const App: React.FC = () => {
       handleSaveGameInternal(nextState, null).catch(err => console.warn('formation save failed:', err));
       setActiveDungeonPartyIds(partyIds);
       setActiveDungeonFormation(formation);
+      setDungeonReturnPoint(null);
       setPlayingDungeonId(pendingDungeonId);
       setPendingDungeonId(null);
       setMode('dungeon_play');
@@ -1417,19 +1419,33 @@ const App: React.FC = () => {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.4 }}
           >
-            <ErrorBoundary fallbackTitle="Fehler in der 3D-Bühne" onReset={() => setMode('rpg')}>
+            <ErrorBoundary fallbackTitle="Fehler in der 3D-Bühne" onReset={() => { setDungeonReturnPoint(null); setMode('rpg'); }}>
               <DungeonTestView
-                onExit={() => setMode('rpg')}
+                onExit={() => {
+                  setDungeonReturnPoint(null);
+                  setMode('rpg');
+                }}
                 characters={characters}
                 enemies={enemies}
                 scenes={scenes}
                 assets={assets}
+                worldInfo={worldInfo}
+                chapters={chapters}
+                rpgState={rpgState}
                 dungeonProject={dungeonProjects.find(d => d.id === playingDungeonId) || undefined}
                 playMode
                 partyCharacterIds={activeDungeonPartyIds}
                 partyFormation={activeDungeonFormation}
+                initialSpawn={
+                  dungeonReturnPoint && dungeonReturnPoint.dungeonId === playingDungeonId
+                    ? dungeonReturnPoint
+                    : undefined
+                }
                 enemyState={rpgState.dungeonEnemyState || {}}
                 onBattleActiveChange={setIsDungeonBattleActive}
+                onCharacterUpdate={(updatedChar) => {
+                  setCharacters(prev => prev.map(c => c.id === updatedChar.id ? updatedChar : c));
+                }}
                 onEnemyStateChange={(patch) => {
                   // Persist kraft / defeated per `${dungeonId}:${placementId}` (section 12)
                   setRpgState(prev => {
@@ -1438,9 +1454,12 @@ const App: React.FC = () => {
                     return next;
                   });
                 }}
-                onSceneStart={(sceneId) => {
+                onSceneStart={(sceneId, returnPoint) => {
                   const sc = scenes.find(s => s.id === sceneId);
-                  if (sc) startScene(sc);
+                  if (sc) {
+                    if (returnPoint) setDungeonReturnPoint(returnPoint);
+                    startScene(sc);
+                  }
                 }}
               />
             </ErrorBoundary>

@@ -6,9 +6,15 @@ import {
   ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
   Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus,
-  Home, Package, Copy, Magnet
+  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound
 } from 'lucide-react';
-import { AbilityAnimConfig, AssetItem, BattleClipKey, Character, EnemyTemplate, FormationSlotPos, Scene, DungeonProject, DungeonBaseGLB, DungeonChunkType, DungeonPropKind, DungeonPropPlacement, DungeonStructuralChunkType } from '../types';
+import {
+  AbilityAnimConfig, AssetItem, BattleClipKey, Chapter, Character, ChatMessage,
+  EnemyTemplate, FormationSlotPos, RPGState, Scene, WorldInfo,
+  DungeonProject, DungeonBaseGLB, DungeonChunkType, DungeonPropKind, DungeonPropPlacement,
+  DungeonStructuralChunkType, DungeonNpcPlacement, DungeonNpcDialogueMode, DungeonNpcSceneTriggerMode,
+  DungeonZone, DungeonZoneKind, DungeonZoneTriggerMode, DungeonReturnPoint
+} from '../types';
 import { isPassivePartyMember } from '../utils/companions';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
 import { Party, createProceduralHero } from './battle/figures';
@@ -22,20 +28,49 @@ import { hasArenaSpaceAtTile } from '../battle/arena';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
 import { BattleOverlay } from './battle/BattleOverlay';
 import { DungeonBuilderSidebar } from './DungeonBuilderSidebar';
+import { VillageDialogueOverlay, type VillageDialogueSession } from './VillageDialogueOverlay';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
 import { buildBlockedEdges, canStepBetween, computePropBlockedTiles, findDungeonPath, type PropFootprintObstacle } from '../utils/dungeonPathfinding';
 import { inferDungeonAssetType } from '../utils/assetUtils';
+import {
+  checkWalkInZones,
+  findPortalEndpoint,
+  findPortalPartner,
+  getZoneApproachTile,
+  getZoneExitSpawn,
+  getZoneSurfaceDistanceMeters,
+  isPointInsideZone,
+  pairPortalEndpoints,
+  unlinkPortalEndpoint,
+  type PortalEndpoint,
+} from '../utils/dungeonZones';
+import {
+  isScenePlayable,
+  normalizeDialogueLines,
+  resolveNpcIdentity,
+  resolveNpcInteraction,
+  resolvePlayableSceneForNpc,
+  resolvePropInteraction,
+  resolveZoneEvent,
+} from '../utils/dungeonEvents';
 
 interface DungeonTestViewProps {
   onExit: () => void;
   characters?: Character[];
   enemies?: EnemyTemplate[];
   scenes?: Scene[];
-  /** Project-wide assets (used for shared 3D floor/wall/door dungeon chunks) */
+  /** Project-wide assets (used for shared 3D floor/wall/door/building/prop/npc dungeon assets) */
   assets?: AssetItem[];
   onUpdateAssets?: (assets: AssetItem[]) => void;
+  /** World metadata & chapters for in-world RPG AI chat */
+  worldInfo?: WorldInfo;
+  chapters?: Chapter[];
+  /** Current RPG progression state (used for story-scene playability & golden '!' markers) */
+  rpgState?: RPGState;
+  /** Persist relationship updates triggered during in-world RPG AI chat */
+  onCharacterUpdate?: (updatedChar: Character) => void;
   /** Phase 2: when given, the builder loads this project and saves changes back */
   dungeonProject?: DungeonProject;
   onSaveProject?: (patch: Partial<DungeonProject>) => void;
@@ -45,8 +80,10 @@ interface DungeonTestViewProps {
   partyCharacterIds?: string[];
   /** Custom 3x3 battle formation per character id */
   partyFormation?: Record<string, FormationSlotPos>;
-  /** Phase 3: fired when the player talks to a neutral figure bound to a scene */
-  onSceneStart?: (sceneId: string) => void;
+  /** Saved position restored when returning from a VN story scene launched inside this village/dungeon */
+  initialSpawn?: DungeonReturnPoint;
+  /** Phase 3: fired when a playable VN story scene starts (includes return point to resume here) */
+  onSceneStart?: (sceneId: string, returnPoint?: DungeonReturnPoint) => void;
   /** Battle: persistent enemy state (RPGState.dungeonEnemyState) */
   enemyState?: EnemyStateMap;
   onEnemyStateChange?: (patch: EnemyStateMap) => void;
@@ -142,11 +179,12 @@ interface PlacedChunkInstance {
   cellZ: number;
   rotationY: number; // degrees, multiple of 90 (mouse wheel)
   sectionId?: string; // dungeon section; undefined = root section
-  portalId?: string; // id of the paired door instance (section transition)
-  pairColorIndex?: number; // shared color of the door pair in link mode
+  portalId?: string; // id of the paired door or portal-zone instance (section transition)
+  pairColorIndex?: number; // shared color of the portal pair in link mode
 }
 
 type PlacedPropInstance = DungeonPropPlacement;
+type PlacedZoneInstance = DungeonZone;
 
 interface SectionInfo {
   id: string;
@@ -166,6 +204,8 @@ interface PlacementSession {
   movePropId?: string;
   /** Set while an existing placed character is being moved (id of that instance) */
   moveNpcId?: string;
+  /** Set while an existing placed invisible zone is being moved (id of that instance) */
+  moveZoneId?: string;
 }
 
 type ChunkEditMode = 'move' | 'delete' | 'link' | null;
@@ -177,8 +217,8 @@ type ChunkEditMode = 'move' | 'delete' | 'link' | null;
 
 type NpcKind = 'npc' | 'enemy';
 
-// Placement scope: chunks snap to the 8m chunk grid, characters to sub-tiles
-type PlacementType = ChunkType | NpcKind;
+// Placement scope: chunks snap to the 8m chunk grid, characters to sub-tiles, props & zones free-placed
+type PlacementType = ChunkType | NpcKind | 'zone';
 
 // One uploaded character GLB file, reusable for arbitrarily many placements
 interface NpcLibraryEntry {
@@ -194,27 +234,12 @@ interface NpcLibraryEntry {
 }
 
 // One placed NPC/enemy copy standing on a walkable sub-tile of a section
-interface PlacedNpcInstance {
-  id: string;
-  kind: NpcKind;
-  libraryId: string;
-  col: number; // walkable sub-tile coordinates (x,z in sub-tile steps)
-  row: number;
-  rotationY: number; // degrees, multiple of 90 (mouse wheel)
-  sectionId?: string; // dungeon section; undefined = root section
-  /** Phase 2: bound project character (its GLB is used as the figure) */
-  characterId?: string;
-  /** Bestiary v2: bound enemy template (stats + optional GLB) */
-  enemyTemplateId?: string;
-  /** Phase 3: scene opened when the player presses E next to this figure */
-  sceneId?: string;
-  /** Battle: enemies with the same groupId fight together */
-  groupId?: string;
-}
+type PlacedNpcInstance = DungeonNpcPlacement;
 
 const CHUNK_LIBRARY_KEY = 'dungeon_chunk_library';
 const CHUNK_PLACEMENTS_KEY = 'dungeon_chunk_placements';
 const PROP_PLACEMENTS_KEY = 'dungeon_prop_placements';
+const ZONE_PLACEMENTS_KEY = 'dungeon_zone_placements';
 const CHUNK_SECTIONS_KEY = 'dungeon_sections';
 const NPC_LIBRARY_KEY = 'dungeon_npc_library';
 const NPC_PLACEMENTS_KEY = 'dungeon_npc_placements';
@@ -224,8 +249,8 @@ function makePlacementId(prefix: string): string {
 }
 
 // Ids for placing chunk copies (used by the pointerdown handler)
-// — shared helper so chunk, prop and npc placements use the same format
-const PLACEMENT_ID_PREFIX = { chunk: 'plt', prop: 'ppl', npc: 'npl' } as const;
+// — shared helper so chunk, prop, npc and zone placements use the same format
+const PLACEMENT_ID_PREFIX = { chunk: 'plt', prop: 'ppl', npc: 'npl', zone: 'zon' } as const;
 
 // Rotation -> which cell edge the door mesh sits on (left = north at 0,
 // upper = east at -90/270) and its interior approach tile offsets
@@ -646,7 +671,164 @@ function createStylizedDoorCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
-export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, characters = [], enemies = [], scenes = [], assets = [], onUpdateAssets, dungeonProject, onSaveProject, playMode, partyCharacterIds, partyFormation, onSceneStart, enemyState, onEnemyStateChange, onBattleActiveChange }) => {
+const DOOR_PAIR_COLORS_HEX = [
+  0x22d3ee, 0xfb7185, 0x4ade80, 0xfacc15, 0xa78bfa, 0x38bdf8,
+  0xfb923c, 0x34d399, 0xe879f9, 0xf87171, 0x2dd4bf, 0x818cf8,
+];
+
+let cachedStoryQuestTexture: THREE.CanvasTexture | null = null;
+function getStoryQuestMarkerTexture(): THREE.CanvasTexture {
+  if (cachedStoryQuestTexture) return cachedStoryQuestTexture;
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Soft golden aura
+  const glow = ctx.createRadialGradient(64, 64, 14, 64, 64, 60);
+  glow.addColorStop(0, 'rgba(250, 204, 21, 0.95)');
+  glow.addColorStop(0.55, 'rgba(245, 158, 11, 0.45)');
+  glow.addColorStop(1, 'rgba(245, 158, 11, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(64, 64, 60, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Dark ornate badge disc with gold rim
+  ctx.fillStyle = '#1c1406';
+  ctx.beginPath();
+  ctx.arc(64, 64, 36, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = '#fbbf24';
+  ctx.stroke();
+
+  // Crisp golden exclamation mark
+  ctx.fillStyle = '#fef08a';
+  ctx.font = '900 58px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('!', 64, 67);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  cachedStoryQuestTexture = tex;
+  return tex;
+}
+
+function createStoryQuestMarkerSprite(): THREE.Sprite {
+  const mat = new THREE.SpriteMaterial({
+    map: getStoryQuestMarkerTexture(),
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.name = 'StoryQuestMarker';
+  sprite.scale.set(0.75, 0.75, 1);
+  sprite.renderOrder = 25;
+  sprite.visible = false;
+  return sprite;
+}
+
+/** Build the 3D representation of an invisible portal/event zone (translucent box + wireframe + exit arrow in Builder; invisible raycast hitbox in Play Mode). */
+function buildZoneVisualGroup(
+  zone: Pick<DungeonZone, 'kind' | 'width' | 'depth' | 'height' | 'pairColorIndex' | 'portalId' | 'triggerMode'>,
+  opts: { isPlayMode: boolean; isSelected?: boolean; isLinkPick?: boolean }
+): THREE.Group {
+  const group = new THREE.Group();
+  group.name = 'ZoneVisualInner';
+
+  const w = Math.max(0.4, zone.width);
+  const d = Math.max(0.4, zone.depth);
+  const h = Math.max(0.8, zone.height);
+
+  const baseColor = opts.isLinkPick
+    ? 0xfbbf24
+    : zone.kind === 'event'
+      ? 0xf59e0b
+      : zone.portalId && zone.pairColorIndex !== undefined
+        ? DOOR_PAIR_COLORS_HEX[zone.pairColorIndex % DOOR_PAIR_COLORS_HEX.length]
+        : 0xd946ef;
+
+  const boxGeo = new THREE.BoxGeometry(w, h, d);
+  const boxMat = new THREE.MeshBasicMaterial({
+    color: baseColor,
+    transparent: true,
+    opacity: opts.isPlayMode ? 0 : (opts.isSelected ? 0.34 : 0.22),
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const boxMesh = new THREE.Mesh(boxGeo, boxMat);
+  boxMesh.name = 'ZoneHitMesh';
+  boxMesh.position.y = h / 2;
+  boxMesh.renderOrder = 6;
+  group.add(boxMesh);
+
+  if (!opts.isPlayMode) {
+    const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+    const edgesMat = new THREE.LineBasicMaterial({
+      color: opts.isSelected ? 0xffffff : baseColor,
+      transparent: true,
+      opacity: opts.isSelected ? 0.95 : 0.82,
+    });
+    const wire = new THREE.LineSegments(edgesGeo, edgesMat);
+    wire.name = 'ZoneWireframe';
+    wire.position.y = h / 2;
+    wire.renderOrder = 7;
+    group.add(wire);
+
+    // Direction arrow on the floor pointing along +localZ (spawn/exit facing direction)
+    const arrowLen = Math.min(1.6, Math.max(0.7, d * 0.55));
+    const arrowGroup = new THREE.Group();
+    arrowGroup.name = 'ZoneDirectionArrow';
+    const shaftGeo = new THREE.BoxGeometry(0.14, 0.04, arrowLen);
+    const arrowMat = new THREE.MeshBasicMaterial({
+      color: opts.isSelected ? 0xffffff : baseColor,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    const shaft = new THREE.Mesh(shaftGeo, arrowMat);
+    shaft.position.set(0, 0.06, d / 2 + arrowLen / 2);
+    arrowGroup.add(shaft);
+
+    const headGeo = new THREE.ConeGeometry(0.28, 0.45, 4);
+    const head = new THREE.Mesh(headGeo, arrowMat);
+    head.rotation.x = Math.PI / 2;
+    head.position.set(0, 0.06, d / 2 + arrowLen + 0.18);
+    arrowGroup.add(head);
+    group.add(arrowGroup);
+  }
+
+  return group;
+}
+
+export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
+  onExit,
+  characters = [],
+  enemies = [],
+  scenes = [],
+  assets = [],
+  onUpdateAssets,
+  worldInfo,
+  chapters = [],
+  rpgState,
+  onCharacterUpdate,
+  dungeonProject,
+  onSaveProject,
+  playMode,
+  partyCharacterIds,
+  partyFormation,
+  initialSpawn,
+  onSceneStart,
+  enemyState,
+  onEnemyStateChange,
+  onBattleActiveChange,
+}) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const charFileInputRef = useRef<HTMLInputElement>(null);
   const floorFileInputRef = useRef<HTMLInputElement>(null);
@@ -669,6 +851,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   useEffect(() => {
     enemiesRef.current = enemies;
   }, [enemies]);
+  const scenesRef = useRef<Scene[]>(scenes);
+  useEffect(() => {
+    scenesRef.current = scenes;
+  }, [scenes]);
+  const rpgStateRef = useRef<RPGState | undefined>(rpgState);
+  useEffect(() => {
+    rpgStateRef.current = rpgState;
+  }, [rpgState]);
+  const initialSpawnRef = useRef<DungeonReturnPoint | undefined>(initialSpawn);
+  useEffect(() => {
+    initialSpawnRef.current = initialSpawn;
+  }, [initialSpawn]);
   const assetsRef = useRef<AssetItem[]>(assets);
   useEffect(() => {
     assetsRef.current = assets;
@@ -832,14 +1026,24 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Set once initEnvironment finished restoring (guards the save-back effect)
   const restoredInitRef = useRef<boolean>(false);
 
-  // Phase 3: pick the interactable figure or interactive prop/building — nearest in
-  // active section within ~1.5 sub-tiles (for NPCs) or ~2.5m of surface (for buildings/props with a scene)
+  // Phase 3: pick the nearest interactable figure, prop/building, or interactive portal zone
+  // in the active section (NPCs within ~1.5 sub-tiles, Props & Portal Zones within ~1.15 sub-tiles of edge)
   const updateInteractable = useCallback(() => {
     if (!playModeRef.current) return;
+    if (activeDialogueRef.current) {
+      if (interactTargetRef.current) {
+        interactTargetRef.current = null;
+        setInteractTargetLabel(null);
+      }
+      return;
+    }
     const cur = currentTileRef.current;
     const sect = activeSectionRef.current;
     const walkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
     const blocked = blockedEdgesRef.current;
+    const px = cur.col * BLENDER_TILE_SIZE;
+    const pz = cur.row * BLENDER_TILE_SIZE;
+
     let bestNpc: PlacedNpcInstance | null = null;
     let bestNpcD = Infinity;
     for (const n of placedNpcsRef.current) {
@@ -855,12 +1059,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     let bestProp: PlacedPropInstance | null = null;
     let bestPropTileDist = Infinity;
     if (!battleRef.current?.active) {
-      const px = cur.col * BLENDER_TILE_SIZE;
-      const pz = cur.row * BLENDER_TILE_SIZE;
       const propsGroup = placedPropsGroupRef.current;
       for (const p of placedPropsRef.current) {
         if ((p.sectionId ?? 'root') !== sect) continue;
-        if (!p.sceneId) continue;
+        const propAction = resolvePropInteraction(p, scenesRef.current, rpgStateRef.current);
+        if (propAction.kind === 'none') continue;
         const holder = propsGroup?.children.find(c => c.userData?.propId === p.id);
         const scale = p.scale ?? 1.0;
         const halfX = (holder?.userData?.baseHalfX ?? (p.kind === 'building' ? 2.0 : 0.55)) * scale;
@@ -881,26 +1084,65 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
     }
 
-    if (bestNpc && bestNpcD <= bestPropTileDist) {
-      if (interactTargetRef.current?.id === bestNpc.id) return;
-      interactTargetRef.current = { id: bestNpc.id, kind: bestNpc.kind, sceneId: bestNpc.sceneId };
-      const name =
-        (bestNpc.enemyTemplateId ? enemiesRef.current.find(e => e.id === bestNpc.enemyTemplateId)?.name : undefined)
-        ?? charactersRef.current.find(c => c.id === bestNpc.characterId)?.name
+    let bestZone: PlacedZoneInstance | null = null;
+    let bestZoneTileDist = Infinity;
+    if (!battleRef.current?.active) {
+      for (const z of placedZonesRef.current) {
+        if ((z.sectionId ?? 'root') !== sect) continue;
+        if (z.kind !== 'portal' || !z.portalId) continue;
+        if (z.triggerMode !== 'interact' && z.triggerMode !== 'both') continue;
+        const surfDistMeters = getZoneSurfaceDistanceMeters(px, pz, z);
+        const surfDistTiles = surfDistMeters / BLENDER_TILE_SIZE;
+        if (surfDistTiles <= 1.15 && surfDistTiles < bestZoneTileDist) {
+          bestZoneTileDist = surfDistTiles;
+          bestZone = z;
+        }
+      }
+    }
+
+    // Pick closest candidate among NPC, Prop, and Portal Zone
+    const minDist = Math.min(bestNpcD, bestPropTileDist, bestZoneTileDist);
+    if (bestNpc && bestNpcD === minDist) {
+      const hasStoryEvent = bestNpc.kind !== 'enemy' && resolvePlayableSceneForNpc(bestNpc, scenesRef.current, rpgStateRef.current) !== null;
+      const fallbackLibName =
+        findChunkEntry(bestNpc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
         ?? npcLibraryRef.current.find(e => e.id === bestNpc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
         ?? 'Figur';
-      setInteractTargetLabel({ id: bestNpc.id, kind: bestNpc.kind, name });
+      const name = bestNpc.kind === 'enemy'
+        ? ((bestNpc.enemyTemplateId ? enemiesRef.current.find(e => e.id === bestNpc.enemyTemplateId)?.name : undefined) ?? fallbackLibName)
+        : resolveNpcIdentity(bestNpc, charactersRef.current, fallbackLibName).speakerName;
+      interactTargetRef.current = { id: bestNpc.id, kind: bestNpc.kind, sceneId: bestNpc.sceneId };
+      setInteractTargetLabel(prev =>
+        prev && prev.id === bestNpc!.id && prev.name === name && prev.hasStoryEvent === hasStoryEvent
+          ? prev
+          : { id: bestNpc!.id, kind: bestNpc!.kind, name, hasStoryEvent }
+      );
+      return;
+    }
+
+    if (bestZone && bestZoneTileDist === minDist) {
+      const name = bestZone.label?.trim() || 'Eingang';
+      interactTargetRef.current = { id: bestZone.id, kind: 'portal_zone' };
+      setInteractTargetLabel(prev =>
+        prev && prev.id === bestZone!.id && prev.name === name
+          ? prev
+          : { id: bestZone!.id, kind: 'portal_zone', name }
+      );
       return;
     }
 
     if (bestProp) {
-      if (interactTargetRef.current?.id === bestProp.id) return;
+      const hasStoryEvent = !!(bestProp.sceneId && isScenePlayable(scenesRef.current.find(s => s.id === bestProp!.sceneId), scenesRef.current, rpgStateRef.current));
       interactTargetRef.current = { id: bestProp.id, kind: bestProp.kind, sceneId: bestProp.sceneId };
       const entry = findChunkEntry(bestProp.libraryId);
       const name = bestProp.label?.trim()
         || entry?.fileName?.replace(/\.(glb|gltf)$/i, '')
         || (bestProp.kind === 'building' ? 'Gebäude' : 'Objekt');
-      setInteractTargetLabel({ id: bestProp.id, kind: bestProp.kind, name });
+      setInteractTargetLabel(prev =>
+        prev && prev.id === bestProp!.id && prev.name === name && prev.hasStoryEvent === hasStoryEvent
+          ? prev
+          : { id: bestProp!.id, kind: bestProp!.kind, name, hasStoryEvent }
+      );
       return;
     }
 
@@ -916,7 +1158,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
 
   // Resolve the GLB of a placed character: live Bestiary / project character first,
-  // falling back to the sandbox library snapshot if unbound or missing
+  // then project-wide Dorf-NPC 3D assets, falling back to the sandbox library snapshot
   const resolveNpcSourceData = useCallback(async (libraryId: string, characterId?: string, enemyTemplateId?: string): Promise<{ assetRef: string; fileName: string } | null> => {
     const etid = enemyTemplateId ?? (libraryId.startsWith('enemy_tpl_') ? libraryId.slice('enemy_tpl_'.length) : null);
     if (etid) {
@@ -932,11 +1174,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         return { assetRef: char.model3dSrc, fileName: `${char.name}.glb` };
       }
     }
+    const projEntry = findChunkEntry(libraryId);
+    const projRef = projEntry?.assetId || projEntry?.dataBase64;
+    if (projEntry && projRef) {
+      return { assetRef: projRef, fileName: projEntry.fileName };
+    }
     const entry = npcLibraryRef.current.find(e => e.id === libraryId);
     const entryRef = entry?.assetId || entry?.dataBase64;
     if (entry && entryRef) return { assetRef: entryRef, fileName: entry.fileName };
     return null;
-  }, []);
+  }, [findChunkEntry]);
 
   // Active Asset Tab (still used for drag-and-drop fallback)
   const [activeTab, setActiveTab] = useState<'character' | 'floor' | 'wall' | 'door' | 'building' | 'prop'>('floor');
@@ -1025,6 +1272,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const placedPropsRef = useRef<PlacedPropInstance[]>([]);
   const placedPropsGroupRef = useRef<THREE.Group | null>(null);
   const [selectedPropId, setSelectedPropId] = useState<string | null>(null);
+  // ---- Freely placed invisible zones (portals & story/event triggers) ----
+  const [placedZones, setPlacedZones] = useState<PlacedZoneInstance[]>([]);
+  const placedZonesRef = useRef<PlacedZoneInstance[]>([]);
+  const placedZonesGroupRef = useRef<THREE.Group | null>(null);
+  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const selectedZoneIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedZoneIdRef.current = selectedZoneId;
+  }, [selectedZoneId]);
   const [propGridSnap, setPropGridSnap] = useState<boolean>(false);
   const propGridSnapRef = useRef<boolean>(false);
   useEffect(() => {
@@ -1040,6 +1296,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     enemyTemplateId?: string;
     moveNpcId?: string;
     movePropId?: string;
+    moveZoneId?: string;
+    zoneKind?: DungeonZoneKind;
+    zoneWidth?: number;
+    zoneDepth?: number;
+    zoneHeight?: number;
+    zoneTriggerMode?: DungeonZoneTriggerMode;
     propNormScale?: number;
     propBaseHalfX?: number;
     propBaseHalfZ?: number;
@@ -1102,26 +1364,68 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // ---- Phase 3: play mode ------------------------------------------------
   const playModeRef = useRef<boolean>(!!playMode);
   const onExitRef = useRef<() => void>(onExit);
-  const onSceneStartRef = useRef<((sceneId: string) => void) | null>(onSceneStart ?? null);
+  const onSceneStartRef = useRef<((sceneId: string, returnPoint?: DungeonReturnPoint) => void) | null>(onSceneStart ?? null);
   useEffect(() => {
     onSceneStartRef.current = onSceneStart ?? null;
   });
-  // The figure or interactive building/prop currently close enough to interact with
-  const interactTargetRef = useRef<{ id: string; kind: NpcKind | DungeonPropKind; sceneId?: string } | null>(null);
-  const [interactTargetLabel, setInteractTargetLabel] = useState<{ id: string; kind: NpcKind | DungeonPropKind; name: string } | null>(null);
+
+  // In-world RPG dialogue overlay (Bark 1..N & Free AI Chat directly in the 3D village/dungeon view)
+  const [activeDialogue, setActiveDialogue] = useState<VillageDialogueSession | null>(null);
+  const activeDialogueRef = useRef<VillageDialogueSession | null>(null);
+  useEffect(() => {
+    activeDialogueRef.current = activeDialogue;
+    updateInteractableRef.current();
+  }, [activeDialogue]);
+  const villageChatHistoryRef = useRef<Record<string, ChatMessage[]>>({});
+  // Anti-ping-pong suppression for walk-in zones + once-per-visit tracking for event-zone barks
+  const suppressedZoneIdsRef = useRef<Set<string>>(new Set());
+  const triggeredBarkZoneIdsRef = useRef<Set<string>>(new Set());
+
+  const launchStorySceneRef = useRef<(sceneId: string) => void>(() => {});
+  const launchStoryScene = useCallback((sceneId: string) => {
+    const projectId = dungeonProjectRef.current?.id;
+    const returnPoint: DungeonReturnPoint | undefined = projectId
+      ? {
+          dungeonId: projectId,
+          sectionId: activeSectionRef.current,
+          col: currentTileRef.current.col,
+          row: currentTileRef.current.row,
+          facingAngle: currentFacingAngleRef.current,
+        }
+      : undefined;
+    onSceneStartRef.current?.(sceneId, returnPoint);
+  }, []);
+  useEffect(() => {
+    launchStorySceneRef.current = launchStoryScene;
+  }, [launchStoryScene]);
+
+  // The figure, interactive building/prop, or portal zone currently close enough to interact with
+  const interactTargetRef = useRef<{ id: string; kind: NpcKind | DungeonPropKind | 'portal_zone'; sceneId?: string } | null>(null);
+  const [interactTargetLabel, setInteractTargetLabel] = useState<{
+    id: string;
+    kind: NpcKind | DungeonPropKind | 'portal_zone';
+    name: string;
+    hasStoryEvent?: boolean;
+  } | null>(null);
   const updateInteractableRef = useRef<() => void>(() => {});
-  // The figure selected in the builder for quick settings (scene link)
+  const refreshStoryMarkersRef = useRef<() => void>(() => {});
+  // The figure selected in the builder for quick settings
   const [selectedNpcId, setSelectedNpcId] = useState<string | null>(null);
   const removePlacedNpcByIdRef = useRef<(id: string) => void>(() => {});
   const removePlacedPropByIdRef = useRef<(id: string) => void>(() => {});
   const startPropMoveByIdRef = useRef<(id: string) => void>(() => {});
   const updatePropLiveTransformRef = useRef<(inst: PlacedPropInstance) => void>(() => {});
+  const removePlacedZoneByIdRef = useRef<(id: string) => void>(() => {});
+  const startZoneMoveByIdRef = useRef<(id: string) => void>(() => {});
+  const updateZoneLiveVisualRef = useRef<(inst: PlacedZoneInstance) => void>(() => {});
+  const mountZoneInstanceRef = useRef<(inst: PlacedZoneInstance) => void>(() => {});
   const updateGhostScaleVisualRef = useRef<() => void>(() => {});
 
   const runInteractRef = useRef<() => void>(() => {});
   useEffect(() => {
     onExitRef.current = onExit;
     runInteractRef.current = () => {
+      if (activeDialogueRef.current) return;
       const t = interactTargetRef.current;
       if (!t) return;
       if (t.kind === 'enemy') {
@@ -1129,11 +1433,70 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         battleRef.current?.engage(t.id);
         return;
       }
-      if (t.sceneId) {
-        onSceneStartRef.current?.(t.sceneId);
+      if (t.kind === 'portal_zone') {
+        doorArrivalRef.current(t.id);
         return;
       }
-      showPortalHint('Diese Figur ist noch mit keiner Szene verknüpft — im Bauen-Modus die Figur anklicken.');
+      if (t.kind === 'npc') {
+        const npc = placedNpcsRef.current.find(n => n.id === t.id);
+        if (!npc) return;
+        const fallbackName =
+          findChunkEntry(npc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
+          ?? npcLibraryRef.current.find(e => e.id === npc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
+          ?? 'Dorfbewohner';
+        const action = resolveNpcInteraction(npc, scenesRef.current, charactersRef.current, rpgStateRef.current, fallbackName);
+        if (action.kind === 'story_scene') {
+          launchStorySceneRef.current(action.sceneId);
+          return;
+        }
+        if (action.kind === 'bark') {
+          setActiveDialogue({
+            kind: 'bark',
+            speakerName: action.speakerName,
+            speakerColor: action.speakerColor,
+            portraitSrc: action.portraitSrc,
+            lines: action.lines,
+          });
+          return;
+        }
+        if (action.kind === 'ai_chat') {
+          setActiveDialogue({
+            kind: 'ai_chat',
+            npc: action.npc,
+            character: action.character,
+            speakerName: action.speakerName,
+            speakerRole: action.speakerRole,
+            speakerColor: action.speakerColor,
+            portraitSrc: action.portraitSrc,
+          });
+          return;
+        }
+        showPortalHint('Diese Figur hat aktuell kein Gespräch oder Ereignis — im Bauen-Modus die Figur anklicken.');
+        return;
+      }
+      if (t.kind === 'building' || t.kind === 'prop') {
+        const prop = placedPropsRef.current.find(p => p.id === t.id);
+        if (!prop) return;
+        const entry = findChunkEntry(prop.libraryId);
+        const fallbackLabel = prop.label?.trim() || entry?.fileName?.replace(/\.(glb|gltf)$/i, '') || (prop.kind === 'building' ? 'Gebäude' : 'Objekt');
+        const action = resolvePropInteraction(prop, scenesRef.current, rpgStateRef.current, fallbackLabel);
+        if (action.kind === 'story_scene') {
+          launchStorySceneRef.current(action.sceneId);
+          return;
+        }
+        if (action.kind === 'bark') {
+          setActiveDialogue({
+            kind: 'bark',
+            speakerName: action.speakerName,
+            speakerColor: action.speakerColor,
+            portraitSrc: action.portraitSrc,
+            lines: action.lines,
+          });
+          return;
+        }
+        showPortalHint('Dieses Objekt hat aktuell kein aktives Ereignis.');
+        return;
+      }
     };
   });
 
@@ -1147,25 +1510,34 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     if (ask && accepted) unlinkDoorRef.current(ask.doorId);
   };
 
-  // Phase 3 (builder): link a scene to the selected placed figure, or remove it
+  // Phase 3 (builder): quick settings for the selected placed figure
   const selectedNpc = placedNpcs.find(p => p.id === selectedNpcId) ?? null;
   useEffect(() => {
     refreshBalanceOverlayRef.current();
-  }, [placedNpcs, activeSection, enemies, characters]);
-  const applyNpcScene = useCallback((npcId: string, sceneId: string | undefined) => {
-    const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, sceneId } : p));
+    refreshStoryMarkersRef.current();
+  }, [placedNpcs, activeSection, enemies, characters, scenes, rpgState]);
+
+  const updateSelectedNpc = useCallback((npcId: string, patch: Partial<PlacedNpcInstance>) => {
+    const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, ...patch } : p));
     placedNpcsRef.current = next;
     setPlacedNpcs(next);
-    setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc scene save failed:', err));
-    if (interactTargetRef.current?.id === npcId) updateInteractableRef.current();
-  }, []);
-  const applyNpcEnemyTemplate = useCallback((npcId: string, enemyTemplateId: string | undefined) => {
-    const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, enemyTemplateId } : p));
-    placedNpcsRef.current = next;
-    setPlacedNpcs(next);
-    setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc enemy template save failed:', err));
+    setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc update save failed:', err));
     refreshBalanceOverlayRef.current();
-  }, []);
+    refreshStoryMarkersRef.current();
+    if (interactTargetRef.current?.id === npcId) updateInteractableRef.current();
+  }, [setItem]);
+
+  const applyNpcScene = useCallback((npcId: string, sceneId: string | undefined) => {
+    updateSelectedNpc(npcId, {
+      sceneId,
+      sceneTriggerMode: sceneId ? 'fixed' : 'none',
+    });
+  }, [updateSelectedNpc]);
+
+  const applyNpcEnemyTemplate = useCallback((npcId: string, enemyTemplateId: string | undefined) => {
+    updateSelectedNpc(npcId, { enemyTemplateId });
+  }, [updateSelectedNpc]);
+
   const removeSelectedNpc = useCallback(() => {
     if (!selectedNpcId) return;
     removePlacedNpcByIdRef.current(selectedNpcId);
@@ -1192,6 +1564,27 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     removePlacedPropByIdRef.current(selectedPropId);
     setSelectedPropId(null);
   }, [selectedPropId]);
+
+  // Builder: selected invisible zone (portal / event) quick inspector actions
+  const selectedZone = placedZones.find(z => z.id === selectedZoneId) ?? null;
+  const updateSelectedZone = useCallback((zoneId: string, patch: Partial<PlacedZoneInstance>) => {
+    let updatedInst: PlacedZoneInstance | null = null;
+    const next = placedZonesRef.current.map(z => {
+      if (z.id !== zoneId) return z;
+      updatedInst = { ...z, ...patch };
+      return updatedInst;
+    });
+    placedZonesRef.current = next;
+    setPlacedZones(next);
+    if (updatedInst) updateZoneLiveVisualRef.current(updatedInst);
+    setItem(ZONE_PLACEMENTS_KEY, next).catch(err => console.warn('zone update save failed:', err));
+  }, [setItem]);
+
+  const removeSelectedZone = useCallback(() => {
+    if (!selectedZoneId) return;
+    removePlacedZoneByIdRef.current(selectedZoneId);
+    setSelectedZoneId(null);
+  }, [selectedZoneId]);
 
   const adjustGhostScale = useCallback((delta: number) => {
     const placement = placementSceneRef.current;
@@ -1242,6 +1635,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       chunkLibrary: chunkLibraryRef.current,
       placedChunks: placedChunksRef.current,
       placedProps: placedPropsRef.current,
+      placedZones: placedZonesRef.current,
       npcLibrary: npcLibraryRef.current,
       placedNpcs: placedNpcsRef.current,
       baseFloor: bd.floor,
@@ -1259,7 +1653,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       flushProjectSave();
     }, 800);
     return () => clearTimeout(t);
-  }, [chunkLibrary, placedChunks, placedProps, npcLibrary, placedNpcs, sections, baseDataState, flushProjectSave]);
+  }, [chunkLibrary, placedChunks, placedProps, placedZones, npcLibrary, placedNpcs, sections, baseDataState, flushProjectSave]);
   useEffect(() => {
     return () => {
       if (dirtyProjectSaveRef.current) {
@@ -1270,18 +1664,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
   // Camera look-at target, mutable outside the mount effect (section teleport)
   const camTargetRef = useRef<THREE.Vector3 | null>(null);
-  // Effect <-> component bridges for section focus & door walks
-  const focusSectionRef = useRef<(sectionId: string, door?: PlacedChunkInstance) => void>(() => {});
+  // Effect <-> component bridges for section focus & portal walks (doors AND portal zones)
+  const focusSectionRef = useRef<(sectionId: string, endpoint?: PortalEndpoint) => void>(() => {});
   const beginDoorWalkRef = useRef<(door: PlacedChunkInstance) => boolean>(() => false);
-  // Handle click on a door while in link mode (effect scope), and link-mode
-  // enter/exit handling (visibility flip, line display)
-  const handleDoorLinkClickRef = useRef<(door: PlacedChunkInstance) => void>(() => {});
+  const beginZoneWalkRef = useRef<(zone: PlacedZoneInstance) => boolean>(() => false);
+  // Handle click on a door or portal zone while in link mode (effect scope)
+  const handlePortalLinkClickRef = useRef<(endpoint: PortalEndpoint) => void>(() => {});
   const handleLinkModeChangedRef = useRef<(active: boolean) => void>(() => {});
-  // Rebuild the door link glow quads (e.g. after deleting a linked door)
+  // Rebuild the door/zone link glow highlights (e.g. after deleting or pairing)
   const refreshLinkHighlightsRef = useRef<() => void>(() => {});
-  // Called by the movement engine when the character arrives at a clicked door
-  const doorArrivalRef = useRef<(doorId: string) => void>(() => {});
-  // Tile (sub-tile key) where the character is walking to traverse a door
+  // Called by the movement engine when the character arrives at a clicked door or portal zone
+  const doorArrivalRef = useRef<(portalSourceId: string) => void>(() => {});
+  // Tile (sub-tile key) where the character is walking to traverse a door or portal zone
   const pendingPortalTileRef = useRef<{ col: number; row: number; doorId: string } | null>(null);
 
   // Three.js mutable references for the placement system (assigned inside mount effect)
@@ -1294,6 +1688,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
   const syncPlacedGroupRef = useRef<(list: PlacedChunkInstance[]) => void>(null);
   const syncPropsGroupRef = useRef<(list: PlacedPropInstance[]) => void>(null);
+  const syncZonesGroupRef = useRef<(list: PlacedZoneInstance[]) => void>(null);
   const syncNpcGroupRef = useRef<(list: PlacedNpcInstance[]) => void>(null);
   const applyGhostRef = useRef<() => void>(null);
   const hideGhostRef = useRef<() => void>(() => {});
@@ -1349,11 +1744,20 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     currentTileSizeRef.current = BLENDER_TILE_SIZE;
     const sY = customFloorLoaded ? (0.25 + floorOffsetY) : 0.05;
     currentSurfaceYRef.current = sY;
-    // Keep mounted buildings/props flush on the floor surface when floor offset changes
+    // Keep mounted buildings/props and invisible zones flush on the floor surface when floor offset changes
     if (placedPropsGroupRef.current) {
       for (const holder of placedPropsGroupRef.current.children) {
         const inst = placedPropsRef.current.find(p => p.id === holder.userData?.propId);
         const inner = holder.getObjectByName('PropInnerAdjuster');
+        if (inner && inst) {
+          inner.position.y = sY + (inst.offsetY ?? 0);
+        }
+      }
+    }
+    if (placedZonesGroupRef.current) {
+      for (const holder of placedZonesGroupRef.current.children) {
+        const inst = placedZonesRef.current.find(z => z.id === holder.userData?.zoneId);
+        const inner = holder.getObjectByName('ZoneVisualInner');
         if (inner && inst) {
           inner.position.y = sY + (inst.offsetY ?? 0);
         }
@@ -1849,18 +2253,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       p.libraryId === id || (entry?.assetId && p.libraryId === entry.assetId);
 
     const removed = placedChunksRef.current.filter(matchPlacement);
-    // Free portal partners of removed linked doors
+    // Free portal partners (doors OR portal zones) of removed linked doors
+    let nextChunksForRemove = placedChunksRef.current;
+    let nextZonesForRemove = placedZonesRef.current;
+    let zonesChangedOnRemove = false;
     removed.forEach(p => {
       if (!p.portalId) return;
-      const partner = placedChunksRef.current.find(q => q.id === p.portalId);
-      if (partner) {
-        partner.portalId = undefined;
-        partner.pairColorIndex = undefined;
+      const unlinked = unlinkPortalEndpoint(p.id, nextChunksForRemove, nextZonesForRemove);
+      nextChunksForRemove = unlinked.placedChunks;
+      if (unlinked.placedZones.some((z, i) => z.portalId !== nextZonesForRemove[i]?.portalId)) {
+        zonesChangedOnRemove = true;
       }
+      nextZonesForRemove = unlinked.placedZones;
     });
-    const remaining = placedChunksRef.current.filter(p => !matchPlacement(p));
+    const remaining = nextChunksForRemove.filter(p => !matchPlacement(p));
     placedChunksRef.current = remaining;
     setPlacedChunks(remaining);
+    if (zonesChangedOnRemove) {
+      placedZonesRef.current = nextZonesForRemove;
+      setPlacedZones(nextZonesForRemove);
+      setItem(ZONE_PLACEMENTS_KEY, nextZonesForRemove).catch(e => console.warn('Could not save zone placements:', e));
+      refreshLinkHighlightsRef.current?.();
+    }
     try {
       await setItem(CHUNK_PLACEMENTS_KEY, remaining);
     } catch (e) {
@@ -1933,6 +2347,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     } catch (e) {
       console.warn('Could not save npc library:', e);
     }
+    return entry;
   }, []);
 
   // Remove a character library entry (and every placed copy that used it)
@@ -1967,6 +2382,78 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     if (entry) console.info(`Charakter "${entry.fileName}" aus der Bibliothek entfernt.`);
   }, [playTactileSfx]);
 
+  // Remove a village NPC GLB entry (either project-wide 3D asset or legacy npcLibrary)
+  const removeVillageNpcEntry = useCallback(async (id: string, isProjectAsset = false) => {
+    if (!isProjectAsset) {
+      await removeNpcLibraryEntry(id);
+      return;
+    }
+    const projAsset = assetsRef.current.find(a => a.id === id);
+    const label = projAsset?.name || id;
+    if (!window.confirm(`Projektweites Dorf-NPC-Asset "${label}" wirklich entfernen?\nEs wird aus dem Assets-Tab sowie allen platzierten Kopien in diesem Dungeon entfernt.`)) {
+      return;
+    }
+    if (placementSceneRef.current?.libId === id) {
+      placementSceneRef.current = null;
+      placementRequestSeqRef.current += 1;
+      setPlacementMode(null);
+      hideGhostRef.current?.();
+    }
+    const remaining = placedNpcsRef.current.filter(p => p.libraryId !== id && (!projAsset?.fileUrl || p.libraryId !== projAsset.fileUrl));
+    placedNpcsRef.current = remaining;
+    setPlacedNpcs(remaining);
+    setSelectedNpcId(prev => (prev && !remaining.some(p => p.id === prev) ? null : prev));
+    try {
+      await setItem(NPC_PLACEMENTS_KEY, remaining);
+    } catch (e) {
+      console.warn('Could not save npc placements:', e);
+    }
+    syncNpcGroupRef.current?.(remaining);
+
+    if (onUpdateAssetsRef.current) {
+      const nextAssets = assetsRef.current.filter(a => a.id !== id);
+      assetsRef.current = nextAssets;
+      onUpdateAssetsRef.current(nextAssets);
+    }
+    playTactileSfx('click');
+  }, [removeNpcLibraryEntry, playTactileSfx]);
+
+  // Remove all placed invisible zones (and unlink any paired 3D doors)
+  const clearAllZones = useCallback(async () => {
+    if (placementSceneRef.current?.type === 'zone') {
+      placementSceneRef.current = null;
+      placementRequestSeqRef.current += 1;
+      setPlacementMode(null);
+      hideGhostRef.current?.();
+    }
+    let nextChunks = placedChunksRef.current;
+    let chunksChanged = false;
+    for (const z of placedZonesRef.current) {
+      if (!z.portalId) continue;
+      const unlinked = unlinkPortalEndpoint(z.id, nextChunks, placedZonesRef.current);
+      if (unlinked.placedChunks.some((c, i) => c.portalId !== nextChunks[i]?.portalId)) {
+        chunksChanged = true;
+      }
+      nextChunks = unlinked.placedChunks;
+    }
+    if (chunksChanged) {
+      placedChunksRef.current = nextChunks;
+      setPlacedChunks(nextChunks);
+      setItem(CHUNK_PLACEMENTS_KEY, nextChunks).catch(e => console.warn('Could not save chunk placements:', e));
+    }
+    placedZonesRef.current = [];
+    setPlacedZones([]);
+    setSelectedZoneId(null);
+    syncZonesGroupRef.current?.([]);
+    refreshLinkHighlightsRef.current?.();
+    try {
+      await setItem(ZONE_PLACEMENTS_KEY, []);
+    } catch (e) {
+      console.warn('Could not clear zones:', e);
+    }
+    playTactileSfx('click');
+  }, [playTactileSfx]);
+
   // Remove all placed copies of one type (chunks OR buildings/props)
   const clearPlacementsOfType = useCallback(async (type: ChunkType) => {
     // Exit placement mode if a copy of this type was being placed
@@ -1990,19 +2477,29 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       playTactileSfx('click');
       return;
     }
-    // Free portal partners of removed linked doors
-    placedChunksRef.current
+    // Free portal partners (doors OR portal zones) of removed linked doors
+    let nextChunks = placedChunksRef.current;
+    let nextZones = placedZonesRef.current;
+    let zonesChanged = false;
+    nextChunks
       .filter(p => p.type === type && p.portalId)
       .forEach(p => {
-        const partner = placedChunksRef.current.find(q => q.id === p.portalId);
-        if (partner) {
-          partner.portalId = undefined;
-          partner.pairColorIndex = undefined;
+        const unlinked = unlinkPortalEndpoint(p.id, nextChunks, nextZones);
+        nextChunks = unlinked.placedChunks;
+        if (unlinked.placedZones.some((z, i) => z.portalId !== nextZones[i]?.portalId)) {
+          zonesChanged = true;
         }
+        nextZones = unlinked.placedZones;
       });
-    const remaining = placedChunksRef.current.filter(p => p.type !== type);
+    const remaining = nextChunks.filter(p => p.type !== type);
     placedChunksRef.current = remaining;
     setPlacedChunks(remaining);
+    if (zonesChanged) {
+      placedZonesRef.current = nextZones;
+      setPlacedZones(nextZones);
+      setItem(ZONE_PLACEMENTS_KEY, nextZones).catch(e => console.warn('Could not save zone placements:', e));
+      refreshLinkHighlightsRef.current?.();
+    }
     try {
       await setItem(CHUNK_PLACEMENTS_KEY, remaining);
     } catch (e) {
@@ -2021,6 +2518,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     setHoveredCoord(null);
     setSelectedNpcId(null);
     setSelectedPropId(null);
+    setSelectedZoneId(null);
     setIsLoadingModel(true);
     const labelName = opts?.enemyTemplateId
       ? (enemiesRef.current.find(e => e.id === opts.enemyTemplateId)?.name ?? entry.fileName)
@@ -2080,6 +2578,65 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       console.error('Placement file read error:', err);
       setIsLoadingModel(false);
     }
+  }, [playTactileSfx]);
+
+  // Enter Placement Mode for an invisible Portal Zone or Event Trigger Zone (no GLB needed)
+  const startZonePlacement = useCallback((
+    kind: DungeonZoneKind,
+    opts?: {
+      initialRotationY?: number;
+      width?: number;
+      depth?: number;
+      height?: number;
+      offsetY?: number;
+      triggerMode?: DungeonZoneTriggerMode;
+    }
+  ) => {
+    setHoveredCoord(null);
+    setSelectedNpcId(null);
+    setSelectedPropId(null);
+    setSelectedZoneId(null);
+    editModeRef.current = null;
+    setEditMode(null);
+    handleLinkModeChangedRef.current(false);
+
+    const initRot = opts?.initialRotationY ?? 0;
+    const width = opts?.width ?? (kind === 'portal' ? 2.4 : 3.2);
+    const depth = opts?.depth ?? (kind === 'portal' ? 1.4 : 3.2);
+    const height = opts?.height ?? 2.8;
+    const offsetY = opts?.offsetY ?? 0;
+    const triggerMode: DungeonZoneTriggerMode = opts?.triggerMode ?? (kind === 'portal' ? 'both' : 'walk_in');
+
+    ghostRotationRef.current = initRot;
+    ghostScaleRef.current = 1.0;
+    ghostOffsetYRef.current = offsetY;
+
+    const ghostVisual = buildZoneVisualGroup(
+      { kind, width, depth, height, triggerMode },
+      { isPlayMode: false }
+    );
+    const libId = kind === 'portal' ? 'zone_portal' : 'zone_event';
+    const labelName = kind === 'portal' ? 'Portal-Zone' : 'Ereignis-Zone';
+
+    placementRequestSeqRef.current += 1;
+    placementSceneRef.current = {
+      type: 'zone',
+      libId,
+      gltfScene: ghostVisual,
+      zoneKind: kind,
+      zoneWidth: width,
+      zoneDepth: depth,
+      zoneHeight: height,
+      zoneTriggerMode: triggerMode,
+    };
+    setPlacementMode({
+      type: 'zone',
+      libId,
+      fileName: labelName,
+      rotationY: initRot,
+    });
+    applyGhostRef.current?.();
+    playTactileSfx('success');
   }, [playTactileSfx]);
 
   // Leave Placement Mode
@@ -2201,7 +2758,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   // Upload a character GLB and register it in the NPC/enemy library
   // (no scene mounting: figures appear once they are placed in the dungeon)
   const processNpcGLBFile = useCallback(async (file: File, kind: NpcKind) => {
-    const kindLabel = kind === 'enemy' ? 'Gegner' : 'Neutralen-Charakter';
+    const kindLabel = kind === 'enemy' ? 'Gegner' : 'Dorf-NPC';
     setIsLoadingModel(true);
     setLoadingMessage(`Optimiere ${kindLabel} "${file.name}"...`);
     try {
@@ -2215,10 +2772,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       createGLTFLoader().parse(buffer, '', async () => {
         const assetId = `model3d_${crypto.randomUUID()}`;
         await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
-        await addNpcLibraryEntry(kind, file.name, blob.size, assetId);
-        setGlbReport(report);
-        setIsLoadingModel(false);
-        playTactileSfx('success');
+        if (kind === 'npc' && onUpdateAssetsRef.current) {
+          const created = await addChunkLibraryEntry('npc', file.name, blob.size, assetId);
+          setGlbReport(report);
+          setIsLoadingModel(false);
+          playTactileSfx('success');
+          void startPlacement('npc', created);
+        } else {
+          const created = await addNpcLibraryEntry(kind, file.name, blob.size, assetId);
+          setGlbReport(report);
+          setIsLoadingModel(false);
+          playTactileSfx('success');
+          if (created && kind === 'npc') {
+            void startPlacement('npc', created);
+          }
+        }
       }, (err: any) => {
         console.error(`${kindLabel} GLTF parse error:`, err);
         alert(`Fehler beim Einlesen der Charakter-GLB: ${err?.message ?? err}`);
@@ -2229,7 +2797,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       alert('Fehler beim Laden der Datei: ' + err.message);
       setIsLoadingModel(false);
     }
-  }, [addNpcLibraryEntry, playTactileSfx]);
+  }, [addChunkLibraryEntry, addNpcLibraryEntry, startPlacement, playTactileSfx]);
 
   // Start a placement session for a PROJECT character as NPC or enemy
   // (uses the character's 3D GLB; figures stay bound to the character, so
@@ -2918,21 +3486,71 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     beginDoorWalkRef.current = beginDoorWalk;
   }, [beginDoorWalk]);
 
-  // Spawn into the section the paired door leads to, standing with the back
-  // towards that door (facing away from it into the room)
-  const transitionThroughDoor = useCallback((doorId: string) => {
-    const door = placedChunksRef.current.find(p => p.id === doorId);
-    if (!door) return;
-    const partner = door.portalId
-      ? placedChunksRef.current.find(p => p.id === door.portalId)
-      : undefined;
+  // Walk to an invisible portal zone with the mouse. On arrival, traverse through it.
+  const beginZoneWalk = useCallback((zone: PlacedZoneInstance): boolean => {
+    if (zone.kind !== 'portal') return false;
+    if (!characterRootRef.current && !playModeRef.current) {
+      pendingPortalTileRef.current = null;
+      playTactileSfx('click');
+      doorArrivalRef.current(zone.id);
+      return true;
+    }
+    const cur = currentTileRef.current;
+    const px = cur.col * BLENDER_TILE_SIZE;
+    const pz = cur.row * BLENDER_TILE_SIZE;
+    const isMoving = !!targetWorldPosRef.current && moveQueueRef.current.length > 0;
+    const distMeters = getZoneSurfaceDistanceMeters(px, pz, zone);
+    if (!isMoving && distMeters <= BLENDER_TILE_SIZE * 1.15) {
+      pendingPortalTileRef.current = null;
+      playTactileSfx('click');
+      doorArrivalRef.current(zone.id);
+      return true;
+    }
+    const propBlocked = getPropBlockedTiles();
+    const effectiveWalkable = new Set<string>();
+    for (const k of walkableKeysRef.current) {
+      if (!propBlocked.has(k)) effectiveWalkable.add(k);
+    }
+    const tile = getZoneApproachTile(zone, effectiveWalkable.size > 0 ? effectiveWalkable : walkableKeysRef.current, cur, BLENDER_TILE_SIZE);
+    if (!tile) return false;
+    if (!isMoving && cur.col === tile.col && cur.row === tile.row) {
+      pendingPortalTileRef.current = null;
+      playTactileSfx('click');
+      doorArrivalRef.current(zone.id);
+      return true;
+    }
+    handleTileClickRef.current(tile.col, tile.row);
+    const last = moveQueueRef.current[moveQueueRef.current.length - 1];
+    if (!last || last.col !== tile.col || last.row !== tile.row) {
+      pendingPortalTileRef.current = null;
+      return false;
+    }
+    pendingPortalTileRef.current = { col: tile.col, row: tile.row, doorId: zone.id };
+    playTactileSfx('click');
+    return true;
+  }, [playTactileSfx, getPropBlockedTiles]);
+  useEffect(() => {
+    beginZoneWalkRef.current = beginZoneWalk;
+  }, [beginZoneWalk]);
+
+  // Spawn into the section the paired door OR portal zone leads to
+  const transitionThroughDoor = useCallback((sourceId: string) => {
+    const endpoint = findPortalEndpoint(sourceId, placedChunksRef.current, placedZonesRef.current);
+    if (!endpoint) return;
+    const sourceObj = endpoint.kind === 'door' ? endpoint.door : endpoint.zone;
+    const partner = findPortalPartner(sourceObj, placedChunksRef.current, placedZonesRef.current);
     if (!partner) {
-      // Decorative door without a pair: just stop in front of it
+      // Unlinked door / portal zone: just stop in front of it
       playTactileSfx('hover');
-      showPortalHint('Diese Tür führt nirgendwohin. Verbinde sie über „Türen verbinden" mit einer Partner-Tür in einem anderen Abschnitt.');
+      showPortalHint(
+        endpoint.kind === 'zone'
+          ? 'Diese Portal-Zone ist noch nicht verbunden. Verbinde sie über „Türen verbinden“ mit einer Partner-Zone oder 3D-Tür.'
+          : 'Diese Tür führt nirgendwohin. Verbinde sie über „Türen verbinden“ mit einer Partner-Tür oder Portal-Zone.'
+      );
       return;
     }
-    focusSectionRef.current(partner.sectionId ?? 'root', partner);
+    const targetSectionId = (partner.kind === 'door' ? partner.door.sectionId : partner.zone.sectionId) ?? 'root';
+    focusSectionRef.current(targetSectionId, partner);
     playTactileSfx('success');
   }, [playTactileSfx, showPortalHint]);
   useEffect(() => {
@@ -3060,6 +3678,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     placedPropsGroup.name = 'PlacedPropsGroup';
     scene.add(placedPropsGroup);
     placedPropsGroupRef.current = placedPropsGroup;
+
+    // Freely placed invisible portal & event zones
+    const placedZonesGroup = new THREE.Group();
+    placedZonesGroup.name = 'PlacedZonesGroup';
+    scene.add(placedZonesGroup);
+    placedZonesGroupRef.current = placedZonesGroup;
 
     // Placed NPC/enemy characters (stand idle on walkable sub-tiles)
     const placedNpcsGroup = new THREE.Group();
@@ -3431,6 +4055,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           placedPropsRef.current = storedProps;
           setPlacedProps(storedProps);
         }
+
+        // 4c. Restore freely placed invisible portal & event zones
+        const storedZones = await loadDungeonData<PlacedZoneInstance[]>(ZONE_PLACEMENTS_KEY, 'placedZones');
+        if (disposed) return;
+        if (Array.isArray(storedZones) && storedZones.length > 0) {
+          placedZonesRef.current = storedZones;
+          setPlacedZones(storedZones);
+          for (const z of storedZones) {
+            mountZoneInstanceRef.current(z);
+          }
+        }
       } catch (err) {
         console.warn('Failed to restore placed chunks:', err);
       }
@@ -3493,11 +4128,33 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
       // From here on every edit flows into the project save-back
       restoredInitRef.current = true;
-      // Ensure wall/door edges are current even if only base walls/doors exist
-      refreshBlockedEdges('root');
-      // Party chain stands next to the leader once the floor exists
-      partyRef.current?.resetAround(currentTileRef.current);
-      // Play mode: any figure standing next to the spawn tile is interactable
+
+      // If returning from a VN story scene launched in this village/dungeon, restore exact section & tile
+      const spawn = playModeRef.current ? initialSpawnRef.current : undefined;
+      if (spawn) {
+        const targetSect = spawn.sectionId || 'root';
+        focusSectionRef.current(targetSect);
+        if (walkableKeysRef.current.has(`${spawn.col},${spawn.row}`)) {
+          teleportCharacterTo(spawn.col, spawn.row, spawn.facingAngle);
+          refocusCamera(characterPosRef.current);
+          partyRef.current?.resetAround(currentTileRef.current);
+        }
+        // Suppress any walk-in zone the player returned directly inside so it does not re-trigger immediately
+        const sx = currentTileRef.current.col * BLENDER_TILE_SIZE;
+        const sz = currentTileRef.current.row * BLENDER_TILE_SIZE;
+        for (const z of placedZonesRef.current) {
+          if ((z.sectionId ?? 'root') === targetSect && isPointInsideZone(sx, sz, z, 0.1)) {
+            suppressedZoneIdsRef.current.add(z.id);
+          }
+        }
+      } else {
+        // Ensure wall/door edges are current even if only base walls/doors exist
+        refreshBlockedEdges('root');
+        // Party chain stands next to the leader once the floor exists
+        partyRef.current?.resetAround(currentTileRef.current);
+      }
+      // Play mode: refresh golden '!' story markers and nearby interactable HUD
+      refreshStoryMarkersRef.current();
       if (playModeRef.current) updateInteractableRef.current();
     };
 
@@ -3603,6 +4260,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     const canPlaceAt = (t: PlacementType, cx: number, cz: number, rotY: number): boolean => {
       if (t === 'npc') return isNpcCellFree(cx, cz);
       if (t === 'enemy') return isNpcCellFree(cx, cz) && hasEnemyArenaSpace(cx, cz);
+      if (t === 'zone') return true;
       if (isPropKind(t)) return canPlacePropAt(cx, cz);
       const sectionEmpty = !placedChunksRef.current.some(p => sectOf(p) === activeSectionRef.current);
       const noAnchor = activeSectionRef.current !== 'root' || !hasBaseAnchor();
@@ -3801,6 +4459,117 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
 
     // -----------------------------------------------------------------------
+    // Invisible portal & event trigger zones (free-placed oriented boxes)
+    // -----------------------------------------------------------------------
+    const disposeObjectTree = (root: THREE.Object3D) => {
+      root.traverse((obj: any) => {
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          if (Array.isArray(obj.material)) obj.material.forEach((m: THREE.Material) => m.dispose());
+          else obj.material.dispose();
+        }
+      });
+    };
+
+    const isZoneVisibleInCurrentMode = (inst: PlacedZoneInstance, sectionId: string): boolean => {
+      if ((inst.sectionId ?? 'root') !== sectionId) return false;
+      if (!playModeRef.current) return true;
+      // In Play Mode, the mesh is transparent (opacity 0). Keep ONLY clickable portal zones
+      // enabled in the scene graph so floor clicks pass right through walk-in & event zones.
+      return inst.kind === 'portal' && !!inst.portalId && (inst.triggerMode === 'interact' || inst.triggerMode === 'both');
+    };
+
+    const mountZoneInstance = (inst: PlacedZoneInstance, opts?: { isLinkPick?: boolean }) => {
+      for (let i = placedZonesGroup.children.length - 1; i >= 0; i--) {
+        const existing = placedZonesGroup.children[i];
+        if (existing.userData?.zoneId === inst.id) {
+          disposeObjectTree(existing);
+          placedZonesGroup.remove(existing);
+        }
+      }
+      const holder = new THREE.Group();
+      holder.name = `PlacedZone_${inst.kind}_${inst.id}`;
+      const visual = buildZoneVisualGroup(inst, {
+        isPlayMode: playModeRef.current,
+        isSelected: !playModeRef.current && selectedZoneIdRef.current === inst.id,
+        isLinkPick: !!opts?.isLinkPick,
+      });
+      visual.position.y = getPickPlaneY() + (inst.offsetY ?? 0);
+      holder.add(visual);
+      holder.position.set(inst.worldX, 0, inst.worldZ);
+      holder.rotation.y = (inst.rotationY * Math.PI) / 180;
+      holder.visible = isZoneVisibleInCurrentMode(inst, activeSectionRef.current);
+      holder.userData = {
+        zoneId: inst.id,
+        zoneKind: inst.kind,
+        sectionId: inst.sectionId ?? 'root',
+      };
+      placedZonesGroup.add(holder);
+      return holder;
+    };
+    mountZoneInstanceRef.current = (inst) => { mountZoneInstance(inst); };
+
+    const syncZonesGroup = (list: PlacedZoneInstance[]) => {
+      const keep = new Set(list.map(z => z.id));
+      for (let i = placedZonesGroup.children.length - 1; i >= 0; i--) {
+        const child = placedZonesGroup.children[i];
+        if (!keep.has(child.userData?.zoneId)) {
+          disposeObjectTree(child);
+          placedZonesGroup.remove(child);
+        }
+      }
+    };
+    syncZonesGroupRef.current = syncZonesGroup;
+
+    updateZoneLiveVisualRef.current = (inst: PlacedZoneInstance) => {
+      mountZoneInstance(inst);
+    };
+
+    const deletePlacedZone = (inst: PlacedZoneInstance) => {
+      let nextChunks = placedChunksRef.current;
+      let nextZones = placedZonesRef.current;
+      if (inst.portalId) {
+        const unlinked = unlinkPortalEndpoint(inst.id, nextChunks, nextZones);
+        nextChunks = unlinked.placedChunks;
+        nextZones = unlinked.placedZones;
+        placedChunksRef.current = nextChunks;
+        setPlacedChunks(nextChunks);
+        setItem(CHUNK_PLACEMENTS_KEY, nextChunks).catch(err => console.warn('chunk save failed:', err));
+      }
+      const remaining = nextZones.filter(z => z.id !== inst.id);
+      placedZonesRef.current = remaining;
+      setPlacedZones(remaining);
+      setSelectedZoneId(prev => (prev === inst.id ? null : prev));
+      syncZonesGroup(remaining);
+      setItem(ZONE_PLACEMENTS_KEY, remaining).catch(err => console.warn('zone save failed:', err));
+      refreshLinkHighlightsRef.current?.();
+      playTactileSfx('click');
+    };
+    removePlacedZoneByIdRef.current = (id: string) => {
+      const inst = placedZonesRef.current.find(z => z.id === id);
+      if (inst) deletePlacedZone(inst);
+    };
+
+    const findPlacedZoneAtEvent = (e: MouseEvent): { inst: PlacedZoneInstance } | null => {
+      if (placedZonesRef.current.length === 0) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, camera);
+      const visibleChildren = placedZonesGroup.children.filter(c => c.visible);
+      if (visibleChildren.length === 0) return null;
+      const hits = raycaster.intersectObjects(visibleChildren, true);
+      for (const h of hits) {
+        let obj: THREE.Object3D | null = h.object;
+        while (obj && !obj.userData?.zoneId) obj = obj.parent;
+        if (!obj) continue;
+        const inst = placedZonesRef.current.find(z => z.id === obj!.userData.zoneId);
+        if (inst) return { inst };
+      }
+      return null;
+    };
+
+    // -----------------------------------------------------------------------
     // Placed NPC & enemy characters (idle figures on walkable sub-tiles)
     // -----------------------------------------------------------------------
 
@@ -3864,6 +4633,19 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       // Lift the model to the floor surface height (+ optional character Y offset)
       inner.position.y = surfaceY + charOffsetY;
 
+      // Floating golden '!' story-event indicator for neutral NPCs in Play Mode
+      let questMarker: THREE.Sprite | null = null;
+      if (inst.kind !== 'enemy') {
+        questMarker = createStoryQuestMarkerSprite();
+        const markerBaseY = surfaceY + Math.max(2.35, 1.85 * charScale + 0.65) + Math.max(0, charOffsetY);
+        questMarker.position.set(0, markerBaseY, 0);
+        questMarker.userData = { baseY: markerBaseY };
+        questMarker.visible =
+          playModeRef.current &&
+          resolvePlayableSceneForNpc(inst, scenesRef.current, rpgStateRef.current) !== null;
+        holder.add(questMarker);
+      }
+
       holder.rotation.y = (inst.rotationY * Math.PI) / 180;
       holder.visible = (inst.sectionId ?? 'root') === activeSectionRef.current && !isEnemyGone(inst);
       const cleanClips = stripRootMotion(gltf.animations || [], model);
@@ -3872,6 +4654,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         libraryId: inst.libraryId,
         npcKind: inst.kind,
         sectionId: inst.sectionId ?? 'root',
+        questMarker,
         // Battle: stripped animation access for attack / hit / dizzy / defeat clips
         clips: cleanClips,
         mixer: null as THREE.AnimationMixer | null,
@@ -3901,6 +4684,22 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       }
       return holder;
     };
+
+    // Update golden '!' marker visibility across all placed neutral NPCs (Play Mode)
+    const refreshStoryMarkers = () => {
+      for (const child of placedNpcsGroup.children) {
+        const marker = child.userData?.questMarker as THREE.Sprite | null | undefined;
+        if (!marker) continue;
+        if (!playModeRef.current) {
+          marker.visible = false;
+          continue;
+        }
+        const npcId = child.userData?.npcId as string | undefined;
+        const inst = npcId ? placedNpcsRef.current.find(n => n.id === npcId) : undefined;
+        marker.visible = !!inst && resolvePlayableSceneForNpc(inst, scenesRef.current, rpgStateRef.current) !== null;
+      }
+    };
+    refreshStoryMarkersRef.current = refreshStoryMarkers;
 
     // Remove scene children whose npc id is no longer in the list
     const syncNpcGroup = (list: PlacedNpcInstance[]) => {
@@ -3957,6 +4756,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     let propMoveSession: { inst: PlacedPropInstance; gltfScene: THREE.Group } | null = null;
     // Carried placed character (same pattern as the chunk move session)
     let npcMoveSession: { inst: PlacedNpcInstance; gltfScene: THREE.Group; animations: THREE.AnimationClip[] } | null = null;
+    // Carried freely placed invisible zone
+    let zoneMoveSession: { inst: PlacedZoneInstance } | null = null;
 
     // Puts a carried chunk back on its original cell (aborted move)
     const restoreMoveSession = () => {
@@ -3992,13 +4793,64 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       setPlacedNpcs(back);
     };
 
-    // Shared restore for every abort path (chunks, props AND characters)
+    // Puts a carried invisible zone back at its original position (aborted move)
+    const restoreZoneMoveSession = () => {
+      const src = zoneMoveSession;
+      if (!src) return;
+      zoneMoveSession = null;
+      mountZoneInstance(src.inst);
+      const back = [...placedZonesRef.current, src.inst];
+      placedZonesRef.current = back;
+      setPlacedZones(back);
+    };
+
+    // Shared restore for every abort path (chunks, props, zones AND characters)
     const restoreActiveMove = () => {
       restoreMoveSession();
       restorePropMoveSession();
       restoreNpcMoveSession();
+      restoreZoneMoveSession();
     };
     restoreMoveRef.current = restoreActiveMove;
+
+    const startZoneMoveSession = (inst: PlacedZoneInstance) => {
+      restoreActiveMove();
+      setSelectedZoneId(null);
+      zoneMoveSession = { inst };
+      const next = placedZonesRef.current.filter(z => z.id !== inst.id);
+      placedZonesRef.current = next;
+      setPlacedZones(next);
+      syncZonesGroup(next);
+      ghostRotationRef.current = inst.rotationY;
+      ghostScaleRef.current = 1.0;
+      ghostOffsetYRef.current = inst.offsetY ?? 0;
+      const ghostVisual = buildZoneVisualGroup(inst, { isPlayMode: false });
+      const libId = inst.kind === 'portal' ? 'zone_portal' : 'zone_event';
+      placementSceneRef.current = {
+        type: 'zone',
+        libId,
+        gltfScene: ghostVisual,
+        moveZoneId: inst.id,
+        zoneKind: inst.kind,
+        zoneWidth: inst.width,
+        zoneDepth: inst.depth,
+        zoneHeight: inst.height,
+        zoneTriggerMode: inst.triggerMode,
+      };
+      setPlacementMode({
+        type: 'zone',
+        libId,
+        fileName: inst.label?.trim() || (inst.kind === 'portal' ? 'Portal-Zone' : 'Ereignis-Zone'),
+        rotationY: inst.rotationY,
+        moveZoneId: inst.id,
+      });
+      applyGhostRef.current?.();
+      playTactileSfx('success');
+    };
+    startZoneMoveByIdRef.current = (id: string) => {
+      const inst = placedZonesRef.current.find(z => z.id === id);
+      if (inst) startZoneMoveSession(inst);
+    };
 
     // Raycast against placed chunk copies, resolves the owning instance
     const findPlacedChunkAtEvent = (e: MouseEvent): { inst: PlacedChunkInstance } | null => {
@@ -4020,15 +4872,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
     // Delete one placed chunk copy immediately
     const deletePlacedChunk = (inst: PlacedChunkInstance) => {
-      // Free the partner of a linked portal door
+      // Free the partner (3D door OR portal zone) of a linked portal door
+      let nextChunks = placedChunksRef.current;
       if (inst.portalId) {
-        const partner = placedChunksRef.current.find(p => p.id === inst.portalId);
-        if (partner) {
-          partner.portalId = undefined;
-          partner.pairColorIndex = undefined;
-        }
+        const unlinked = unlinkPortalEndpoint(inst.id, nextChunks, placedZonesRef.current);
+        nextChunks = unlinked.placedChunks;
+        placedZonesRef.current = unlinked.placedZones;
+        setPlacedZones(unlinked.placedZones);
+        setItem(ZONE_PLACEMENTS_KEY, unlinked.placedZones).catch(err => console.warn('zone save failed:', err));
       }
-      const next = placedChunksRef.current.filter(p => p.id !== inst.id);
+      const next = nextChunks.filter(p => p.id !== inst.id);
       placedChunksRef.current = next;
       setPlacedChunks(next);
       syncPlacedGroup(next);
@@ -4213,7 +5066,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     // Dungeon sections
     // -----------------------------------------------------------------------
 
-    // Only chunks, props (and characters) of one section are visible at any time
+    // Only chunks, props, zones (and characters) of one section are visible at any time
     const applySectionVisibility = (sectionId: string) => {
       placedChunksGroup.children.forEach(child => {
         const childSect = (child.userData?.sectionId as string) ?? 'root';
@@ -4222,6 +5075,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       placedPropsGroup.children.forEach(child => {
         const childSect = (child.userData?.sectionId as string) ?? 'root';
         child.visible = childSect === sectionId;
+      });
+      placedZonesGroup.children.forEach(child => {
+        const zid = child.userData?.zoneId as string | undefined;
+        const z = zid ? placedZonesRef.current.find(item => item.id === zid) : undefined;
+        child.visible = z ? isZoneVisibleInCurrentMode(z, sectionId) : false;
       });
       placedNpcsGroup.children.forEach(child => {
         const childSect = (child.userData?.sectionId as string) ?? 'root';
@@ -4242,7 +5100,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       camera.lookAt(camTarget);
     };
 
-    // Instantly place the character on a tile and turn away from an optional door
+    // Instantly place the character on a tile and turn away from an optional door/zone
     const teleportCharacterTo = (col: number, row: number, facingAngle: number | null) => {
       moveQueueRef.current = [];
       targetWorldPosRef.current = null;
@@ -4265,23 +5123,41 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
 
     // Switch to a section: visibility, walkable tiles, character position/camera
-    const focusSection = (sectionId: string, door?: PlacedChunkInstance) => {
+    const focusSection = (sectionId: string, endpoint?: PortalEndpoint) => {
       activeSectionRef.current = sectionId;
       setActiveSection(sectionId);
       applySectionVisibility(sectionId);
       refreshWalkableTiles({ section: sectionId });
 
-      if (door) {
-        // Section entered through a door: spawn in front of it, back towards it
-        const tile = doorApproachTile(door);
+      if (endpoint?.kind === 'door') {
+        // Section entered through a 3D door: spawn in front of it, back towards it
+        const tile = doorApproachTile(endpoint.door);
         if (!walkableKeysRef.current.has(`${tile.col},${tile.row}`)) {
-          // Floor chunk missing behind the door: fall back to any section tile
           const fallback = [...walkableKeysRef.current][0];
-          const [fc, fr] = fallback.split(',').map(Number);
-          teleportCharacterTo(fc, fr, null);
+          if (fallback) {
+            const [fc, fr] = fallback.split(',').map(Number);
+            teleportCharacterTo(fc, fr, null);
+          }
         } else {
-          teleportCharacterTo(tile.col, tile.row, doorBackFacingAngle(door));
+          teleportCharacterTo(tile.col, tile.row, doorBackFacingAngle(endpoint.door));
         }
+      } else if (endpoint?.kind === 'zone') {
+        // Section entered through an invisible portal zone: spawn just outside along its exit arrow
+        const propBlocked = getPropBlockedTiles(sectionId);
+        const effectiveWalkable = new Set<string>();
+        for (const k of walkableKeysRef.current) {
+          if (!propBlocked.has(k)) effectiveWalkable.add(k);
+        }
+        const spawn = getZoneExitSpawn(
+          endpoint.zone,
+          effectiveWalkable.size > 0 ? effectiveWalkable : walkableKeysRef.current,
+          BLENDER_TILE_SIZE
+        );
+        if (spawn) {
+          teleportCharacterTo(spawn.col, spawn.row, spawn.facingAngle);
+        }
+        // Anti-ping-pong: suppress destination portal zone until the player walks out of it
+        suppressedZoneIdsRef.current.add(endpoint.zone.id);
       } else {
         // Manual switch (dropdown): keep the character when its tile is
         // walkable in the new section, otherwise move to the nearest tile
@@ -4297,35 +5173,54 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           if (best) teleportCharacterTo(best.col, best.row, null);
         }
       }
+
+      // Suppress any walk-in zone overlapping the spawn tile in the new section
+      const sx = currentTileRef.current.col * BLENDER_TILE_SIZE;
+      const sz = currentTileRef.current.row * BLENDER_TILE_SIZE;
+      for (const z of placedZonesRef.current) {
+        if ((z.sectionId ?? 'root') === sectionId && isPointInsideZone(sx, sz, z, 0.1)) {
+          suppressedZoneIdsRef.current.add(z.id);
+        }
+      }
+
       refocusCamera(characterPosRef.current);
       // Party chain re-forms around the leader in the new section
       partyRef.current?.resetAround(currentTileRef.current);
-      // While linking doors the pick must survive section switching
+      // While linking portals the pick must survive section switching
       if (editModeRef.current !== 'link') setLinkPickName(null);
-      // Marker shells must follow the freshly visible section
+      // Marker shells & quest icons must follow the freshly visible section
       refreshLinkHighlightsRef.current?.();
+      refreshStoryMarkersRef.current();
       // Play mode: refresh the interactable figure after any section spawn
       updateInteractableRef.current();
     };
     focusSectionRef.current = focusSection;
     focusSection('root');
 
-    // Human-readable door label (door file names are all identical, ids are not)
-    const doorLabelOf = (inst: PlacedChunkInstance): string => {
+    // Human-readable portal endpoint label (works for both 3D doors and invisible portal zones)
+    const portalEndpointLabelOf = (ep: PortalEndpoint): string => {
+      if (ep.kind === 'zone') {
+        if (ep.zone.label?.trim()) return `Portal „${ep.zone.label.trim()}“`;
+        const pZones = placedZonesRef.current.filter(z => z.kind === 'portal');
+        const idx = pZones.findIndex(z => z.id === ep.zone.id);
+        return `Portal-Zone #${idx + 1}`;
+      }
       const doors = placedChunksRef.current.filter(p => p.type === 'door');
-      const i = doors.findIndex(p => p.id === inst.id);
+      const i = doors.findIndex(p => p.id === ep.door.id);
       return `Tür #${i + 1}`;
     };
 
-    // Door pair colors: one color per PAIR, both doors share it
-    const DOOR_PAIR_COLORS = [
-      0x22d3ee, 0xfb7185, 0x4ade80, 0xfacc15, 0xa78bfa, 0x38bdf8,
-      0xfb923c, 0x34d399, 0xe879f9, 0xf87171, 0x2dd4bf, 0x818cf8
-    ];
-    const DOOR_PICK_COLOR = 0xfbbf24; // amber: door currently picked for linking
+    const portalEndpointId = (ep: PortalEndpoint): string =>
+      ep.kind === 'door' ? ep.door.id : ep.zone.id;
 
-    // Transparent marker boxes hugging each door chunk's REAL geometry
-    // (works with any pivot convention). Only doors of the visible section.
+    // Door / portal-zone pair colors: one color per PAIR, both endpoints share it
+    const DOOR_PAIR_COLORS = DOOR_PAIR_COLORS_HEX;
+    const DOOR_PICK_COLOR = 0xfbbf24; // amber: endpoint currently picked for linking
+
+    // Pair two portal endpoints (door <-> door, zone <-> zone, or door <-> zone)
+    const linkFirstPick = { current: null as PortalEndpoint | null };
+
+    // Transparent marker boxes hugging each linked 3D door chunk AND refreshed zone colors
     const refreshLinkHighlights = () => {
       for (const child of [...doorGlowGroup.children]) {
         const m = child as THREE.Mesh;
@@ -4333,11 +5228,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         (m.material as THREE.Material).dispose();
         doorGlowGroup.remove(m);
       }
+      const pickedId = linkFirstPick.current ? portalEndpointId(linkFirstPick.current) : null;
       for (const p of placedChunksRef.current) {
         if (p.type !== 'door') continue;
         if (sectOf(p) !== activeSectionRef.current) continue; // no ghosts of hidden sections
-        const isPick = linkFirstPick.current?.id === p.id;
-        const paired = p.portalId !== undefined && placedChunksRef.current.some(q => q.id === p.portalId);
+        const isPick = pickedId === p.id;
+        const paired = !!findPortalPartner(p, placedChunksRef.current, placedZonesRef.current);
         if (!isPick && !paired) continue;
         const color = isPick
           ? DOOR_PICK_COLOR
@@ -4365,79 +5261,71 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         marker.renderOrder = 5;
         doorGlowGroup.add(marker);
       }
-    };
-
-    // Pair two doors as a section portal (bidirectional link, shared color)
-    const linkFirstPick = { current: null as PlacedChunkInstance | null };
-    const pairDoors = (a: PlacedChunkInstance, b: PlacedChunkInstance) => {
-      // Free the old partners of both doors (strict 1:1 pairing)
-      for (const p of placedChunksRef.current) {
-        if (p.id === a.id || p.id === b.id) continue;
-        if (p.portalId === a.portalId || p.portalId === b.portalId) {
-          p.portalId = undefined;
-          p.pairColorIndex = undefined;
+      // Refresh visible zone meshes so pair colors, link-pick amber, and selection outline stay in sync
+      if (!playModeRef.current) {
+        for (const z of placedZonesRef.current) {
+          if ((z.sectionId ?? 'root') !== activeSectionRef.current) continue;
+          mountZoneInstance(z, { isLinkPick: pickedId === z.id });
         }
       }
-      // Smallest unused color index keeps colors stable across reloads
-      const used = new Set(
-        placedChunksRef.current.map(p => p.pairColorIndex).filter(v => v !== undefined) as number[]
-      );
-      let idx = 0;
-      while (used.has(idx)) idx++;
-      a.portalId = b.id;
-      b.portalId = a.id;
-      a.pairColorIndex = idx;
-      b.pairColorIndex = idx;
-      setItem(CHUNK_PLACEMENTS_KEY, [...placedChunksRef.current]).catch(err => console.warn('placement save failed:', err));
-      refreshLinkHighlights();
+    };
+
+    const pairPortals = (a: PortalEndpoint, b: PortalEndpoint) => {
+      const idA = portalEndpointId(a);
+      const idB = portalEndpointId(b);
+      const result = pairPortalEndpoints(idA, idB, placedChunksRef.current, placedZonesRef.current);
+      if (!result) return;
+      placedChunksRef.current = result.placedChunks;
+      placedZonesRef.current = result.placedZones;
+      setPlacedChunks(result.placedChunks);
+      setPlacedZones(result.placedZones);
+      setItem(CHUNK_PLACEMENTS_KEY, result.placedChunks).catch(err => console.warn('placement save failed:', err));
+      setItem(ZONE_PLACEMENTS_KEY, result.placedZones).catch(err => console.warn('zone save failed:', err));
       linkFirstPick.current = null;
       setLinkPickName(null);
+      refreshLinkHighlights();
       playTactileSfx('success');
     };
 
-    // Unlink one pair (both directions); triggered from the confirm dialog
-    const unlinkDoor = (doorId: string) => {
-      const door = placedChunksRef.current.find(p => p.id === doorId);
-      if (!door?.portalId) return;
-      const partner = placedChunksRef.current.find(p => p.id === door.portalId);
-      if (partner) {
-        partner.portalId = undefined;
-        partner.pairColorIndex = undefined;
-      }
-      door.portalId = undefined;
-      door.pairColorIndex = undefined;
-      setItem(CHUNK_PLACEMENTS_KEY, [...placedChunksRef.current]).catch(err => console.warn('placement save failed:', err));
+    // Unlink one portal pair (door or portal zone, both directions)
+    const unlinkDoor = (endpointId: string) => {
+      const result = unlinkPortalEndpoint(endpointId, placedChunksRef.current, placedZonesRef.current);
+      placedChunksRef.current = result.placedChunks;
+      placedZonesRef.current = result.placedZones;
+      setPlacedChunks(result.placedChunks);
+      setPlacedZones(result.placedZones);
+      setItem(CHUNK_PLACEMENTS_KEY, result.placedChunks).catch(err => console.warn('placement save failed:', err));
+      setItem(ZONE_PLACEMENTS_KEY, result.placedZones).catch(err => console.warn('zone save failed:', err));
       refreshLinkHighlights();
       playTactileSfx('click');
     };
     unlinkDoorRef.current = unlinkDoor;
 
-    // Hook up the link-mode click handler (used by the pointerdown branch)
-    handleDoorLinkClickRef.current = (inst: PlacedChunkInstance) => {
-      if (inst.type !== 'door') return;
+    // Hook up the link-mode click handler (works for 3D doors AND portal zones)
+    handlePortalLinkClickRef.current = (endpoint: PortalEndpoint) => {
+      const epId = portalEndpointId(endpoint);
+      const epPortalId = endpoint.kind === 'door' ? endpoint.door.portalId : endpoint.zone.portalId;
       const picked = linkFirstPick.current;
       if (!picked) {
-        if (inst.portalId) {
-          // Door already paired: ask the user before tearing it apart
-          askUnlinkRef.current(inst.id, doorLabelOf(inst));
+        if (epPortalId) {
+          askUnlinkRef.current(epId, portalEndpointLabelOf(endpoint));
           playTactileSfx('hover');
         } else {
-          linkFirstPick.current = inst;
-          setLinkPickName(doorLabelOf(inst));
+          linkFirstPick.current = endpoint;
+          setLinkPickName(portalEndpointLabelOf(endpoint));
           refreshLinkHighlights();
           playTactileSfx('hover');
         }
         return;
       }
-      if (picked.id === inst.id) {
-        // Clicking the picked door again clears the selection
+      if (portalEndpointId(picked) === epId) {
         linkFirstPick.current = null;
         setLinkPickName(null);
         refreshLinkHighlights();
         playTactileSfx('hover');
         return;
       }
-      pairDoors(picked, inst);
+      pairPortals(picked, endpoint);
     };
     // Link mode stays on the ACTIVE section; the user switches sections via
     // the dropdown while picking partners
@@ -4445,7 +5333,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       linkFirstPick.current = null;
       setLinkPickName(null);
       doorGlowGroup.visible = active;
-      if (active) refreshLinkHighlights();
+      refreshLinkHighlights();
     };
     refreshLinkHighlights();
     refreshLinkHighlightsRef.current = refreshLinkHighlights;
@@ -4476,6 +5364,25 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       while (ghostModelHolder.children.length > 0) {
         ghostModelHolder.remove(ghostModelHolder.children[0]);
       }
+      const pickY = getPickPlaneY();
+      if (placement.type === 'zone') {
+        const zoneGhost = placement.gltfScene.clone(true);
+        zoneGhost.position.y = pickY + ghostOffsetYRef.current;
+        ghostModelHolder.add(zoneGhost);
+        ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+        const fw = Math.max(0.4, placement.zoneWidth ?? 2.4) / CHUNK_CELL;
+        const fd = Math.max(0.4, placement.zoneDepth ?? 1.4) / CHUNK_CELL;
+        ghostFootprint.scale.set(fw, fd, 1);
+        ghostBorder.scale.set(fw, fd, 1);
+        const rotRad = (ghostRotationRef.current * Math.PI) / 180;
+        ghostFootprint.rotation.z = rotRad;
+        ghostBorder.rotation.z = rotRad;
+        ghostFootprint.position.y = pickY + 0.02;
+        ghostBorder.position.y = pickY + 0.025;
+        ghostGroupRef.current.visible = false;
+        return;
+      }
+
       // Skinned character ghosts need a SkeletonUtils clone: a plain clone
       // keeps its skeleton bound to the ORIGINAL bones and would render at
       // the bind pose world position instead of following the cursor
@@ -4493,7 +5400,6 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         }
       });
 
-      const pickY = getPickPlaneY();
       if (isProp) {
         model.updateMatrixWorld(true);
         const box = new THREE.Box3().setFromObject(model);
@@ -4555,7 +5461,34 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       const tSize = BLENDER_TILE_SIZE;
       const isChar = placement.type === 'npc' || placement.type === 'enemy';
       const isProp = isPropKind(placement.type);
+      const isZone = placement.type === 'zone';
       const pickY = getPickPlaneY();
+
+      if (isZone) {
+        const snap = propGridSnapRef.current || e.shiftKey;
+        const wx = snap ? Math.round(rayHitVec.x / tSize) * tSize : rayHitVec.x;
+        const wz = snap ? Math.round(rayHitVec.z / tSize) * tSize : rayHitVec.z;
+        lastGhostCell = { x: wx, z: wz };
+        // Invisible zones can be placed anywhere on the ground plane (e.g. house doorway or road edge)
+        lastGhostValid = true;
+
+        const zColor = placement.zoneKind === 'event' ? 0xf59e0b : 0xd946ef;
+        ghostFootprintMat.color.setHex(zColor);
+        ghostBorderMat.color.setHex(zColor);
+        const fw = Math.max(0.4, placement.zoneWidth ?? 2.4) / CHUNK_CELL;
+        const fd = Math.max(0.4, placement.zoneDepth ?? 1.4) / CHUNK_CELL;
+        ghostFootprint.scale.set(fw, fd, 1);
+        ghostBorder.scale.set(fw, fd, 1);
+        const rotRad = (ghostRotationRef.current * Math.PI) / 180;
+        ghostFootprint.rotation.z = rotRad;
+        ghostBorder.rotation.z = rotRad;
+        ghostFootprint.position.y = pickY + 0.02;
+        ghostBorder.position.y = pickY + 0.025;
+        ghostGroupRef.current.position.set(wx, 0, wz);
+        ghostModelHolder.rotation.y = rotRad;
+        ghostGroupRef.current.visible = true;
+        return true;
+      }
 
       if (isProp) {
         const snap = propGridSnapRef.current || e.shiftKey;
@@ -4634,6 +5567,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
 
     const handlePointerMove = (e: MouseEvent) => {
+      if (activeDialogueRef.current) {
+        if (hoverIndicatorRef.current) hoverIndicatorRef.current.visible = false;
+        renderer.domElement.style.cursor = 'default';
+        return;
+      }
       // Battle: input goes to the battle director only (camera stays rigid)
       if (battleRef.current?.active) {
         grabState = null;
@@ -4661,9 +5599,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         return;
       }
 
-      // Edit modes: hovering a placed prop, chunk or character signals "pickable"
+      // Edit modes: hovering a placed zone, prop, chunk or character signals "pickable"
       if (editModeRef.current) {
-        const hit = findPlacedPropAtEvent(e) || findPlacedNpcAtEvent(e) || findPlacedChunkAtEvent(e);
+        const hit = findPlacedZoneAtEvent(e) || findPlacedPropAtEvent(e) || findPlacedNpcAtEvent(e) || findPlacedChunkAtEvent(e);
         if (hit) {
           setHoveredCoord(null);
           if (hoverIndicatorRef.current) hoverIndicatorRef.current.visible = false;
@@ -4702,6 +5640,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
 
     const handlePointerDown = (e: MouseEvent) => {
+      // Pause all 3D world clicks while the in-world RPG dialogue overlay is open
+      if (activeDialogueRef.current) return;
       if (battleRef.current?.active) {
         if (e.button === 0) battleRef.current.pointerDown(eventNdc(e));
         else if (e.button === 2) battleRef.current.cancel();
@@ -4713,12 +5653,24 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         return;
       }
 
-      // Left click in an edit mode: pick up (move), delete, or link doors.
-      // Props/buildings and characters sit on top of floors, so prioritize them in move/delete modes.
+      // Left click in an edit mode: pick up (move), delete, or link doors & portal zones.
       if (e.button === 0 && !placementSceneRef.current && editModeRef.current) {
         if (editModeRef.current === 'link') {
+          const zHit = findPlacedZoneAtEvent(e);
+          if (zHit && zHit.inst.kind === 'portal') {
+            handlePortalLinkClickRef.current({ kind: 'zone', zone: zHit.inst });
+            return;
+          }
           const hit = findPlacedChunkAtEvent(e);
-          if (hit) handleDoorLinkClickRef.current(hit.inst);
+          if (hit && hit.inst.type === 'door') {
+            handlePortalLinkClickRef.current({ kind: 'door', door: hit.inst });
+          }
+          return;
+        }
+        const zoneHit = findPlacedZoneAtEvent(e);
+        if (zoneHit) {
+          if (editModeRef.current === 'delete') deletePlacedZone(zoneHit.inst);
+          else startZoneMoveSession(zoneHit.inst);
           return;
         }
         const propHit = findPlacedPropAtEvent(e);
@@ -4741,12 +5693,27 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         return;
       }
 
-      // Builder only: click a placed character or building/prop to open its quick settings.
-      // In play mode figures/props are never picked for editing.
+      // Builder only: click a placed zone, character, or building/prop to open its quick settings.
       if (e.button === 0 && !playModeRef.current && !placementSceneRef.current && !editModeRef.current) {
+        const zoneSelHit = findPlacedZoneAtEvent(e);
+        if (zoneSelHit) {
+          setSelectedNpcId(null);
+          setSelectedPropId(null);
+          const nextZoneSel = selectedZoneIdRef.current === zoneSelHit.inst.id ? null : zoneSelHit.inst.id;
+          selectedZoneIdRef.current = nextZoneSel;
+          setSelectedZoneId(nextZoneSel);
+          refreshLinkHighlights();
+          playTactileSfx('click');
+          return;
+        }
         const npcSelHit = findPlacedNpcAtEvent(e);
         if (npcSelHit) {
           setSelectedPropId(null);
+          if (selectedZoneIdRef.current) {
+            selectedZoneIdRef.current = null;
+            setSelectedZoneId(null);
+            refreshLinkHighlights();
+          }
           setSelectedNpcId(prev => (prev === npcSelHit.inst.id ? null : npcSelHit.inst.id));
           playTactileSfx('click');
           return;
@@ -4754,30 +5721,98 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         const propSelHit = findPlacedPropAtEvent(e);
         if (propSelHit) {
           setSelectedNpcId(null);
+          if (selectedZoneIdRef.current) {
+            selectedZoneIdRef.current = null;
+            setSelectedZoneId(null);
+            refreshLinkHighlights();
+          }
           setSelectedPropId(prev => (prev === propSelHit.inst.id ? null : propSelHit.inst.id));
           playTactileSfx('click');
           return;
         }
         setSelectedNpcId(null);
         setSelectedPropId(null);
+        if (selectedZoneIdRef.current) {
+          selectedZoneIdRef.current = null;
+          setSelectedZoneId(null);
+          refreshLinkHighlights();
+        }
       }
 
-      // Click on a door of the active section: walk there and step through it
+      // Click on an interactive portal zone or 3D door of the active section: walk there and step through
       if (e.button === 0 && !placementSceneRef.current && !editModeRef.current) {
+        const zoneWalkHit = findPlacedZoneAtEvent(e);
+        if (
+          zoneWalkHit &&
+          zoneWalkHit.inst.kind === 'portal' &&
+          (zoneWalkHit.inst.sectionId ?? 'root') === activeSectionRef.current &&
+          (zoneWalkHit.inst.triggerMode === 'interact' || zoneWalkHit.inst.triggerMode === 'both')
+        ) {
+          if (beginZoneWalkRef.current(zoneWalkHit.inst)) return;
+        }
         const hit = findPlacedChunkAtEvent(e);
         if (hit && hit.inst.type === 'door' && sectOf(hit.inst) === activeSectionRef.current) {
           if (beginDoorWalkRef.current(hit.inst)) return;
         }
       }
 
-      // Placement Mode: left click places the chunk, other interaction paused
+      // Placement Mode: left click places the chunk/prop/npc/zone, other interaction paused
       if (updateGhostForEvent(e)) {
         if (e.button === 0 && lastGhostCell) {
           const placement = placementSceneRef.current;
           if (placement && lastGhostValid) {
-            // Character kinds land on their sub-tile with an idle animation
-            if (placement.type === 'npc' || placement.type === 'enemy') {
-              // A carried character keeps its identity, a fresh one gets a new id
+            // Invisible portal or event trigger zone
+            if (placement.type === 'zone') {
+              const carriedZone = placement.moveZoneId ? zoneMoveSession : null;
+              const kind: DungeonZoneKind = placement.zoneKind ?? 'portal';
+              const instZone: PlacedZoneInstance = carriedZone
+                ? {
+                    ...carriedZone.inst,
+                    worldX: Math.round(lastGhostCell.x * 1000) / 1000,
+                    worldZ: Math.round(lastGhostCell.z * 1000) / 1000,
+                    rotationY: ghostRotationRef.current,
+                    offsetY: ghostOffsetYRef.current,
+                  }
+                : {
+                    id: makePlacementId(PLACEMENT_ID_PREFIX.zone),
+                    kind,
+                    sectionId: activeSectionRef.current,
+                    worldX: Math.round(lastGhostCell.x * 1000) / 1000,
+                    worldZ: Math.round(lastGhostCell.z * 1000) / 1000,
+                    offsetY: ghostOffsetYRef.current || 0,
+                    rotationY: ghostRotationRef.current,
+                    width: placement.zoneWidth ?? (kind === 'portal' ? 2.4 : 3.2),
+                    depth: placement.zoneDepth ?? (kind === 'portal' ? 1.4 : 3.2),
+                    height: placement.zoneHeight ?? 2.8,
+                    triggerMode: placement.zoneTriggerMode ?? (kind === 'portal' ? 'both' : 'walk_in'),
+                    eventOncePerVisit: true,
+                  };
+              const nextZones = [...placedZonesRef.current.filter(z => z.id !== instZone.id), instZone];
+              placedZonesRef.current = nextZones;
+              setPlacedZones(nextZones);
+              mountZoneInstance(instZone);
+              setItem(ZONE_PLACEMENTS_KEY, nextZones).catch(err => console.warn('zone placement save failed:', err));
+              zoneMoveSession = null;
+              playTactileSfx('success');
+              if (carriedZone) {
+                placementSceneRef.current = null;
+                placementRequestSeqRef.current += 1;
+                setPlacementMode(null);
+                if (ghostGroupRef.current) ghostGroupRef.current.visible = false;
+                renderer.domElement.style.cursor = 'default';
+              } else {
+                // Immediately select the newly placed zone so the user can resize/configure it right away
+                selectedZoneIdRef.current = instZone.id;
+                setSelectedZoneId(instZone.id);
+                placementSceneRef.current = null;
+                placementRequestSeqRef.current += 1;
+                setPlacementMode(null);
+                if (ghostGroupRef.current) ghostGroupRef.current.visible = false;
+                renderer.domElement.style.cursor = 'default';
+                refreshLinkHighlights();
+              }
+            } else if (placement.type === 'npc' || placement.type === 'enemy') {
+              // Character kinds land on their sub-tile with an idle animation
               const carriedNpc = placement.moveNpcId ? npcMoveSession : null;
               const instNpc: PlacedNpcInstance = carriedNpc
                 ? {
@@ -4917,7 +5952,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       if (!placementSceneRef.current) return;
       placementSceneRef.current = null;
       placementRequestSeqRef.current += 1;
-      // An aborted move puts the carried chunk/character back to its place
+      // An aborted move puts the carried chunk/character/zone back to its place
       restoreActiveMove();
       setPlacementMode(null);
       if (ghostGroupRef.current) ghostGroupRef.current.visible = false;
@@ -4925,18 +5960,25 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
       playTactileSfx('hover');
     };
 
-    // Mouse wheel: rotates ghost in Placement Mode (45° / Shift 15° for props, 90° for chunks), zooms camera otherwise
+    // Mouse wheel: rotates ghost in Placement Mode (45° / Shift 15° for props & zones, 90° for chunks), zooms camera otherwise
     const handleWheel = (e: WheelEvent) => {
+      if (activeDialogueRef.current) return;
       e.preventDefault();
       if (placementSceneRef.current) {
-        if (isPropKind(placementSceneRef.current.type)) {
+        if (isPropKind(placementSceneRef.current.type) || placementSceneRef.current.type === 'zone') {
           const stepDeg = e.shiftKey ? 15 : 45;
           const dir = e.deltaY > 0 ? 1 : -1;
           ghostRotationRef.current = (((ghostRotationRef.current + dir * stepDeg) % 360) + 360) % 360;
           if (ghostModelHolder) {
             ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
           }
-          syncGhostPropVisual();
+          if (isPropKind(placementSceneRef.current.type)) {
+            syncGhostPropVisual();
+          } else {
+            const rotRad = (ghostRotationRef.current * Math.PI) / 180;
+            ghostFootprint.rotation.z = rotRad;
+            ghostBorder.rotation.z = rotRad;
+          }
         } else {
           ghostRotationRef.current = (ghostRotationRef.current + 90) % 360;
           if (ghostModelHolder) {
@@ -4957,7 +5999,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     // click in Placement Mode cancels the placement
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
-      if (battleRef.current?.active) return;
+      if (battleRef.current?.active || activeDialogueRef.current) return;
       if (rightPanMoved) {
         rightPanMoved = false;
         return;
@@ -4966,8 +6008,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     };
 
     // ESC while in Placement Mode: cancel. ESC also leaves any chunk edit mode.
-    // Play mode: E interacts with the nearby figure
+    // Play mode: E interacts with the nearby figure / prop / portal zone
     const handleKeyDown = (e: KeyboardEvent) => {
+      // In-world RPG dialogue overlay handles its own Escape / Space / Enter / typing
+      if (activeDialogueRef.current) return;
+      // Do not hijack hotkeys while the user is typing inside Builder inspector inputs
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA' || targetEl.tagName === 'SELECT')) {
+        return;
+      }
       // Battle: no interaction, ESC only cancels the target selection
       if (battleRef.current?.active) {
         if (e.key === 'Escape') {
@@ -5065,7 +6114,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
     let animationFrameId: number;
     const timer = new THREE.Timer();
 
-    // When a door walk reaches its target tile the section transition fires
+    // When a door/portal walk reaches its target tile the section transition fires
     const checkDoorArrival = () => {
       const pending = pendingPortalTileRef.current;
       if (!pending) return;
@@ -5073,6 +6122,71 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         pendingPortalTileRef.current = null;
         doorArrivalRef.current(pending.doorId);
       }
+    };
+
+    // Evaluate invisible walk-in portals & event trigger zones at the current tile
+    const checkWalkInZoneTriggers = (): boolean => {
+      if (battleRef.current?.active || activeDialogueRef.current) return false;
+      if (!playModeRef.current && (placementSceneRef.current || editModeRef.current)) return false;
+      const wx = currentTileRef.current.col * BLENDER_TILE_SIZE;
+      const wz = currentTileRef.current.row * BLENDER_TILE_SIZE;
+      const { portalZone, eventZones } = checkWalkInZones(
+        wx,
+        wz,
+        activeSectionRef.current,
+        placedZonesRef.current,
+        suppressedZoneIdsRef.current
+      );
+
+      if (portalZone) {
+        pendingPortalTileRef.current = null;
+        targetWorldPosRef.current = null;
+        moveQueueRef.current = [];
+        setAnimState('IDLE');
+        updateMovementAnimationRef.current(false);
+        doorArrivalRef.current(portalZone.id);
+        return true;
+      }
+
+      if (playModeRef.current && eventZones.length > 0) {
+        for (const ez of eventZones) {
+          const action = resolveZoneEvent(
+            ez,
+            scenesRef.current,
+            charactersRef.current,
+            rpgStateRef.current,
+            triggeredBarkZoneIdsRef.current
+          );
+          if (action.kind === 'story_scene') {
+            suppressedZoneIdsRef.current.add(ez.id);
+            targetWorldPosRef.current = null;
+            moveQueueRef.current = [];
+            setAnimState('IDLE');
+            updateMovementAnimationRef.current(false);
+            launchStorySceneRef.current(action.sceneId);
+            return true;
+          }
+          if (action.kind === 'bark') {
+            suppressedZoneIdsRef.current.add(ez.id);
+            if (ez.eventOncePerVisit !== false) {
+              triggeredBarkZoneIdsRef.current.add(ez.id);
+            }
+            targetWorldPosRef.current = null;
+            moveQueueRef.current = [];
+            setAnimState('IDLE');
+            updateMovementAnimationRef.current(false);
+            setActiveDialogue({
+              kind: 'bark',
+              speakerName: action.speakerName,
+              speakerColor: action.speakerColor,
+              portraitSrc: action.portraitSrc,
+              lines: action.lines,
+            });
+            return true;
+          }
+        }
+      }
+      return false;
     };
 
     const animate = () => {
@@ -5083,6 +6197,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
 
       // Idle animations of every placed NPC/enemy in the scene
       for (const npcAnim of npcMixersRef.current) npcAnim.mixer.update(delta);
+
+      // Gentle floating bob on visible golden '!' story-event markers
+      if (playModeRef.current) {
+        for (const child of placedNpcsGroup.children) {
+          if (!child.visible) continue;
+          const marker = child.userData?.questMarker as THREE.Sprite | null | undefined;
+          if (marker && marker.visible) {
+            const baseY = (marker.userData?.baseY as number) ?? 2.5;
+            marker.position.y = baseY + Math.sin(elapsed * 3.2) * 0.12;
+          }
+        }
+      }
 
       // Step-by-step Movement Engine
       const charRoot = characterRootRef.current;
@@ -5114,9 +6240,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
               targetWorldPosRef.current = null;
               moveQueueRef.current = [];
               queue.length = 0;
-            } else
-
-            if (queue.length > 0) {
+            } else if (checkWalkInZoneTriggers()) {
+              queue.length = 0;
+            } else if (queue.length > 0) {
               const upcoming = queue[0];
               const { angle, dir } = getCardinalAngle(nextStep, upcoming);
               targetFacingAngleRef.current = angle;
@@ -5134,7 +6260,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
             targetWorldPosRef.current = null;
             setAnimState('IDLE');
             updateMovementAnimationRef.current(false);
-            checkDoorArrival();
+            if (!checkWalkInZoneTriggers()) {
+              checkDoorArrival();
+            }
             updateInteractableRef.current();
           }
         } else {
@@ -5655,11 +6783,33 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
   const doorLibrary = mergeChunkEntries('door');
   const buildingLibrary = mergeChunkEntries('building');
   const propLibrary = mergeChunkEntries('prop');
+  const villageNpcLibrary: SidebarChunkItem[] = (() => {
+    const projectItems: SidebarChunkItem[] = toProjectChunkEntries(assets)
+      .filter(e => e.type === 'npc')
+      .map(e => ({ ...e, isProjectAsset: true }));
+    const seenAssetIds = new Set(projectItems.map(e => e.assetId).filter(Boolean));
+    const localItems: SidebarChunkItem[] = npcLibrary
+      .filter(e => e.kind === 'npc' && (!e.assetId || !seenAssetIds.has(e.assetId)))
+      .map(e => ({
+        id: e.id,
+        type: 'npc' as const,
+        fileName: e.fileName,
+        fileSize: e.fileSize,
+        assetId: e.assetId,
+        dataBase64: e.dataBase64,
+        isProjectAsset: false,
+      }));
+    return [...projectItems, ...localItems];
+  })();
   const floorPlacedCount = placedChunks.filter(p => p.type === 'floor').length;
   const wallPlacedCount = placedChunks.filter(p => p.type === 'wall').length;
   const doorPlacedCount = placedChunks.filter(p => p.type === 'door').length;
   const buildingPlacedCount = placedProps.filter(p => p.kind === 'building').length;
   const propPlacedCount = placedProps.filter(p => p.kind === 'prop').length;
+  const villageNpcPlacedCount = placedNpcs.filter(p => p.kind === 'npc' && !p.characterId).length;
+  const portalZonePlacedCount = placedZones.filter(z => z.kind === 'portal').length;
+  const eventZonePlacedCount = placedZones.filter(z => z.kind === 'event').length;
+  const portraitAssets = assets.filter(a => a.assetType !== 'model' && a.assetType !== 'audio' && a.category !== 'dungeon_3d' && !!a.fileUrl);
 
   const placeableCharacters = characters.filter(c => !!c.model3dSrc);
   const placeableEnemies = enemies.filter(e => !!e.model3dSrc);
@@ -6231,101 +7381,287 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
         );
       })()}
 
-      {/* PLAY MODE: interaction HUD (E — sprechen/kämpfen) */}
-      {playMode && interactTargetLabel && !battleUi.active && (
-        <div className="absolute bottom-7 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
-          <div className="bg-gray-900/95 border border-cyan-500/50 rounded-xl px-4 py-2 shadow-2xl backdrop-blur-md flex items-center gap-3">
+      {/* PLAY MODE: interaction HUD (E — sprechen/kämpfen/betreten) */}
+      {playMode && interactTargetLabel && !battleUi.active && !activeDialogue && (
+        <div className="absolute bottom-7 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
+          <button
+            type="button"
+            onClick={() => runInteractRef.current()}
+            className="bg-gray-900/95 hover:bg-gray-800 border border-cyan-500/50 rounded-xl px-4 py-2 shadow-2xl backdrop-blur-md flex items-center gap-3 transition-colors"
+          >
             <kbd className="px-2.5 py-1 bg-cyan-600 text-white text-xs font-bold rounded-lg border border-cyan-300/60 shadow">
               E
             </kbd>
             <span className="text-sm font-semibold text-white tracking-wide">
               {interactTargetLabel.kind === 'enemy' ? 'Kämpfen'
-                : interactTargetLabel.kind === 'building' ? 'Betreten'
+                : interactTargetLabel.kind === 'portal_zone' || interactTargetLabel.kind === 'building' ? 'Betreten'
                 : interactTargetLabel.kind === 'prop' ? 'Untersuchen'
                 : 'Sprechen'} — {interactTargetLabel.name}
             </span>
+            {interactTargetLabel.hasStoryEvent && (
+              <span className="text-[10px] uppercase tracking-wider font-extrabold text-amber-200 bg-amber-950/85 border border-amber-500/70 px-1.5 py-0.5 rounded flex items-center gap-1">
+                <span>!</span>
+                <span>Story</span>
+              </span>
+            )}
             {interactTargetLabel.kind === 'enemy' && (
               <span className="text-[10px] uppercase tracking-wider font-bold text-rose-300 bg-rose-950/70 border border-rose-700/60 px-1.5 py-0.5 rounded">
                 Gegner
               </span>
             )}
-          </div>
+          </button>
         </div>
+      )}
+
+      {/* PLAY MODE: In-World RPG Dialogue Overlay (Bark 1..N & Free AI Chat directly in the 3D view) */}
+      {playMode && activeDialogue && !battleUi.active && (
+        <VillageDialogueOverlay
+          session={activeDialogue}
+          characters={characters}
+          worldInfo={worldInfo}
+          chapters={chapters}
+          storyLog={rpgState?.storyLog || []}
+          dungeonName={dungeonProject?.name || 'Dorf'}
+          sectionName={sections.find(s => s.id === activeSection)?.name || ''}
+          initialHistory={
+            activeDialogue.kind === 'ai_chat'
+              ? (villageChatHistoryRef.current[activeDialogue.npc.id] || [])
+              : undefined
+          }
+          onHistoryChange={(npcId, hist) => {
+            villageChatHistoryRef.current[npcId] = hist;
+          }}
+          onCharacterUpdate={onCharacterUpdate}
+          onClose={() => setActiveDialogue(null)}
+        />
       )}
 
       {/* BATTLE HUD (v2) */}
       {playMode && <BattleOverlay ui={battleUi} api={battleApi} />}
 
-      {/* BUILDER: quick settings for a clicked figure (link enemy template / scene / remove) */}
-      {!playMode && selectedNpc && (
-        <div className="absolute bottom-32 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
-          <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-3.5 py-3 shadow-2xl flex flex-wrap items-center gap-3 max-w-[94vw]">
-            <div className="flex items-center gap-2 min-w-0">
-              <span style={{ color: selectedNpc.kind === 'enemy' ? '#fb7185' : '#38bdf8' }}>●</span>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-white truncate max-w-[180px]">
-                  {(selectedNpc.enemyTemplateId ? enemies.find(e => e.id === selectedNpc.enemyTemplateId)?.name : undefined)
-                    ?? characters.find(c => c.id === selectedNpc.characterId)?.name
-                    ?? npcLibrary.find(e => e.id === selectedNpc.libraryId)?.fileName
-                    ?? 'Figur'}
+      {/* BUILDER: quick settings for a clicked figure (Enemy Bestiary OR Character/Dorf-NPC Events & Dialogues) */}
+      {!playMode && selectedNpc && (() => {
+        const isEnemy = selectedNpc.kind === 'enemy';
+        const isProjectChar = !!selectedNpc.characterId;
+        const projChar = isProjectChar ? characters.find(c => c.id === selectedNpc.characterId) : undefined;
+        const libName =
+          findChunkEntry(selectedNpc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
+          ?? npcLibrary.find(e => e.id === selectedNpc.libraryId)?.fileName?.replace(/\.(glb|gltf)$/i, '')
+          ?? 'Figur';
+        const displayName = isEnemy
+          ? ((selectedNpc.enemyTemplateId ? enemies.find(e => e.id === selectedNpc.enemyTemplateId)?.name : undefined) ?? libName)
+          : (selectedNpc.npcName?.trim() || projChar?.name || libName);
+        const sceneTriggerMode: DungeonNpcSceneTriggerMode =
+          selectedNpc.sceneTriggerMode ?? (selectedNpc.sceneId ? 'fixed' : 'none');
+        const dialogueMode: DungeonNpcDialogueMode =
+          selectedNpc.dialogueMode ?? ((selectedNpc.barkLines && selectedNpc.barkLines.length > 0) ? 'bark' : 'none');
+
+        return (
+          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[95vw]">
+            <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-4 py-3 shadow-2xl space-y-2.5 text-xs w-[min(780px,94vw)]">
+              {/* Row 1: Identity & actions */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span style={{ color: isEnemy ? '#fb7185' : isProjectChar ? '#38bdf8' : '#818cf8' }}>●</span>
+                  <div className="min-w-0">
+                    <div className="font-bold text-white truncate max-w-[200px]">{displayName}</div>
+                    <div className="text-[10px] uppercase tracking-wider text-gray-500 font-bold">
+                      {isEnemy ? 'Gegner' : isProjectChar ? 'Projekt-Charakter' : 'Dorf-NPC'}
+                    </div>
+                  </div>
                 </div>
-                <div className="text-[10px] uppercase tracking-wider text-gray-500 font-bold">
-                  {selectedNpc.kind === 'enemy' ? 'Gegner' : 'Neutraler Charakter'}
+
+                {isEnemy && (
+                  <>
+                    <select
+                      value={selectedNpc.enemyTemplateId ?? ''}
+                      onChange={(e) => applyNpcEnemyTemplate(selectedNpc.id, e.target.value || undefined)}
+                      className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-rose-200 border-rose-700/60 max-w-[210px]"
+                      title="Gegner-Vorlage aus dem Bestiarium (Kampfwerte, INI & Kraft)"
+                    >
+                      <option value="">— Bestiarium-Vorlage —</option>
+                      {enemies.map(en => (
+                        <option key={en.id} value={en.id}>
+                          {en.name} (INI {en.battleStats.ini} · LP {en.battleStats.maxHp})
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={selectedNpc.sceneId ?? ''}
+                      onChange={(e) => applyNpcScene(selectedNpc.id, e.target.value || undefined)}
+                      className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 max-w-[200px]"
+                      title="Optionale Szene"
+                    >
+                      <option value="">— Keine Szene —</option>
+                      {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                  </>
+                )}
+
+                {!isEnemy && !isProjectChar && (
+                  <>
+                    <input
+                      type="text"
+                      value={selectedNpc.npcName ?? ''}
+                      onChange={(e) => updateSelectedNpc(selectedNpc.id, { npcName: e.target.value })}
+                      placeholder={`Name (Standard: ${libName})`}
+                      className="px-2.5 py-1 rounded-lg bg-gray-950 border border-gray-700 focus:border-indigo-500 text-white text-xs outline-none w-36"
+                    />
+                    <input
+                      type="text"
+                      value={selectedNpc.npcRole ?? ''}
+                      onChange={(e) => updateSelectedNpc(selectedNpc.id, { npcRole: e.target.value })}
+                      placeholder="Rolle (z. B. Schmied)"
+                      className="px-2.5 py-1 rounded-lg bg-gray-950 border border-gray-700 focus:border-indigo-500 text-white text-xs outline-none w-36"
+                    />
+                    <select
+                      value={selectedNpc.npcPortraitSrc ?? ''}
+                      onChange={(e) => updateSelectedNpc(selectedNpc.id, { npcPortraitSrc: e.target.value || null })}
+                      className="px-2 py-1 rounded-lg bg-gray-950 border border-gray-700 text-gray-200 text-xs max-w-[160px]"
+                      title="Optionales Portrait für die In-World RPG-Dialogbox"
+                    >
+                      <option value="">— Kein Portrait —</option>
+                      {portraitAssets.map(a => (
+                        <option key={a.id} value={a.fileUrl || ''}>{a.name}</option>
+                      ))}
+                    </select>
+                  </>
+                )}
+
+                <div className="flex items-center gap-1.5 ml-auto">
+                  {npcLibrary.some(e => e.id === selectedNpc.libraryId) && (
+                    <button
+                      onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: selectedNpc.libraryId })}
+                      className="px-2 py-1 bg-purple-950/70 hover:bg-purple-800 text-purple-200 border border-purple-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                      title="Animationen dieser 3D-Figur zuordnen"
+                    >
+                      <Film size={12} />
+                      <span>Anim</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={removeSelectedNpc}
+                    className="px-2 py-1 bg-rose-950/70 hover:bg-rose-800 text-rose-200 border border-rose-700/60 rounded-lg text-xs font-semibold transition-colors"
+                    title="Figur entfernen"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                  <button
+                    onClick={() => setSelectedNpcId(null)}
+                    className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs font-semibold transition-colors"
+                  >
+                    Schließen
+                  </button>
                 </div>
               </div>
-            </div>
-            {selectedNpc.kind === 'enemy' && (
-              <select
-                value={selectedNpc.enemyTemplateId ?? ''}
-                onChange={(e) => applyNpcEnemyTemplate(selectedNpc.id, e.target.value || undefined)}
-                className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-rose-200 border-rose-700/60 max-w-[200px]"
-                title="Gegner-Vorlage aus dem Bestiarium (Kampfwerte, INI & Kraft)"
-              >
-                <option value="">— Bestiarium-Vorlage —</option>
-                {enemies.map(en => (
-                  <option key={en.id} value={en.id}>
-                    {en.name} (INI {en.battleStats.ini} · LP {en.battleStats.maxHp})
-                  </option>
-                ))}
-              </select>
-            )}
-            <select
-              value={selectedNpc.sceneId ?? ''}
-              onChange={(e) => applyNpcScene(selectedNpc.id, e.target.value || undefined)}
-              className="px-2 py-1.5 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 max-w-[220px]"
-              title="Szene, die im Spiel-Modus mit E geöffnet wird"
-            >
-              <option value="">— Keine Szene (E: leer) —</option>
-              {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-            {npcLibrary.some(e => e.id === selectedNpc.libraryId) && (
-              <button
-                onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: selectedNpc.libraryId })}
-                className="px-2.5 py-1.5 bg-purple-950/70 hover:bg-purple-800 text-purple-200 border border-purple-700/60 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
-                title="Kampf-Animationen dieser 3D-Figur zuordnen"
-              >
-                <Film size={13} />
-                <span>Animationen</span>
-              </button>
-            )}
-            <button
-              onClick={removeSelectedNpc}
-              className="px-2.5 py-1.5 bg-rose-950/70 hover:bg-rose-800 text-rose-200 border border-rose-700/60 rounded-lg text-xs font-semibold transition-colors"
-              title="Figur entfernen"
-            >
-              <Trash2 size={13} />
-            </button>
-            <button
-              onClick={() => setSelectedNpcId(null)}
-              className="px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs font-semibold transition-colors"
-            >
-              Schließen
-            </button>
-          </div>
-        </div>
-      )}
 
-      {/* BUILDER: quick inspector for a clicked building or prop (scale, rotation, height, collision, scene, move, duplicate, delete) */}
+              {/* Row 2 & 3: Story Event (VN) + Village RPG Dialogue (In-World) for neutral figures */}
+              {!isEnemy && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-gray-800/90">
+                  {/* Story Event (VN Scene) */}
+                  <div className="bg-gray-950/70 border border-gray-800 rounded-xl p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+                        <Sparkles size={11} />
+                        <span>Story-Ereignis (VN-Szene · zeigt !)</span>
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={sceneTriggerMode}
+                        onChange={(e) => {
+                          const mode = e.target.value as DungeonNpcSceneTriggerMode;
+                          updateSelectedNpc(selectedNpc.id, {
+                            sceneTriggerMode: mode,
+                            sceneId: mode === 'fixed' ? selectedNpc.sceneId : undefined,
+                          });
+                        }}
+                        className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-xs font-semibold"
+                      >
+                        <option value="none">Keine Story-Szene</option>
+                        <option value="fixed">Feste Szene</option>
+                        {isProjectChar && <option value="auto_character">Auto-Szene (Charakter)</option>}
+                      </select>
+
+                      {sceneTriggerMode === 'fixed' && (
+                        <select
+                          value={selectedNpc.sceneId ?? ''}
+                          onChange={(e) => updateSelectedNpc(selectedNpc.id, { sceneId: e.target.value || undefined, sceneTriggerMode: 'fixed' })}
+                          className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-gray-900 border border-amber-700/60 text-amber-100 text-xs font-semibold"
+                        >
+                          <option value="">— Szene wählen —</option>
+                          {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                        </select>
+                      )}
+                    </div>
+                    {sceneTriggerMode === 'auto_character' && (
+                      <p className="text-[10px] text-gray-400 leading-snug">
+                        Startet automatisch die nächste freigeschaltete Story-Szene dieses Charakters. Sonst greift das Dorf-Gespräch.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* In-World RPG Dialogue (fallback when no active Story Scene) */}
+                  <div className="bg-gray-950/70 border border-gray-800 rounded-xl p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1">
+                        <MessageSquare size={11} />
+                        <span>Dorf-Gespräch (In-World RPG-Box)</span>
+                      </span>
+                      <select
+                        value={dialogueMode}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { dialogueMode: e.target.value as DungeonNpcDialogueMode })}
+                        className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-cyan-200 text-[11px] font-semibold"
+                      >
+                        <option value="none">Aus</option>
+                        <option value="bark">Fester Text (Bark 1–N)</option>
+                        <option value="ai_chat">Freies KI-Gespräch</option>
+                      </select>
+                    </div>
+
+                    {dialogueMode === 'bark' && (
+                      <textarea
+                        rows={2}
+                        value={(selectedNpc.barkLines || []).join('\n')}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { barkLines: e.target.value.split('\n') })}
+                        placeholder="Eine Zeile pro Dialogschritt (z. B. Hallo Reisender!)"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-gray-900 border border-gray-700 focus:border-cyan-500 text-white text-xs outline-none resize-none"
+                      />
+                    )}
+
+                    {dialogueMode === 'ai_chat' && !isProjectChar && (
+                      <div className="space-y-1">
+                        <input
+                          type="text"
+                          value={selectedNpc.npcDescription ?? ''}
+                          onChange={(e) => updateSelectedNpc(selectedNpc.id, { npcDescription: e.target.value })}
+                          placeholder="Persönlichkeit / Kurzbeschreibung für KI..."
+                          className="w-full px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 focus:border-cyan-500 text-white text-xs outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={selectedNpc.npcAiInstructions ?? ''}
+                          onChange={(e) => updateSelectedNpc(selectedNpc.id, { npcAiInstructions: e.target.value })}
+                          placeholder="KI-Anweisung / Wissen / Sprechweise (optional)..."
+                          className="w-full px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 focus:border-cyan-500 text-white text-xs outline-none"
+                        />
+                      </div>
+                    )}
+
+                    {dialogueMode === 'ai_chat' && isProjectChar && (
+                      <p className="text-[10px] text-gray-400 leading-snug">
+                        Nutzt Persönlichkeit, Erinnerungen &amp; Beziehungssystem von <strong className="text-gray-200">{projChar?.name}</strong> direkt in der 3D-Ansicht.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* BUILDER: quick inspector for a clicked building or prop (scale, rotation, height, collision, scene, inspect text, move, duplicate, delete) */}
       {!playMode && selectedProp && (() => {
         const entry = findChunkEntry(selectedProp.libraryId);
         const displayName = selectedProp.label?.trim()
@@ -6343,8 +7679,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
                     ? <Home size={15} className="text-sky-400 shrink-0" />
                     : <Package size={15} className="text-teal-400 shrink-0" />}
                   <div className="min-w-0">
-                    <div className="font-bold text-white truncate max-w-[180px]" title={displayName}>{displayName}</div>
-                    <div className="text-[10px] uppercase tracking-wider text-gray-500 font-bold">
+                    <input
+                      type="text"
+                      value={selectedProp.label ?? ''}
+                      onChange={(e) => updateSelectedProp(selectedProp.id, { label: e.target.value })}
+                      placeholder={displayName}
+                      className="font-bold text-white bg-gray-950/80 border border-gray-700 focus:border-sky-500 rounded-md px-2 py-0.5 text-xs outline-none w-36"
+                      title="Anzeigename im Spiel-Modus"
+                    />
+                    <div className="text-[10px] uppercase tracking-wider text-gray-500 font-bold mt-0.5">
                       {selectedProp.kind === 'building' ? 'Gebäude' : 'Sonstiges Asset'}
                     </div>
                   </div>
@@ -6439,11 +7782,25 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
                   value={selectedProp.sceneId ?? ''}
                   onChange={(e) => updateSelectedProp(selectedProp.id, { sceneId: e.target.value || undefined })}
                   className="px-2 py-1 text-xs font-semibold rounded-lg border bg-gray-800 text-gray-200 border-gray-700 max-w-[200px]"
-                  title="Optionale Szene, die im Spiel-Modus mit E vor diesem Objekt gestartet wird"
+                  title="Optionale Story-Szene (VN), die mit E vor diesem Objekt gestartet wird"
                 >
-                  <option value="">— Keine Szene (E: inaktiv) —</option>
+                  <option value="">— Keine Story-Szene —</option>
                   {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>
+
+                <input
+                  type="text"
+                  value={(selectedProp.inspectLines || []).join(' | ')}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    updateSelectedProp(selectedProp.id, {
+                      inspectLines: raw.trim() ? raw.split('|').map(s => s.trim()) : undefined,
+                    });
+                  }}
+                  placeholder="In-World-Text bei E (| trennt Schritte)..."
+                  className="flex-1 min-w-[180px] px-2.5 py-1 rounded-lg bg-gray-950 border border-gray-700 focus:border-teal-500 text-white text-xs outline-none"
+                  title="Kurzer In-World-Inspektionstext (z. B. Schild, Truhe), falls keine Story-Szene aktiv ist"
+                />
 
                 <div className="flex items-center gap-1.5 ml-auto">
                   <button
@@ -6483,6 +7840,270 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
                   <button
                     type="button"
                     onClick={() => setSelectedPropId(null)}
+                    className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs font-semibold transition-colors"
+                  >
+                    Schließen
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* BUILDER: quick inspector for a clicked invisible zone (portal collider OR event trigger) */}
+      {!playMode && selectedZone && (() => {
+        const isPortal = selectedZone.kind === 'portal';
+        const partner = isPortal
+          ? findPortalPartner(selectedZone, placedChunks, placedZones)
+          : null;
+        const partnerLabel = partner
+          ? (partner.kind === 'zone'
+              ? `${partner.zone.label?.trim() || 'Portal-Zone'} (${sections.find(s => s.id === (partner.zone.sectionId ?? 'root'))?.name || 'Abschnitt 1'})`
+              : `3D-Tür (${sections.find(s => s.id === (partner.door.sectionId ?? 'root'))?.name || 'Abschnitt 1'})`)
+          : null;
+        const offsetYVal = selectedZone.offsetY ?? 0;
+
+        return (
+          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[96vw]">
+            <div className={`bg-gray-900/95 backdrop-blur-md border rounded-2xl px-4 py-3 shadow-2xl space-y-2.5 text-xs w-[min(860px,95vw)] ${
+              isPortal ? 'border-fuchsia-500/60' : 'border-amber-500/60'
+            }`}>
+              {/* Row 1: Type, Label & Dimensions */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  {isPortal ? <Scan size={15} className="text-fuchsia-400 shrink-0" /> : <Zap size={15} className="text-amber-400 shrink-0" />}
+                  <select
+                    value={selectedZone.kind}
+                    onChange={(e) => {
+                      const nextKind = e.target.value as DungeonZoneKind;
+                      if (nextKind === 'event' && selectedZone.portalId) {
+                        unlinkDoorRef.current(selectedZone.id);
+                      }
+                      updateSelectedZone(selectedZone.id, {
+                        kind: nextKind,
+                        triggerMode: nextKind === 'event' ? 'walk_in' : 'both',
+                      });
+                    }}
+                    className="px-2 py-1 rounded-lg bg-gray-950 border border-gray-700 text-white font-bold text-xs"
+                  >
+                    <option value="portal">Portal-Zone (unsichtbare Tür)</option>
+                    <option value="event">Ereignis-Zone (Trigger)</option>
+                  </select>
+                </div>
+
+                <input
+                  type="text"
+                  value={selectedZone.label ?? ''}
+                  onChange={(e) => updateSelectedZone(selectedZone.id, { label: e.target.value })}
+                  placeholder={isPortal ? 'Name (z. B. Taverne Eingang)' : 'Name (z. B. Marktplatz Intro)'}
+                  className="px-2.5 py-1 rounded-lg bg-gray-950 border border-gray-700 focus:border-fuchsia-500 text-white text-xs outline-none w-44"
+                />
+
+                {/* Width X */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Breite</span>
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="16"
+                    step="0.25"
+                    value={selectedZone.width}
+                    onChange={(e) => updateSelectedZone(selectedZone.id, { width: parseFloat(e.target.value) })}
+                    className="w-16 accent-fuchsia-500"
+                  />
+                  <span className="font-mono text-fuchsia-300 w-10 text-right">{selectedZone.width.toFixed(1)}m</span>
+                </div>
+
+                {/* Depth Z */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Tiefe</span>
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="16"
+                    step="0.25"
+                    value={selectedZone.depth}
+                    onChange={(e) => updateSelectedZone(selectedZone.id, { depth: parseFloat(e.target.value) })}
+                    className="w-16 accent-cyan-500"
+                  />
+                  <span className="font-mono text-cyan-300 w-10 text-right">{selectedZone.depth.toFixed(1)}m</span>
+                </div>
+
+                {/* Height Y */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Höhe</span>
+                  <input
+                    type="range"
+                    min="1.0"
+                    max="6.0"
+                    step="0.2"
+                    value={selectedZone.height}
+                    onChange={(e) => updateSelectedZone(selectedZone.id, { height: parseFloat(e.target.value) })}
+                    className="w-14 accent-emerald-500"
+                  />
+                  <span className="font-mono text-emerald-300 w-9 text-right">{selectedZone.height.toFixed(1)}m</span>
+                </div>
+
+                {/* Rotation (Exit Arrow) */}
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold" title="Pfeilrichtung = Austrittsrichtung beim Spawnen">Pfeil</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="355"
+                    step="5"
+                    value={((Math.round(selectedZone.rotationY) % 360) + 360) % 360}
+                    onChange={(e) => updateSelectedZone(selectedZone.id, { rotationY: parseInt(e.target.value, 10) })}
+                    className="w-16 accent-amber-500"
+                  />
+                  <span className="font-mono text-amber-300 w-8 text-right">{Math.round(selectedZone.rotationY)}°</span>
+                  <button
+                    type="button"
+                    onClick={() => updateSelectedZone(selectedZone.id, { rotationY: (selectedZone.rotationY + 45) % 360 })}
+                    className="px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-mono text-[10px]"
+                  >
+                    +45°
+                  </button>
+                </div>
+              </div>
+
+              {/* Row 2: Portal OR Event Settings */}
+              <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-gray-800/80">
+                {isPortal ? (
+                  <>
+                    <select
+                      value={selectedZone.triggerMode}
+                      onChange={(e) => updateSelectedZone(selectedZone.id, { triggerMode: e.target.value as DungeonZoneTriggerMode })}
+                      className="px-2 py-1 rounded-lg bg-gray-800 border border-gray-700 text-gray-200 text-xs font-semibold"
+                      title="Wie der Gebietswechsel ausgelöst wird"
+                    >
+                      <option value="both">Auslöser: Klick/E &amp; Betreten</option>
+                      <option value="interact">Auslöser: Nur Klick / E (Hauseingang)</option>
+                      <option value="walk_in">Auslöser: Automatisch beim Betreten (Weg)</option>
+                    </select>
+
+                    {partnerLabel ? (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-fuchsia-950/60 border border-fuchsia-700/60 text-fuchsia-200">
+                        <Link2 size={12} className="shrink-0" />
+                        <span className="truncate max-w-[220px]">Verbunden mit: <strong>{partnerLabel}</strong></span>
+                        <button
+                          type="button"
+                          onClick={() => unlinkDoorRef.current(selectedZone.id)}
+                          className="ml-1 text-rose-300 hover:text-rose-200 underline flex items-center gap-0.5"
+                          title="Portal-Verbindung lösen"
+                        >
+                          <Unlink size={11} />
+                          <span>Trennen</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = selectedZone;
+                          setSelectedZoneId(null);
+                          if (editModeRef.current !== 'link') toggleEditMode('link');
+                          handlePortalLinkClickRef.current({ kind: 'zone', zone: target });
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold flex items-center gap-1.5 transition-colors"
+                        title="Diese Portal-Zone jetzt mit einer anderen Portal-Zone oder normalen 3D-Tür verbinden"
+                      >
+                        <Link2 size={12} />
+                        <span>Mit Tür / Zone verbinden…</span>
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 flex-1">
+                    <select
+                      value={selectedZone.sceneId ?? ''}
+                      onChange={(e) => updateSelectedZone(selectedZone.id, { sceneId: e.target.value || undefined })}
+                      className="px-2 py-1 rounded-lg bg-gray-800 border border-amber-700/60 text-amber-100 text-xs font-semibold max-w-[200px]"
+                      title="Echte Story-Szene (VN), die beim Betreten startet, sobald sie spielbar ist"
+                    >
+                      <option value="">— Keine Story-Szene —</option>
+                      {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+
+                    <select
+                      value={selectedZone.barkCharacterId ?? ''}
+                      onChange={(e) => updateSelectedZone(selectedZone.id, { barkCharacterId: e.target.value || undefined })}
+                      className="px-2 py-1 rounded-lg bg-gray-800 border border-gray-700 text-gray-200 text-xs max-w-[150px]"
+                      title="Optionaler Sprecher-Charakter für In-World-Bark"
+                    >
+                      <option value="">— Bark-Sprecher —</option>
+                      {characters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+
+                    <input
+                      type="text"
+                      value={(selectedZone.barkLines || []).join(' | ')}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        updateSelectedZone(selectedZone.id, {
+                          barkLines: raw.trim() ? raw.split('|').map(s => s.trim()) : undefined,
+                        });
+                      }}
+                      placeholder="In-World-Bark beim Betreten (| trennt Schritte)..."
+                      className="flex-1 min-w-[180px] px-2.5 py-1 rounded-lg bg-gray-950 border border-gray-700 focus:border-amber-500 text-white text-xs outline-none"
+                    />
+
+                    <label className="flex items-center gap-1 text-[11px] text-gray-300 cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={selectedZone.eventOncePerVisit !== false}
+                        onChange={(e) => updateSelectedZone(selectedZone.id, { eventOncePerVisit: e.target.checked })}
+                        className="accent-amber-500"
+                      />
+                      <span>1× pro Besuch</span>
+                    </label>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => startZoneMoveByIdRef.current(selectedZone.id)}
+                    className="px-2.5 py-1 bg-amber-950/60 hover:bg-amber-800 text-amber-200 border border-amber-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                    title="Zone neu positionieren"
+                  >
+                    <Move size={12} />
+                    <span>Verschieben</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      startZonePlacement(selectedZone.kind, {
+                        initialRotationY: selectedZone.rotationY,
+                        width: selectedZone.width,
+                        depth: selectedZone.depth,
+                        height: selectedZone.height,
+                        offsetY: offsetYVal,
+                        triggerMode: selectedZone.triggerMode,
+                      });
+                    }}
+                    className="px-2.5 py-1 bg-fuchsia-950/60 hover:bg-fuchsia-800 text-fuchsia-200 border border-fuchsia-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                    title="Kopie mit gleicher Größe & Drehung platzieren"
+                  >
+                    <Copy size={12} />
+                    <span>Duplizieren</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={removeSelectedZone}
+                    className="px-2 py-1 bg-rose-950/70 hover:bg-rose-800 text-rose-200 border border-rose-700/60 rounded-lg text-xs font-semibold transition-colors"
+                    title="Zone entfernen"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      selectedZoneIdRef.current = null;
+                      setSelectedZoneId(null);
+                      refreshLinkHighlightsRef.current?.();
+                    }}
                     className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs font-semibold transition-colors"
                   >
                     Schließen
@@ -6538,19 +8159,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({ onExit, charac
           doorLibrary={doorLibrary}
           buildingLibrary={buildingLibrary}
           propLibrary={propLibrary}
+          villageNpcLibrary={villageNpcLibrary}
           floorPlacedCount={floorPlacedCount}
           wallPlacedCount={wallPlacedCount}
           doorPlacedCount={doorPlacedCount}
           buildingPlacedCount={buildingPlacedCount}
           propPlacedCount={propPlacedCount}
+          villageNpcPlacedCount={villageNpcPlacedCount}
+          portalZonePlacedCount={portalZonePlacedCount}
+          eventZonePlacedCount={eventZonePlacedCount}
           onStartChunkPlacement={(type, entry) => { void startPlacement(type, entry); }}
+          onStartVillageNpcPlacement={(entry) => { void startPlacement('npc', entry); }}
+          onStartZonePlacement={(kind) => { startZonePlacement(kind); }}
+          onClearZones={() => { void clearAllZones(); }}
           onRemoveChunkEntry={(id, isProjectAsset) => { void removeChunkLibraryEntry(id, isProjectAsset); }}
+          onRemoveVillageNpcEntry={(id, isProjectAsset) => { void removeVillageNpcEntry(id, isProjectAsset); }}
           onClearPlacementsOfType={(type) => { void clearPlacementsOfType(type); }}
           onUploadChunk={(type) => {
             if (type === 'floor') floorFileInputRef.current?.click();
             else if (type === 'wall') wallFileInputRef.current?.click();
             else if (type === 'door') doorFileInputRef.current?.click();
             else if (type === 'building') buildingFileInputRef.current?.click();
+            else if (type === 'npc') npcFileInputRef.current?.click();
             else propFileInputRef.current?.click();
           }}
           baseFloor={{

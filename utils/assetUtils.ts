@@ -1,10 +1,13 @@
 import { AssetItem, Scene, WorldMap, Character, DungeonProject, DungeonChunkType } from '../types';
 
-/** Infer the 3D dungeon asset role from a filename (floor, wall, door, building, prop). */
+/** Infer the 3D dungeon asset role from a filename (floor, wall, door, building, prop, npc). */
 export function inferDungeonAssetType(fileName: string): DungeonChunkType {
   const low = fileName.toLowerCase();
   if (/(wall|wand|mauer)/.test(low)) return 'wall';
   if (/(door|tuer|tür|gate|portal|\btor\b)/.test(low)) return 'door';
+  if (/(npc|villager|dorfbewohner|bewohner|guard|wache|merchant|haendler|händler|blacksmith|schmied|innkeeper|wirt|farmer|bauer|peasant|townsfolk|citizen|bürger|buerger|bartender|baker|bäcker|baecker|priest|priester|bard|barde)/.test(low)) {
+    return 'npc';
+  }
   if (/(house|haus|cottage|hut|hütte|huette|building|gebäude|gebaeude|tower|turm|tavern|taverne|inn|gasthaus|castle|burg|shop|laden|temple|tempel|barn|scheune|mill|mühle|muehle|church|kirche|fort|ruin|ruine|shack|cabin|villa|palace|palast)/.test(low)) {
     return 'building';
   }
@@ -55,8 +58,10 @@ export function getEffectiveAssignment(
       d.baseWall?.assetId === fileUrl ||
       d.baseDoor?.assetId === fileUrl ||
       (d.chunkLibrary || []).some(c => c.assetId === fileUrl || c.id === id) ||
+      (d.npcLibrary || []).some(n => n.assetId === fileUrl || n.id === id) ||
       (d.placedChunks || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`) ||
-      (d.placedProps || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`)
+      (d.placedProps || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}`) ||
+      (d.placedNpcs || []).some(p => p.libraryId === id || p.libraryId === fileUrl || p.libraryId === `asset_${id}` || p.libraryId === `npc_asset_${id}`)
     );
     if (matchedDungeon) {
       return {

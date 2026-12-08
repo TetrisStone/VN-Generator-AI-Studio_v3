@@ -461,10 +461,24 @@ export interface DungeonSection {
 
 export type DungeonStructuralChunkType = 'floor' | 'wall' | 'door';
 export type DungeonPropKind = 'building' | 'prop';
-export type DungeonChunkType = DungeonStructuralChunkType | DungeonPropKind;
+export type DungeonChunkType = DungeonStructuralChunkType | DungeonPropKind | 'npc';
 export type DungeonNpcKind = 'npc' | 'enemy';
 
-/** One uploaded chunk/prop GLB file, reusable for arbitrarily many placements */
+export type DungeonZoneKind = 'portal' | 'event';
+export type DungeonZoneTriggerMode = 'walk_in' | 'interact' | 'both';
+export type DungeonNpcSceneTriggerMode = 'none' | 'fixed' | 'auto_character';
+export type DungeonNpcDialogueMode = 'none' | 'bark' | 'ai_chat';
+
+/** Return position saved when a VN story scene is launched from 3D Dungeon/Village play mode */
+export interface DungeonReturnPoint {
+  dungeonId: string;
+  sectionId: string;
+  col: number;
+  row: number;
+  facingAngle: number;
+}
+
+/** One uploaded chunk/prop/NPC GLB file, reusable for arbitrarily many placements */
 export interface DungeonChunkLibraryEntry {
   id: string;
   type: DungeonChunkType;
@@ -483,7 +497,7 @@ export interface DungeonChunkPlacement {
   cellZ: number;
   rotationY: number; // degrees, multiple of 90
   sectionId?: string; // undefined = root section
-  portalId?: string; // paired door instance (section transition)
+  portalId?: string; // paired door or portal-zone instance (section transition)
   pairColorIndex?: number;
 }
 
@@ -508,8 +522,48 @@ export interface DungeonPropPlacement {
   blocksMovement?: boolean;
   /** Optional scene opened when pressing E near this building/prop in Play Mode */
   sceneId?: string;
+  /** Optional 1..N in-world inspection lines shown when no active story scene triggers */
+  inspectLines?: string[];
   /** Optional custom label shown in Play Mode interaction HUD */
   label?: string;
+}
+
+/** One freely placed invisible collider volume for section portals or location-based story events */
+export interface DungeonZone {
+  id: string;
+  kind: DungeonZoneKind;
+  sectionId?: string;
+  label?: string;
+  /** World X coordinate on the floor plane (meters) */
+  worldX: number;
+  /** World Z coordinate on the floor plane (meters) */
+  worldZ: number;
+  /** Vertical offset above floor surface (meters, default 0) */
+  offsetY?: number;
+  /** Rotation around Y axis in degrees (0..360); arrow indicates exit/spawn direction for portals */
+  rotationY: number;
+  /** Box width along local X axis (meters) */
+  width: number;
+  /** Box depth along local Z axis (meters) */
+  depth: number;
+  /** Box height along Y axis (meters) */
+  height: number;
+  /** Trigger behavior: walk_in (auto on enter), interact (click/E like doors), or both */
+  triggerMode: DungeonZoneTriggerMode;
+  /** For kind === 'portal': paired portal zone or 3D door chunk id (within the same project) */
+  portalId?: string;
+  /** Shared pair highlight color index across paired doors & portal zones */
+  pairColorIndex?: number;
+  /** For kind === 'event': optional VN story scene launched when playable */
+  sceneId?: string;
+  /** For kind === 'event': optional 1..N in-world bark lines shown when no active story scene triggers */
+  barkLines?: string[];
+  /** Optional speaker name for event zone barks */
+  barkSpeakerName?: string;
+  /** Optional project character id for portrait display during event zone barks */
+  barkCharacterId?: string;
+  /** For bark-only event zones: trigger only once per village/dungeon visit (default true) */
+  eventOncePerVisit?: boolean;
 }
 
 /** One uploaded character GLB (neutral NPC or enemy), re-placable */
@@ -540,6 +594,18 @@ export interface DungeonNpcPlacement {
   enemyTemplateId?: string;
   /** Phase 3: scene id opened when interacting with a neutral figure */
   sceneId?: string;
+  /** How VN story scenes trigger on interaction ('none' | 'fixed' | 'auto_character') */
+  sceneTriggerMode?: DungeonNpcSceneTriggerMode;
+  /** Fallback in-world RPG dialogue when no playable VN story scene is active */
+  dialogueMode?: DungeonNpcDialogueMode;
+  /** 1..N fixed in-world RPG dialogue lines (bark mode) */
+  barkLines?: string[];
+  /** Custom profile fields for standalone village NPCs (not in the Characters menu) */
+  npcName?: string;
+  npcRole?: string;
+  npcDescription?: string;
+  npcAiInstructions?: string;
+  npcPortraitSrc?: string | null;
   /** Battle: enemies sharing a groupId fight together */
   groupId?: string;
 }
@@ -579,6 +645,7 @@ export interface DungeonProject {
   chunkLibrary: DungeonChunkLibraryEntry[];
   placedChunks: DungeonChunkPlacement[];
   placedProps?: DungeonPropPlacement[];
+  placedZones?: DungeonZone[];
   npcLibrary: DungeonNpcLibraryEntry[];
   placedNpcs: DungeonNpcPlacement[];
   /** Fixed / mandatory character IDs for this dungeon */

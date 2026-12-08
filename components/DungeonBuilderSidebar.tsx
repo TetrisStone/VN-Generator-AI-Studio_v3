@@ -11,13 +11,16 @@ import {
   PanelLeftOpen,
   Plus,
   RotateCcw,
+  Scan,
   Skull,
   Sparkles,
   Square,
   Trash2,
+  UserRound,
   Users,
+  Zap,
 } from 'lucide-react';
-import type { Character, DungeonChunkType, EnemyTemplate } from '../types';
+import type { Character, DungeonChunkType, DungeonZoneKind, EnemyTemplate } from '../types';
 
 export interface SidebarChunkItem {
   id: string;
@@ -35,7 +38,7 @@ export interface DungeonBuilderSidebarProps {
 
   // Placement state
   placementMode: {
-    type: 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'npc' | 'enemy';
+    type: 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'npc' | 'enemy' | 'zone';
     libId: string;
     rotationY: number;
   } | null;
@@ -47,13 +50,21 @@ export interface DungeonBuilderSidebarProps {
   doorLibrary: SidebarChunkItem[];
   buildingLibrary: SidebarChunkItem[];
   propLibrary: SidebarChunkItem[];
+  villageNpcLibrary: SidebarChunkItem[];
   floorPlacedCount: number;
   wallPlacedCount: number;
   doorPlacedCount: number;
   buildingPlacedCount: number;
   propPlacedCount: number;
+  villageNpcPlacedCount: number;
+  portalZonePlacedCount: number;
+  eventZonePlacedCount: number;
   onStartChunkPlacement: (type: DungeonChunkType, entry: SidebarChunkItem) => void;
+  onStartVillageNpcPlacement: (entry: SidebarChunkItem) => void;
+  onStartZonePlacement: (kind: DungeonZoneKind) => void;
+  onClearZones: () => void;
   onRemoveChunkEntry: (id: string, isProjectAsset: boolean) => void;
+  onRemoveVillageNpcEntry: (id: string, isProjectAsset: boolean) => void;
   onClearPlacementsOfType: (type: DungeonChunkType) => void;
   onUploadChunk: (type: DungeonChunkType) => void;
 
@@ -131,7 +142,7 @@ export interface DungeonBuilderSidebarProps {
   onResetToCenter: () => void;
 }
 
-type SectionKey = 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'characters' | 'bestiary' | 'testParty';
+type SectionKey = 'floor' | 'wall' | 'door' | 'zones' | 'building' | 'prop' | 'villageNpcs' | 'characters' | 'bestiary' | 'testParty';
 
 const stripExt = (name: string) => name.replace(/\.(glb|gltf)$/i, '');
 
@@ -145,13 +156,21 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
   doorLibrary,
   buildingLibrary,
   propLibrary,
+  villageNpcLibrary,
   floorPlacedCount,
   wallPlacedCount,
   doorPlacedCount,
   buildingPlacedCount,
   propPlacedCount,
+  villageNpcPlacedCount,
+  portalZonePlacedCount,
+  eventZonePlacedCount,
   onStartChunkPlacement,
+  onStartVillageNpcPlacement,
+  onStartZonePlacement,
+  onClearZones,
   onRemoveChunkEntry,
+  onRemoveVillageNpcEntry,
   onClearPlacementsOfType,
   onUploadChunk,
   baseFloor,
@@ -178,8 +197,10 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
     floor: true,
     wall: false,
     door: false,
+    zones: false,
     building: false,
     prop: false,
+    villageNpcs: false,
     characters: false,
     bestiary: false,
     testParty: false,
@@ -210,7 +231,7 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
   }
 
   const renderChunkSection = (
-    key: DungeonChunkType,
+    key: Exclude<DungeonChunkType, 'npc'>,
     title: string,
     icon: React.ReactNode,
     accent: { activeRow: string; badge: string; uploadBtn: string; slider: string },
@@ -508,6 +529,89 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
           ) : null
         )}
 
+        {/* 3b. UNSICHTBARE ZONEN (PORTAL-COLLIDER & EREIGNIS-TRIGGER) */}
+        <div>
+          <button
+            type="button"
+            onClick={() => toggle('zones')}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs font-semibold text-gray-200 hover:bg-gray-900/70 transition-colors"
+          >
+            {open.zones ? <ChevronDown size={13} className="text-gray-500 shrink-0" /> : <ChevronRight size={13} className="text-gray-500 shrink-0" />}
+            <Scan size={13} className="text-fuchsia-400 shrink-0" />
+            <span className="truncate">Zonen (Portale &amp; Events)</span>
+            <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-fuchsia-950 text-fuchsia-300 border border-fuchsia-800/70 ml-auto">
+              {portalZonePlacedCount + eventZonePlacedCount}
+            </span>
+          </button>
+
+          {open.zones && (
+            <div className="px-2.5 pb-2.5 space-y-1.5">
+              {(() => {
+                const portalActive = placementMode?.type === 'zone' && placementMode.libId === 'zone_portal';
+                const eventActive = placementMode?.type === 'zone' && placementMode.libId === 'zone_event';
+                return (
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => (portalActive ? onCancelPlacement() : onStartZonePlacement('portal'))}
+                      className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-2 text-left transition-colors ${
+                        portalActive
+                          ? 'bg-fuchsia-600 border-fuchsia-400 text-white'
+                          : 'bg-fuchsia-950/35 border-fuchsia-800/60 text-fuchsia-100 hover:bg-fuchsia-950/70 hover:border-fuchsia-600/70'
+                      }`}
+                      title="Unsichtbare Portal-Zone platzieren (wie eine Tür, frei skalierbar & mit Türen/Zonen verbindbar)"
+                    >
+                      {portalActive ? <Move size={12} className="shrink-0" /> : <DoorClosed size={12} className="text-fuchsia-300 shrink-0" />}
+                      <span className="truncate flex-1">Portal-Zone (unsichtbare Tür)</span>
+                      {portalActive ? (
+                        <span className="text-[10px] font-mono shrink-0">{placementMode.rotationY}°</span>
+                      ) : (
+                        <span className="text-[10px] font-mono text-fuchsia-300/80 shrink-0">{portalZonePlacedCount}</span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => (eventActive ? onCancelPlacement() : onStartZonePlacement('event'))}
+                      className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-2 text-left transition-colors ${
+                        eventActive
+                          ? 'bg-amber-600 border-amber-400 text-white'
+                          : 'bg-amber-950/35 border-amber-800/60 text-amber-100 hover:bg-amber-950/70 hover:border-amber-600/70'
+                      }`}
+                      title="Unsichtbare Ereignis-Zone platzieren (löst Story-Szene oder Bark beim Betreten aus)"
+                    >
+                      {eventActive ? <Move size={12} className="shrink-0" /> : <Zap size={12} className="text-amber-300 shrink-0" />}
+                      <span className="truncate flex-1">Ereignis-Zone (Story / Trigger)</span>
+                      {eventActive ? (
+                        <span className="text-[10px] font-mono shrink-0">{placementMode.rotationY}°</span>
+                      ) : (
+                        <span className="text-[10px] font-mono text-amber-300/80 shrink-0">{eventZonePlacedCount}</span>
+                      )}
+                    </button>
+                  </div>
+                );
+              })()}
+
+              {(portalZonePlacedCount + eventZonePlacedCount) > 0 && (
+                <div className="flex items-center justify-between text-[10px] text-gray-500 pt-0.5 px-1">
+                  <span>{portalZonePlacedCount + eventZonePlacedCount} platziert</span>
+                  <button
+                    type="button"
+                    onClick={onClearZones}
+                    className="hover:text-rose-300 underline transition-colors"
+                  >
+                    Alle entfernen
+                  </button>
+                </div>
+              )}
+
+              <p className="text-[10px] text-gray-500 px-1 pt-0.5 leading-snug">
+                Im Spiel unsichtbar. Klick im Bau-Modus für Breite/Tiefe/Höhe &amp; Auslöser. Portal-Zonen über „Türen verbinden“ mit Zonen oder 3D-Türen koppeln.
+              </p>
+            </div>
+          )}
+        </div>
+
         {/* 4. GEBÄUDE (BUILDINGS) — frei auf Boden-Kacheln platzierbar */}
         {renderChunkSection(
           'building',
@@ -541,6 +645,93 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
           null,
           'Truhen, Deko & Objekte frei auf Boden-Kacheln setzen (Shift = Raster). Klick im Raum für Größe, Drehung, Kollision & Szene.'
         )}
+
+        {/* 5b. DORF-NPCS (eigenständige 3D-NPC-GLBs ohne Charakter-Menü-Eintrag) */}
+        <div>
+          <div className="flex items-center justify-between px-3 py-2 hover:bg-gray-900/70 transition-colors">
+            <button
+              type="button"
+              onClick={() => toggle('villageNpcs')}
+              className="flex-1 flex items-center gap-2 text-left text-xs font-semibold text-gray-200 min-w-0"
+            >
+              {open.villageNpcs ? <ChevronDown size={13} className="text-gray-500 shrink-0" /> : <ChevronRight size={13} className="text-gray-500 shrink-0" />}
+              <UserRound size={13} className="text-indigo-400 shrink-0" />
+              <span className="truncate">Dorf-NPCs</span>
+              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-800/70">
+                {villageNpcLibrary.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onUploadChunk('npc')}
+              className="ml-1.5 px-2 py-0.5 rounded-md text-[10px] font-semibold flex items-center gap-0.5 transition-colors shrink-0 bg-indigo-900/70 hover:bg-indigo-600 text-indigo-200 hover:text-white border border-indigo-700/60"
+              title="Neues Dorf-NPC 3D-GLB hochladen (projektweit unter Assets gespeichert)"
+            >
+              <Plus size={11} />
+              <span>GLB</span>
+            </button>
+          </div>
+
+          {open.villageNpcs && (
+            <div className="px-2.5 pb-2.5 space-y-1.5">
+              {villageNpcLibrary.length === 0 ? (
+                <div className="text-[11px] text-gray-500 bg-gray-900/60 border border-dashed border-gray-800 rounded-lg px-2.5 py-2 leading-snug">
+                  Noch kein Dorf-NPC-Modell. Lade hier über <b>+ GLB</b> oder unter <b>Assets → 3D-Dungeon → Dorf-NPCs</b> Figuren hoch.
+                </div>
+              ) : (
+                <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                  {villageNpcLibrary.map(entry => {
+                    const isActive = placementMode?.type === 'npc' && placementMode.libId === entry.id;
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`flex items-center rounded-lg border text-xs transition-colors ${
+                          isActive
+                            ? 'bg-indigo-600 border-indigo-400 text-white'
+                            : 'bg-gray-900/80 border-gray-800 text-gray-300 hover:bg-gray-800/90 hover:border-gray-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => (isActive ? onCancelPlacement() : onStartVillageNpcPlacement(entry))}
+                          className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-1.5 text-left font-medium"
+                          title={isActive ? 'Platzierungsmodus beenden' : `${stripExt(entry.fileName)} als Dorf-NPC platzieren`}
+                        >
+                          {isActive && <Move size={11} className="shrink-0" />}
+                          <span className="truncate">{stripExt(entry.fileName)}</span>
+                          {isActive && (
+                            <span className="text-[10px] font-mono opacity-90 ml-auto shrink-0">{placementMode.rotationY}°</span>
+                          )}
+                          {!isActive && entry.isProjectAsset && (
+                            <span className="text-[9px] text-gray-500 ml-auto shrink-0">Asset</span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveVillageNpcEntry(entry.id, entry.isProjectAsset)}
+                          className={`px-1.5 py-1.5 transition-colors shrink-0 ${
+                            isActive ? 'text-white/80 hover:text-white' : 'text-gray-500 hover:text-rose-400'
+                          }`}
+                          title={entry.isProjectAsset ? 'Projektweites NPC-Asset entfernen' : 'Aus NPC-Bibliothek entfernen'}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {villageNpcPlacedCount > 0 && (
+                <div className="text-[10px] text-gray-500 px-1">
+                  {villageNpcPlacedCount} Dorf-NPC{villageNpcPlacedCount === 1 ? '' : 's'} platziert
+                </div>
+              )}
+              <p className="text-[10px] text-gray-500 px-1 pt-0.5 leading-snug">
+                Klick auf einen platzierten NPC für Name, Rolle, Bark-Text, freies KI-Gespräch oder Story-Szene.
+              </p>
+            </div>
+          )}
+        </div>
 
         {/* 6. CHARAKTERE (NPCs aus Projekt mit 3D-GLB zum Platzieren) */}
         <div>
