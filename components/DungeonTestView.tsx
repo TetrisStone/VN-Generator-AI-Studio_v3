@@ -32,7 +32,15 @@ import { VillageDialogueOverlay, type VillageDialogueSession } from './VillageDi
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
-import { buildBlockedEdges, canStepBetween, computePropBlockedTiles, findDungeonPath, type PropFootprintObstacle } from '../utils/dungeonPathfinding';
+import {
+  buildBlockedEdges,
+  canStepBetween,
+  collectFigureBlockedTiles,
+  computePropBlockedTiles,
+  findApproachPathToTile,
+  findDungeonPath,
+  type PropFootprintObstacle,
+} from '../utils/dungeonPathfinding';
 import { inferDungeonAssetType } from '../utils/assetUtils';
 import {
   checkWalkInZones,
@@ -1619,6 +1627,24 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     }
     return computePropBlockedTiles(obstacles, walkableKeysRef.current, BLENDER_TILE_SIZE);
   }, []);
+
+  // Compute all sub-tiles occupied by stationary non-hostile figures (village NPCs & story characters)
+  const getFigureBlockedTiles = useCallback((section?: string): Set<string> => {
+    const sec = section ?? activeSectionRef.current;
+    return collectFigureBlockedTiles(placedNpcsRef.current, sec);
+  }, []);
+
+  // Combined solid obstacle tiles (buildings, solid props, village NPCs, story characters)
+  const getSolidBlockedTiles = useCallback((section?: string): Set<string> => {
+    const combined = getPropBlockedTiles(section);
+    for (const k of getFigureBlockedTiles(section)) {
+      combined.add(k);
+    }
+    return combined;
+  }, [getPropBlockedTiles, getFigureBlockedTiles]);
+
+  const getSolidBlockedTilesRef = useRef(getSolidBlockedTiles);
+  getSolidBlockedTilesRef.current = getSolidBlockedTiles;
 
   // Phase 2: debounced write-back of the whole dungeon bundle to the bound
   // project (fires after init restore, on every persisted edit)
@@ -3378,14 +3404,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     refreshBlockedEdges();
     const walkable = walkableKeysRef.current;
     const sec = activeSectionRef.current;
-    const occupied = getPropBlockedTiles(sec);
-    for (const npc of placedNpcsRef.current) {
-      if ((npc.sectionId ?? 'root') !== sec) continue;
-      // Avoid walking straight through stationary neutral NPCs (enemies trigger combat on sight/contact)
-      if (npc.kind === 'npc') {
-        occupied.add(`${npc.col},${npc.row}`);
-      }
-    }
+    const occupied = getSolidBlockedTiles(sec);
     return findDungeonPath(start, end, walkable, blockedEdgesRef.current, {
       occupied,
       initialDir: initialDir ?? null,
@@ -3402,8 +3421,67 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     const inFlightStep = isInFlight ? moveQueueRef.current[0] : null;
 
     const targetKey = `${targetCol},${targetRow}`;
-    if (!walkableKeysRef.current.has(targetKey) || getPropBlockedTiles().has(targetKey)) {
+    const propBlocked = getPropBlockedTiles();
+    if (!walkableKeysRef.current.has(targetKey) || propBlocked.has(targetKey)) {
       playTactileSfx('hover');
+      return;
+    }
+
+    // Clicking directly on a village NPC or story character walks to the nearest free adjacent tile
+    // (or faces them in place if already standing right next to them) instead of clipping into them.
+    const figureBlocked = getFigureBlockedTiles();
+    if (figureBlocked.has(targetKey)) {
+      refreshBlockedEdges();
+      const solidBlocked = new Set<string>(propBlocked);
+      for (const k of figureBlocked) solidBlocked.add(k);
+      const origin = inFlightStep ?? current;
+      const initialDir = inFlightStep
+        ? { dx: inFlightStep.col - current.col, dz: inFlightStep.row - current.row }
+        : null;
+      const approach = findApproachPathToTile(
+        origin,
+        { col: targetCol, row: targetRow },
+        walkableKeysRef.current,
+        blockedEdgesRef.current,
+        solidBlocked,
+        { initialDir }
+      );
+      if (!approach) {
+        playTactileSfx('hover');
+        return;
+      }
+      if (approach.alreadyAdjacent) {
+        if (inFlightStep) {
+          moveQueueRef.current = [inFlightStep];
+        } else {
+          const { angle, dir } = getCardinalAngle(current, { col: targetCol, row: targetRow });
+          targetFacingAngleRef.current = angle;
+          currentFacingAngleRef.current = angle;
+          if (characterRootRef.current) {
+            characterRootRef.current.rotation.y = angle;
+          }
+          setFacingDir(dir);
+        }
+        return;
+      }
+      if (inFlightStep) {
+        moveQueueRef.current = [inFlightStep, ...approach.path];
+        return;
+      }
+      const waypoints = approach.path;
+      moveQueueRef.current = waypoints;
+      const firstStep = waypoints[0];
+      const { angle, dir } = getCardinalAngle(current, firstStep);
+      targetFacingAngleRef.current = angle;
+      currentFacingAngleRef.current = angle;
+      if (characterRootRef.current) {
+        characterRootRef.current.rotation.y = angle;
+      }
+      setFacingDir(dir);
+      setAnimState('RUN');
+      updateMovementAnimation(true);
+      targetWorldPosRef.current = getTileWorldPos(firstStep.col, firstStep.row);
+      partyRef.current?.onLeaderDepart(current, firstStep);
       return;
     }
 
@@ -3451,7 +3529,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     targetWorldPosRef.current = getTileWorldPos(firstStep.col, firstStep.row);
     // Start all party followers in the exact same frame as the leader
     partyRef.current?.onLeaderDepart(current, firstStep);
-  }, [playTactileSfx, updateMovementAnimation, getTileWorldPos]);
+  }, [playTactileSfx, updateMovementAnimation, getTileWorldPos, getPropBlockedTiles, getFigureBlockedTiles]);
 
   // -----------------------------------------------------------------------
   // Dungeon sections: click-to-walk on a door then section change on arrival
@@ -3510,10 +3588,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       doorArrivalRef.current(zone.id);
       return true;
     }
-    const propBlocked = getPropBlockedTiles();
+    const solidBlocked = getSolidBlockedTiles();
     const effectiveWalkable = new Set<string>();
     for (const k of walkableKeysRef.current) {
-      if (!propBlocked.has(k)) effectiveWalkable.add(k);
+      if (!solidBlocked.has(k)) effectiveWalkable.add(k);
     }
     const tile = getZoneApproachTile(zone, effectiveWalkable.size > 0 ? effectiveWalkable : walkableKeysRef.current, cur, BLENDER_TILE_SIZE);
     if (!tile) return false;
@@ -3532,7 +3610,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     pendingPortalTileRef.current = { col: tile.col, row: tile.row, doorId: zone.id };
     playTactileSfx('click');
     return true;
-  }, [playTactileSfx, getPropBlockedTiles]);
+  }, [playTactileSfx, getSolidBlockedTiles]);
   useEffect(() => {
     beginZoneWalkRef.current = beginZoneWalk;
   }, [beginZoneWalk]);
@@ -5211,10 +5289,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         }
       } else if (endpoint?.kind === 'zone') {
         // Section entered through an invisible portal zone: spawn just outside along its exit arrow
-        const propBlocked = getPropBlockedTiles(sectionId);
+        const solidBlocked = getSolidBlockedTiles(sectionId);
         const effectiveWalkable = new Set<string>();
         for (const k of walkableKeysRef.current) {
-          if (!propBlocked.has(k)) effectiveWalkable.add(k);
+          if (!solidBlocked.has(k)) effectiveWalkable.add(k);
         }
         const spawn = getZoneExitSpawn(
           endpoint.zone,
@@ -6380,8 +6458,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     if (playModeRef.current) {
       const surfaceY = () => getTileWorldPosRef.current(0, 0).y;
       const isWalkable = (c: number, r: number) => walkableKeysRef.current.has(`${c},${r}`);
-      const canStep = (a: { col: number; row: number }, b: { col: number; row: number }) =>
-        canStepBetween(a, b, walkableKeysRef.current, blockedEdgesRef.current);
+      const isPartyWalkable = (c: number, r: number) => {
+        const k = `${c},${r}`;
+        return walkableKeysRef.current.has(k) && !getSolidBlockedTilesRef.current().has(k);
+      };
+      const canPartyStep = (a: { col: number; row: number }, b: { col: number; row: number }) => {
+        if (getSolidBlockedTilesRef.current().has(`${b.col},${b.row}`)) return false;
+        return canStepBetween(a, b, walkableKeysRef.current, blockedEdgesRef.current);
+      };
       const baseChar = dungeonProjectRef.current?.baseCharacter ?? baseDataCharRef.current;
       const explicitPartyIds = partyCharacterIdsRef.current;
       const prebuiltRoster = explicitPartyIds && explicitPartyIds.length > 0
@@ -6391,12 +6475,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         scene,
         charactersRef.current,
         (c, r) => getTileWorldPosRef.current(c, r),
-        isWalkable,
+        isPartyWalkable,
         surfaceY,
         {
           leaderCharacterId: baseChar?.characterId,
           leaderFileName: baseChar?.fileName,
-          canStep,
+          canStep: canPartyStep,
           prebuiltRoster,
           hidePlaceholdersWhileLoading: true,
         }
@@ -6817,10 +6901,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           sceneRef.current,
           charactersRef.current,
           (c, r) => getTileWorldPosRef.current(c, r),
-          (c, r) => walkableKeysRef.current.has(`${c},${r}`),
+          (c, r) => {
+            const k = `${c},${r}`;
+            return walkableKeysRef.current.has(k) && !getSolidBlockedTilesRef.current().has(k);
+          },
           () => getTileWorldPosRef.current(0, 0).y,
           {
-            canStep: (a, b) => canStepBetween(a, b, walkableKeysRef.current, blockedEdgesRef.current),
+            canStep: (a, b) => {
+              if (getSolidBlockedTilesRef.current().has(`${b.col},${b.row}`)) return false;
+              return canStepBetween(a, b, walkableKeysRef.current, blockedEdgesRef.current);
+            },
             prebuiltRoster,
             hidePlaceholdersWhileLoading: true,
           }

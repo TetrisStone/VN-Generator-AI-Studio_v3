@@ -306,3 +306,93 @@ export function computePropBlockedTiles(
 
   return blocked;
 }
+
+export interface BlockingFigurePlacement {
+  kind: 'npc' | 'character' | 'enemy';
+  col: number;
+  row: number;
+  sectionId?: string;
+}
+
+/**
+ * Returns the set of sub-tile keys ("col,row") occupied by non-hostile stationary figures
+ * (village NPCs and placed story characters) in the given section.
+ * Enemies are intentionally excluded here because they engage combat on sight/contact.
+ */
+export function collectFigureBlockedTiles(
+  figures: ReadonlyArray<BlockingFigurePlacement>,
+  section: string
+): Set<string> {
+  const blocked = new Set<string>();
+  for (const fig of figures) {
+    if ((fig.sectionId ?? 'root') !== section) continue;
+    if (fig.kind === 'npc' || fig.kind === 'character') {
+      blocked.add(tileKey(fig.col, fig.row));
+    }
+  }
+  return blocked;
+}
+
+export interface ApproachPathResult {
+  alreadyAdjacent: boolean;
+  approachTile: TileCoord;
+  path: TileCoord[];
+}
+
+/**
+ * Finds the shortest collision-safe path from `start` to an unobstructed orthogonal neighbor
+ * of an occupied `target` tile (e.g. clicking directly on a village NPC or story character).
+ * Ensures there is no wall/door edge between the chosen neighbor and `target`.
+ */
+export function findApproachPathToTile(
+  start: TileCoord,
+  target: TileCoord,
+  walkable: ReadonlySet<string>,
+  blockedEdges: ReadonlySet<string> = new Set(),
+  blockedTiles: ReadonlySet<string> = new Set(),
+  options?: { initialDir?: { dx: number; dz: number } | null }
+): ApproachPathResult | null {
+  const startKey = tileKey(start.col, start.row);
+
+  // Already standing directly beside the target on the same side of any wall/door
+  if (
+    Math.abs(start.col - target.col) + Math.abs(start.row - target.row) === 1 &&
+    !blockedEdges.has(edgeKey(start, target)) &&
+    walkable.has(startKey)
+  ) {
+    return { alreadyAdjacent: true, approachTile: { ...start }, path: [] };
+  }
+
+  let best: ApproachPathResult | null = null;
+  let bestDistSq = Infinity;
+
+  for (const d of CARDINAL_DIRS) {
+    const nb: TileCoord = { col: target.col + d.dx, row: target.row + d.dz };
+    const nk = tileKey(nb.col, nb.row);
+    if (!walkable.has(nk)) continue;
+    if (blockedTiles.has(nk)) continue;
+    if (blockedEdges.has(edgeKey(nb, target))) continue;
+
+    if (nb.col === start.col && nb.row === start.row) {
+      return { alreadyAdjacent: true, approachTile: nb, path: [] };
+    }
+
+    const path = findDungeonPath(start, nb, walkable, blockedEdges, {
+      occupied: blockedTiles,
+      initialDir: options?.initialDir ?? null,
+    });
+    if (path.length === 0) continue;
+
+    const distSq = (nb.col - start.col) ** 2 + (nb.row - start.row) ** 2;
+    if (
+      !best ||
+      path.length < best.path.length ||
+      (path.length === best.path.length && distSq < bestDistSq)
+    ) {
+      best = { alreadyAdjacent: false, approachTile: nb, path };
+      bestDistSq = distSq;
+    }
+  }
+
+  return best;
+}
