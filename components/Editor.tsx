@@ -17,6 +17,14 @@ import { getMaxInitialStageNpcSlots, hasPortraitImage } from '../utils/vnStage';
 import { generateAutoScene, generateLoreTeaser } from '../services/geminiService';
 import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
+import { AudioPreviewButton } from './ui/AudioPreviewButton';
+import {
+  getVideoAssetRating,
+  isAudioAsset,
+  isVideoAsset,
+  resolveAudioTrackName,
+  resolveVideoAssetName,
+} from '../utils/assetUtils';
 import { AssetManager } from './AssetManager';
 import { AssetSelectorModal } from './AssetSelectorModal';
 import { SceneJsonImportModal } from './SceneJsonImportModal';
@@ -29,6 +37,7 @@ import { useAssetUrl } from './ui/useAssetUrl';
 import { getItem } from '../utils/db';
 import { mergeStoredSections } from '../utils/dungeonAtmosphere';
 import { CharacterModel3dAnimations } from './battle/CharacterModel3dAnimations';
+import { BattleVideoEditorSection } from './battle/BattleVideoEditorSection';
 import { Rigby2dEditorSection } from './Rigby2dEditorSection';
 
 // Keys of the raw 3D dungeon sandbox (DungeonTestView) in the keyval store
@@ -381,15 +390,21 @@ interface VideoFieldProps {
   label: string;
   value: string | null;
   onChange: (val: string | null) => void;
+  assets?: AssetItem[];
+  onAddAsset?: (asset: AssetItem) => void;
 }
 
-const VideoField: React.FC<VideoFieldProps> = ({ label, value, onChange }) => {
+const VideoField: React.FC<VideoFieldProps> = ({ label, value, onChange, assets = [], onAddAsset }) => {
     const inputRef = useRef<HTMLInputElement>(null);
+    const [showLibraryModal, setShowLibraryModal] = useState(false);
+
+    const videoCount = assets.filter(a => isVideoAsset(a)).length;
+    const videoTitle = resolveVideoAssetName(value, assets);
+    const videoRating = getVideoAssetRating(value, assets);
 
     const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (file) {
-            // Limit video size roughly to prevent crashes (optional, purely UX)
             if (file.size > 50 * 1024 * 1024) {
                 alert("Video file is too large (Max ~50MB recommended for browser storage)");
                 return;
@@ -397,6 +412,19 @@ const VideoField: React.FC<VideoFieldProps> = ({ label, value, onChange }) => {
             try {
                 const newId = crypto.randomUUID();
                 await saveAsset(newId, file, { kind: 'video', mime: file.type || 'video/mp4' });
+                const cleanName = file.name.replace(/\.[^/.]+$/, '') || 'Video';
+                if (onAddAsset) {
+                    onAddAsset({
+                        id: newId,
+                        name: cleanName,
+                        category: 'video',
+                        fileUrl: newId,
+                        assetType: 'video',
+                        fileSize: file.size,
+                        videoMeta: { rating: 'normal' },
+                        createdAt: Date.now(),
+                    });
+                }
                 onChange(newId);
             } catch (err) {
                 console.error('Failed to save video asset', err);
@@ -414,32 +442,88 @@ const VideoField: React.FC<VideoFieldProps> = ({ label, value, onChange }) => {
                 type="file" 
                 onChange={handleFile} 
                 className="hidden" 
-                accept="video/*"
+                accept="video/*,.mp4,.webm,.mov,.m4v"
             />
             
             {value ? (
-                <div className="relative group w-full h-24 bg-gray-900 rounded border border-gray-700 flex items-center justify-center overflow-hidden">
-                    <AsyncVideo src={value} className="w-full h-full object-cover opacity-50" />
-                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                        <Video size={24} className="text-white opacity-80"/>
+                <div className="relative group w-full h-24 bg-gray-900 rounded-lg border border-gray-700 overflow-hidden flex flex-col justify-between">
+                    <AsyncVideo src={value} muted preload="metadata" className="absolute inset-0 w-full h-full object-cover opacity-50" />
+                    <div className="relative z-10 p-1.5 flex items-center justify-between gap-1 bg-gradient-to-b from-black/80 to-transparent">
+                        <span className="text-[11px] font-semibold text-white truncate" title={videoTitle}>
+                            {videoTitle}
+                        </span>
+                        {videoRating !== 'normal' && (
+                            <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 border ${
+                                videoRating === 'explicit'
+                                    ? 'bg-rose-950/90 text-rose-200 border-rose-500/70'
+                                    : 'bg-amber-950/90 text-amber-200 border-amber-500/70'
+                            }`}>
+                                {videoRating === 'explicit' ? 'Explicit' : 'RG 18'}
+                            </span>
+                        )}
                     </div>
-                    <div className="absolute inset-0 bg-black/70 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                         <button onClick={() => inputRef.current?.click()} className="p-2 bg-emerald-600 rounded text-white hover:bg-emerald-500 transition-colors shadow-lg" title="Change Video">
-                            <Upload size={16}/>
-                         </button>
-                         <button onClick={() => onChange(null)} className="p-2 bg-red-600 rounded text-white hover:bg-red-500 transition-colors shadow-lg" title="Remove Video">
-                            <Trash size={16}/>
-                         </button>
+                    <div className="relative z-10 p-1.5 flex items-center justify-end gap-1.5 bg-gradient-to-t from-black/80 to-transparent">
+                        <button
+                            type="button"
+                            onClick={() => setShowLibraryModal(true)}
+                            className="p-1.5 bg-rose-900/80 hover:bg-rose-600 rounded text-rose-100 transition-colors shadow"
+                            title="Aus Video-Assets wählen"
+                        >
+                            <FolderOpen size={13} />
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => inputRef.current?.click()}
+                            className="p-1.5 bg-emerald-700/80 hover:bg-emerald-600 rounded text-white transition-colors shadow"
+                            title="Neues Video hochladen (wird auch in Assets gespeichert)"
+                        >
+                            <Upload size={13} />
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => onChange(null)}
+                            className="p-1.5 bg-red-700/80 hover:bg-red-600 rounded text-white transition-colors shadow"
+                            title="Video entfernen"
+                        >
+                            <Trash size={13} />
+                        </button>
                     </div>
                 </div>
             ) : (
-                <button 
-                    onClick={() => inputRef.current?.click()}
-                    className="w-full h-24 bg-gray-800/50 hover:bg-gray-800 border border-dashed border-gray-600 hover:border-gray-500 rounded flex flex-col items-center justify-center text-gray-500 transition-all gap-2 group"
-                >
-                    <Video size={20} className="group-hover:text-gray-300 transition-colors"/>
-                    <span className="text-[10px] uppercase font-bold group-hover:text-gray-300 transition-colors">Select Video (Intro)</span>
-                </button>
+                <div className="w-full h-24 bg-gray-800/40 border border-dashed border-gray-600 rounded-lg p-2 flex flex-col items-center justify-center gap-2">
+                    <div className="flex items-center gap-1.5 text-gray-400">
+                        <Video size={16} />
+                        <span className="text-[10px] uppercase font-bold">Kein Video</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 w-full">
+                        <button
+                            type="button"
+                            onClick={() => setShowLibraryModal(true)}
+                            className="flex-1 py-1.5 px-2 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-700/50 rounded text-[11px] font-semibold text-rose-200 flex items-center justify-center gap-1 transition-colors"
+                        >
+                            <FolderOpen size={12} /> Assets {videoCount > 0 ? `(${videoCount})` : ''}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => inputRef.current?.click()}
+                            className="py-1.5 px-2.5 bg-gray-800 hover:bg-gray-700 border border-gray-600 rounded text-[11px] font-semibold text-gray-200 flex items-center justify-center gap-1 transition-colors"
+                        >
+                            <Upload size={12} /> Upload
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {showLibraryModal && (
+                <AssetSelectorModal
+                    assets={assets}
+                    categoryFilter="video"
+                    title={`${label} — Video aus Assets wählen`}
+                    onSelect={(asset) => {
+                        if (asset.fileUrl) onChange(asset.fileUrl);
+                    }}
+                    onClose={() => setShowLibraryModal(false)}
+                />
             )}
         </div>
     );
@@ -449,10 +533,16 @@ interface AudioFieldProps {
   label: string;
   value: string | null;
   onChange: (val: string | null) => void;
+  assets?: AssetItem[];
+  onAddAsset?: (asset: AssetItem) => void;
 }
 
-const AudioField: React.FC<AudioFieldProps> = ({ label, value, onChange }) => {
+const AudioField: React.FC<AudioFieldProps> = ({ label, value, onChange, assets = [], onAddAsset }) => {
     const inputRef = useRef<HTMLInputElement>(null);
+    const [showLibraryModal, setShowLibraryModal] = useState(false);
+
+    const audioAssetsCount = assets.filter(a => isAudioAsset(a)).length;
+    const trackName = resolveAudioTrackName(value, assets);
 
     const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
@@ -464,6 +554,18 @@ const AudioField: React.FC<AudioFieldProps> = ({ label, value, onChange }) => {
             try {
                 const newId = crypto.randomUUID();
                 await saveAsset(newId, file, { kind: 'audio', mime: file.type || 'audio/mpeg' });
+                const cleanName = file.name.replace(/\.[^/.]+$/, "") || 'Musik-Titel';
+                if (onAddAsset) {
+                    onAddAsset({
+                        id: newId,
+                        name: cleanName,
+                        category: 'audio',
+                        fileUrl: newId,
+                        assetType: 'audio',
+                        fileSize: file.size,
+                        createdAt: Date.now(),
+                    });
+                }
                 onChange(newId);
             } catch (err) {
                 console.error('Failed to save audio asset', err);
@@ -481,32 +583,79 @@ const AudioField: React.FC<AudioFieldProps> = ({ label, value, onChange }) => {
                 type="file" 
                 onChange={handleFile} 
                 className="hidden" 
-                accept="audio/*"
+                accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus"
             />
             
             {value ? (
-                <div className="relative group w-full h-12 bg-gray-900 rounded border border-gray-700 flex items-center justify-between px-3 overflow-hidden">
-                    <div className="flex items-center gap-2 overflow-hidden">
-                        <Music size={16} className="text-blue-400 flex-shrink-0" />
-                        <span className="text-xs text-gray-300 truncate">Audio Selected</span>
+                <div className="w-full min-h-[48px] bg-gray-900 rounded-lg border border-blue-800/60 flex items-center justify-between gap-2 px-2.5 py-1.5">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <AudioPreviewButton src={value} size="sm" />
+                        <Music size={14} className="text-blue-400 flex-shrink-0" />
+                        <span className="text-xs font-semibold text-blue-100 truncate" title={trackName}>
+                            {trackName}
+                        </span>
                     </div>
-                    <div className="absolute inset-0 bg-black/70 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2 px-2 border border-blue-500/50 rounded">
-                         <button onClick={() => inputRef.current?.click()} className="p-1.5 bg-emerald-600 rounded text-white hover:bg-emerald-500 transition-colors shadow-lg flex items-center gap-1" title="Change Audio">
-                            <Upload size={14}/>
-                         </button>
-                         <button onClick={() => onChange(null)} className="p-1.5 bg-red-600 rounded text-white hover:bg-red-500 transition-colors shadow-lg flex items-center gap-1" title="Remove Audio">
-                            <Trash size={14}/>
-                         </button>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                        <button
+                            type="button"
+                            onClick={() => setShowLibraryModal(true)}
+                            className="p-1.5 bg-blue-900/60 hover:bg-blue-700 border border-blue-700/60 rounded text-blue-200 hover:text-white transition-colors"
+                            title="Anderen Titel aus Assets wählen"
+                        >
+                            <FolderOpen size={13} />
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => inputRef.current?.click()}
+                            className="p-1.5 bg-emerald-900/60 hover:bg-emerald-700 border border-emerald-700/60 rounded text-emerald-200 hover:text-white transition-colors"
+                            title="Neue Audio-Datei hochladen (wird auch in Assets gespeichert)"
+                        >
+                            <Upload size={13} />
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => onChange(null)}
+                            className="p-1.5 bg-red-900/50 hover:bg-red-700 border border-red-700/50 rounded text-red-200 hover:text-white transition-colors"
+                            title="Musik entfernen"
+                        >
+                            <Trash size={13} />
+                        </button>
                     </div>
                 </div>
             ) : (
-                <button 
-                    onClick={() => inputRef.current?.click()}
-                    className="w-full h-12 bg-gray-800/50 hover:bg-gray-800 border border-dashed border-gray-600 hover:border-gray-500 rounded flex items-center justify-center text-gray-500 transition-all gap-2 group"
-                >
-                    <Music size={16} className="group-hover:text-gray-300 transition-colors"/>
-                    <span className="text-xs font-bold group-hover:text-gray-300 transition-colors">Select Audio File</span>
-                </button>
+                <div className="flex items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => setShowLibraryModal(true)}
+                        className="flex-1 h-11 bg-blue-950/35 hover:bg-blue-900/45 border border-dashed border-blue-700/60 hover:border-blue-500 rounded-lg flex items-center justify-center text-blue-300 hover:text-blue-100 transition-all gap-2 px-2"
+                    >
+                        <FolderOpen size={15} />
+                        <span className="text-xs font-bold truncate">
+                            Aus Assets wählen {audioAssetsCount > 0 ? `(${audioAssetsCount})` : ''}
+                        </span>
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => inputRef.current?.click()}
+                        className="h-11 px-3 bg-gray-800/70 hover:bg-gray-700 border border-gray-600 rounded-lg flex items-center justify-center text-gray-300 hover:text-white transition-all gap-1.5 shrink-0"
+                        title="Audio-Datei hochladen (wird automatisch in Assets → Musik gespeichert)"
+                    >
+                        <Upload size={14} />
+                        <span className="text-xs font-semibold">Hochladen</span>
+                    </button>
+                </div>
+            )}
+
+            {showLibraryModal && (
+                <AssetSelectorModal
+                    assets={assets}
+                    categoryFilter="audio"
+                    title={`${label} — Musik aus Assets wählen`}
+                    onSelect={(asset) => {
+                        if (asset.fileUrl) onChange(asset.fileUrl);
+                    }}
+                    onClose={() => setShowLibraryModal(false)}
+                />
             )}
         </div>
     );
@@ -1602,6 +1751,15 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 )}
             </div>
 
+            {/* Battle Finisher Videos (RG 18 / Explicit) for battle-capable characters */}
+            {(!character.isPlayer || getPlayerFieldRole(character) !== 'none') && (
+                <BattleVideoEditorSection
+                    value={character.battleVideos}
+                    assets={assets}
+                    onChange={(battleVideos) => onChange({ battleVideos })}
+                />
+            )}
+
             {/* Live 2D Skeletal Rig (.rigby) for Visual Novel & Village Dialogues */}
             <Rigby2dEditorSection character={character} onChange={onChange} />
 
@@ -1900,11 +2058,12 @@ interface SceneEditorProps {
     chapters: Chapter[];
     worldInfo: WorldInfo;
     assets?: AssetItem[];
+    onAddAsset?: (asset: AssetItem) => void;
     onChange: (u: Partial<Scene>) => void;
     onDelete: () => void;
 }
 
-const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, characters, chapters, worldInfo, assets, onChange, onDelete }) => {
+const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, characters, chapters, worldInfo, assets, onAddAsset, onChange, onDelete }) => {
     const toggleEffect = (type: 'scene' | 'transition', targetId: string, action: 'unlock' | 'lock') => {
         const effects = scene.effects ? [...scene.effects] : [];
         const index = effects.findIndex(e => e.type === type && e.targetId === targetId);
@@ -2038,10 +2197,22 @@ const SceneEditor: React.FC<SceneEditorProps> = ({ scene, allScenes, allMaps, ch
                     imagePreset="background"
                     defaultPrompt={`${scene.name}, ${scene.description || ''}, ${scene.sensoryDetails || ''}, anime visual novel scenery background illustration, beautiful digital painting, colorful, high resolution`}
                 />
-                <VideoField label="Intro Video (Optional)" value={scene.introVideoSrc || null} onChange={val => onChange({ introVideoSrc: val })} />
+                <VideoField
+                    label="Intro Video (Optional)"
+                    value={scene.introVideoSrc || null}
+                    onChange={val => onChange({ introVideoSrc: val })}
+                    assets={assets}
+                    onAddAsset={onAddAsset}
+                />
             </div>
 
-            <AudioField label="Background Music (Loop)" value={scene.bgmUrl || null} onChange={val => onChange({ bgmUrl: val || undefined })} />
+            <AudioField
+                label="Background Music (Loop)"
+                value={scene.bgmUrl || null}
+                onChange={val => onChange({ bgmUrl: val || undefined })}
+                assets={assets}
+                onAddAsset={onAddAsset}
+            />
 
             <div>
                 <label className="text-xs font-bold text-gray-500 uppercase">Visible Description (Player)</label>
@@ -2396,11 +2567,12 @@ interface MapEditorProps {
     allMaps: WorldMap[];
     dungeons?: DungeonProject[];
     assets?: AssetItem[];
+    onAddAsset?: (asset: AssetItem) => void;
     onChange: (u: Partial<WorldMap>) => void;
     onDelete: () => void;
 }
 
-const MapEditor: React.FC<MapEditorProps> = ({ map, scenes, characters, allMaps, dungeons = [], assets, onChange, onDelete }) => {
+const MapEditor: React.FC<MapEditorProps> = ({ map, scenes, characters, allMaps, dungeons = [], assets, onAddAsset, onChange, onDelete }) => {
     const [selectedSpotId, setSelectedSpotId] = useState<string | null>(null);
     const [draggingSpotId, setDraggingSpotId] = useState<string | null>(null);
     const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -2514,7 +2686,13 @@ const MapEditor: React.FC<MapEditorProps> = ({ map, scenes, characters, allMaps,
                 defaultPrompt={`${map.name}, gorgeous fantasy top-down map, regional layout map design, rpg game map, hand-drawn digital painting, clean vector shapes, highly detailed`}
             />
 
-            <AudioField label="Background Music (Loop)" value={map.bgmUrl || null} onChange={val => onChange({ bgmUrl: val || undefined })} />
+            <AudioField
+                label="Background Music (Loop)"
+                value={map.bgmUrl || null}
+                onChange={val => onChange({ bgmUrl: val || undefined })}
+                assets={assets}
+                onAddAsset={onAddAsset}
+            />
 
             <div>
                 <div className="flex justify-between items-center mb-1.5">
@@ -3656,7 +3834,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                          <button className="md:hidden mb-4 text-emerald-400 font-bold flex items-center gap-1.5" onClick={() => setSelectedId(null)}>
                                              <ArrowLeft size={16}/> Back to Scenes
                                          </button>
-                                         <SceneEditor key={selectedId} scene={props.scenes.find(s => s.id === selectedId)!} allScenes={props.scenes} allMaps={props.maps} characters={props.characters} chapters={props.chapters} worldInfo={props.worldInfo} assets={props.assets} onChange={(u) => props.onUpdateScenes(props.scenes.map(x => x.id === selectedId ? { ...x, ...u } : x))} onDelete={() => { props.onUpdateScenes(props.scenes.filter(x => x.id !== selectedId)); setSelectedId(null); }} />
+                                         <SceneEditor key={selectedId} scene={props.scenes.find(s => s.id === selectedId)!} allScenes={props.scenes} allMaps={props.maps} characters={props.characters} chapters={props.chapters} worldInfo={props.worldInfo} assets={props.assets} onAddAsset={(asset) => props.onUpdateAssets?.([asset, ...(props.assets || [])])} onChange={(u) => props.onUpdateScenes(props.scenes.map(x => x.id === selectedId ? { ...x, ...u } : x))} onDelete={() => { props.onUpdateScenes(props.scenes.filter(x => x.id !== selectedId)); setSelectedId(null); }} />
                                     </div>
                                 )}
                             {!selectedId && <EmptyState className="h-full hidden md:flex" icon={<Monitor size={32}/>} title={t('empty.select.title')} text={t('empty.scenes')} />}
@@ -3691,7 +3869,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                     <button className="md:hidden mb-4 text-emerald-400 font-bold flex items-center gap-1.5" onClick={() => setSelectedId(null)}>
                                         <ArrowLeft size={16}/> Back to Maps
                                     </button>
-                                    <MapEditor key={selectedId} map={props.maps.find(m => m.id === selectedId)!} scenes={props.scenes} characters={props.characters} allMaps={props.maps} dungeons={props.dungeonProjects} assets={props.assets} onChange={(u) => props.onUpdateMaps(props.maps.map(x => x.id === selectedId ? { ...x, ...u } : x))} onDelete={() => { props.onUpdateMaps(props.maps.filter(x => x.id !== selectedId)); setSelectedId(null); }} />
+                                    <MapEditor key={selectedId} map={props.maps.find(m => m.id === selectedId)!} scenes={props.scenes} characters={props.characters} allMaps={props.maps} dungeons={props.dungeonProjects} assets={props.assets} onAddAsset={(asset) => props.onUpdateAssets?.([asset, ...(props.assets || [])])} onChange={(u) => props.onUpdateMaps(props.maps.map(x => x.id === selectedId ? { ...x, ...u } : x))} onDelete={() => { props.onUpdateMaps(props.maps.filter(x => x.id !== selectedId)); setSelectedId(null); }} />
                                 </div>
                             )}
                             {!selectedId && <EmptyState className="h-full hidden md:flex" icon={<MapIcon size={32}/>} title={t('empty.select.title')} text={t('empty.maps')} />}
@@ -3708,6 +3886,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                         />
                         <EnemyEditor
                             enemies={props.enemies || []}
+                            assets={props.assets || []}
                             onUpdateEnemies={props.onUpdateEnemies || (() => {})}
                         />
                     </div>
@@ -3793,13 +3972,19 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                                 </span>
                                             )}
                                             {d.bgmUrl && (
-                                                <span className="px-1.5 py-0.5 bg-blue-950 text-blue-200 rounded-sm border border-blue-600/60">
-                                                    🎵 Dungeon-Musik
+                                                <span
+                                                    className="px-1.5 py-0.5 bg-blue-950 text-blue-200 rounded-sm border border-blue-600/60 max-w-[160px] truncate"
+                                                    title={`Dungeon-Musik: ${resolveAudioTrackName(d.bgmUrl, props.assets || [])}`}
+                                                >
+                                                    🎵 {resolveAudioTrackName(d.bgmUrl, props.assets || [])}
                                                 </span>
                                             )}
                                             {d.battleBgmUrl && (
-                                                <span className="px-1.5 py-0.5 bg-rose-950 text-rose-200 rounded-sm border border-rose-600/60">
-                                                    ⚔️ Kampf-Musik
+                                                <span
+                                                    className="px-1.5 py-0.5 bg-rose-950 text-rose-200 rounded-sm border border-rose-600/60 max-w-[160px] truncate"
+                                                    title={`Kampf-Musik: ${resolveAudioTrackName(d.battleBgmUrl, props.assets || [])}`}
+                                                >
+                                                    ⚔️ {resolveAudioTrackName(d.battleBgmUrl, props.assets || [])}
                                                 </span>
                                             )}
                                         </div>
@@ -3819,6 +4004,8 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                                 <AudioField
                                                     label="Dungeon-Musik (Loop)"
                                                     value={d.bgmUrl || null}
+                                                    assets={props.assets}
+                                                    onAddAsset={(asset) => props.onUpdateAssets?.([asset, ...(props.assets || [])])}
                                                     onChange={(val) => updateDungeonProjects((props.dungeonProjects || []).map(x =>
                                                         x.id === d.id ? { ...x, bgmUrl: val || undefined, updatedAt: Date.now() } : x
                                                     ))}
@@ -3826,6 +4013,8 @@ export const Editor: React.FC<EditorProps> = (props) => {
                                                 <AudioField
                                                     label="Kampf-Musik (Loop)"
                                                     value={d.battleBgmUrl || null}
+                                                    assets={props.assets}
+                                                    onAddAsset={(asset) => props.onUpdateAssets?.([asset, ...(props.assets || [])])}
                                                     onChange={(val) => updateDungeonProjects((props.dungeonProjects || []).map(x =>
                                                         x.id === d.id ? { ...x, battleBgmUrl: val || undefined, updatedAt: Date.now() } : x
                                                     ))}
@@ -3919,6 +4108,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
                         <AssetManager
                             assets={props.assets || []}
                             characters={props.characters}
+                            enemies={props.enemies || []}
                             scenes={props.scenes}
                             maps={props.maps}
                             dungeonProjects={props.dungeonProjects}

@@ -1379,6 +1379,7 @@ const App: React.FC = () => {
               characters={characters}
               chapters={chapters}
               worldInfo={worldInfo}
+              assets={assets}
               initialState={{
                 currentSceneIndex: activeSceneIndex,
                 history: vnHistory, 

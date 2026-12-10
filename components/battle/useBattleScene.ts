@@ -3,11 +3,12 @@
 // DungeonTestView only provides a BattleBridge and forwards input / ticks.
 import * as THREE from 'three';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type { AbilityAnimConfig, AbilityElement, BattleClipKey, Character, EnemyTemplate, FormationSlotPos } from '../../types';
+import type { AbilityAnimConfig, AbilityElement, AssetItem, BattleClipKey, BattleVideoConfig, Character, EnemyTemplate, FormationSlotPos } from '../../types';
+import { matchBattleFinisherVideos } from '../../utils/assetUtils';
 import { chooseRespawnTile, detectEncounter, hasLineOfSight, selectEnemyGroup, tileDist, type EnemyCandidate, type Encounter, type Tile } from '../../battle/detection';
 import { chunksCanCross, gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
 import {
-  abilityOf, actionUnavailableReason, actorHasOptions, applyAction, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
+  abilityOf, actionUnavailableReason, actorHasOptions, applyAction, applySparkFinisherChoice, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
   hasAnyValidAction, needsSingleTarget, resolvePostBattlePartyState, startTurn, validMoveTiles, validTargets, enemyPersistence,
   type PostBattlePartyState,
 } from '../../battle/engine';
@@ -24,7 +25,7 @@ import {
   setObjectOpacity,
   setObjectRedEmissive,
 } from '../../battle/animation';
-import type { ActionId, BattleAction, BattleEvent, BattleState, Combatant, CombatantInit, GridPos, Outcome, Side } from '../../battle/types';
+import type { ActionId, BattleAction, BattleEvent, BattleState, Combatant, CombatantInit, FinisherChoice, GridPos, Outcome, Side } from '../../battle/types';
 import type { Party } from './figures';
 import { BattleVfxManager } from './battleVfx';
 import { playBattleSfx, preloadBattleSfx, type BattleWeaponStyle } from './battleAudio';
@@ -65,6 +66,7 @@ export interface BattleBridge {
   dungeonId(): string;
   characters(): Character[];
   enemies?: () => EnemyTemplate[];
+  assets?: () => AssetItem[];
   partyFormation?: () => Record<string, FormationSlotPos> | undefined;
   party(): Party | null;
   npcLibrary(): Array<{
@@ -84,11 +86,20 @@ export interface BattleBridge {
   leaderSync(tile: Tile, facing: number): void;
   enemyState(): EnemyStateMap;
   persistEnemyState(patch: EnemyStateMap): void;
-  /** Dungeon-run Spark Kraft & unrevived companions */
+  /** Dungeon-run Spark Heal & Drain bars & unrevived companions */
   sparkKraft?: () => number | undefined;
+  sparkDrainKraft?: () => number | undefined;
   defeatedHeroIds?: () => ReadonlySet<string>;
   persistPartyState?: (post: PostBattlePartyState) => void;
   onFinished(): void;
+}
+
+export interface BattleFinisherPrompt {
+  actorName: string;
+  targetName: string;
+  isSpark: boolean;
+  hasFinishVideo: boolean;
+  hasExecuteVideo: boolean;
 }
 
 export interface BattleFloater {
@@ -113,6 +124,8 @@ export interface BattleUi {
   anchors: Record<string, { x: number; y: number }>;
   message: string | null;
   defeatText: string | null;
+  finisherPrompt: BattleFinisherPrompt | null;
+  activeVideoSrc: string | null;
 }
 
 export const INITIAL_BATTLE_UI: BattleUi = {
@@ -129,6 +142,8 @@ export const INITIAL_BATTLE_UI: BattleUi = {
   anchors: {},
   message: null,
   defeatText: null,
+  finisherPrompt: null,
+  activeVideoSrc: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -208,6 +223,8 @@ export class BattleDirector {
   private preBattleLeaderTile: Tile | null = null;
   private queue = new BattleEventQueue();
   private vfx: BattleVfxManager;
+  private finisherChoiceResolve: ((choice: FinisherChoice) => void) | null = null;
+  private videoDoneResolve: (() => void) | null = null;
   private onResize = () => this.computeAnchors();
 
   constructor(private b: BattleBridge, private pushUi: (ui: BattleUi) => void) {
@@ -219,6 +236,10 @@ export class BattleDirector {
 
   dispose() {
     this.disposed = true;
+    this.finisherChoiceResolve?.('none');
+    this.finisherChoiceResolve = null;
+    this.videoDoneResolve?.();
+    this.videoDoneResolve = null;
     window.removeEventListener('resize', this.onResize);
     this.queue.clear();
     this.vfx.dispose();
@@ -476,6 +497,7 @@ export class BattleDirector {
     const es = this.b.enemyState();
     const did = this.b.dungeonId();
     const persistedSparkKraft = this.b.sparkKraft?.();
+    const persistedSparkDrainKraft = this.b.sparkDrainKraft?.();
     const defeatedHeroes = this.b.defeatedHeroIds?.();
     const inits: CombatantInit[] = [];
     for (const h of heroOrder) {
@@ -485,6 +507,7 @@ export class BattleDirector {
         id: h.entry.id, name: h.entry.name, side: 'hero', isSpark: h.entry.isSpark, stats: h.entry.stats,
         pos: heroPos.get(h.entry.id) ?? { row: 2, lane: 1 }, characterId: h.entry.characterId,
         kraft: h.entry.isSpark ? persistedSparkKraft : undefined,
+        drainKraft: h.entry.isSpark ? persistedSparkDrainKraft : undefined,
         initialStatus: preDefeated ? 'defeated' : 'active',
       });
     }
@@ -1221,6 +1244,174 @@ export class BattleDirector {
     return c.side === 'enemy' ? 'claw' : 'sword';
   }
 
+  chooseFinisher(choice: FinisherChoice) {
+    const resolve = this.finisherChoiceResolve;
+    this.finisherChoiceResolve = null;
+    this.emit({ finisherPrompt: null });
+    resolve?.(choice);
+  }
+
+  finishVideo() {
+    const resolve = this.videoDoneResolve;
+    this.videoDoneResolve = null;
+    this.emit({ activeVideoSrc: null });
+    resolve?.();
+  }
+
+  private lookupBattleVideos(combatantId: string): BattleVideoConfig | undefined {
+    const c = this.state ? getCombatant(this.state, combatantId) : undefined;
+    if (!c) return undefined;
+    if (c.characterId) {
+      const ch = this.b.characters().find(x => x.id === c.characterId);
+      if (ch?.battleVideos) return ch.battleVideos;
+    }
+    if (c.enemyTemplateId) {
+      const en = this.b.enemies?.().find(x => x.id === c.enemyTemplateId);
+      if (en?.battleVideos) return en.battleVideos;
+    }
+    return undefined;
+  }
+
+  private requestFinisherChoice(prompt: BattleFinisherPrompt): Promise<FinisherChoice> {
+    if (this.disposed) return Promise.resolve('none');
+    return new Promise<FinisherChoice>(resolve => {
+      this.finisherChoiceResolve = resolve;
+      this.emit({ finisherPrompt: prompt, inputEnabled: false });
+    });
+  }
+
+  private playBattleVideo(src: string): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      this.videoDoneResolve = resolve;
+      this.emit({ activeVideoSrc: src, inputEnabled: false });
+    });
+  }
+
+  /**
+   * Handles Finish (Explicit) / Execute (RG 18) / None when a dizzy combatant is KO'd.
+   * Returns true if a Finish or Execute sequence handled the choreograph (including push-forward,
+   * optional video playback, victim removal, and Spark +30 % bar recharge).
+   */
+  private async handleDizzyFinisher(
+    actor: Fighter,
+    actorC: Combatant,
+    coupEvents: Array<Extract<BattleEvent, { type: 'coup_de_grace' }>>,
+    allEffects: BattleEvent[]
+  ): Promise<boolean> {
+    const primaryCoup = coupEvents[0];
+    const victim = this.fighters.get(primaryCoup.targetId);
+    const victimC = this.state ? getCombatant(this.state, primaryCoup.targetId) : undefined;
+    if (!victim || !victimC) return false;
+
+    const assets = this.b.assets?.() ?? [];
+    const execVideos = this.lookupBattleVideos(actorC.id);
+    const victimVideos = this.lookupBattleVideos(victimC.id);
+    const finishPool = matchBattleFinisherVideos(execVideos, victimVideos, 'finish', assets);
+    const executePool = matchBattleFinisherVideos(execVideos, victimVideos, 'execute', assets);
+
+    let choice: FinisherChoice = 'none';
+    if (actorC.side === 'hero') {
+      const shouldPrompt = actorC.isSpark || finishPool.length > 0 || executePool.length > 0;
+      if (shouldPrompt) {
+        choice = await this.requestFinisherChoice({
+          actorName: actorC.name,
+          targetName: victimC.name,
+          isSpark: actorC.isSpark,
+          hasFinishVideo: finishPool.length > 0,
+          hasExecuteVideo: executePool.length > 0,
+        });
+      }
+    } else {
+      // Enemy AI: 40 % Finish, 40 % Execute, 20 % None
+      const roll = Math.random();
+      choice = roll < 0.4 ? 'finish' : roll < 0.8 ? 'execute' : 'none';
+    }
+
+    if (this.disposed) return true;
+
+    // Spark +30 % bar recharge: Finish -> Heal/Revive bar, Execute -> Drain bar
+    if (actorC.isSpark && choice !== 'none' && this.state) {
+      for (let i = 0; i < coupEvents.length; i++) {
+        const res = applySparkFinisherChoice(this.state, actorC.id, choice);
+        this.state = res.state;
+        for (const se of res.events) {
+          if (se.type === 'spark_kraft' && se.delta > 0) {
+            const label =
+              se.bar === 'drain' ? `+${se.delta} Entzugs-Kraft` : `+${se.delta} Heil-Kraft`;
+            this.floater(actor, label, se.bar === 'drain' ? 'kraft' : 'heal');
+          }
+        }
+      }
+      this.emit({ state: this.state });
+    }
+
+    if (choice === 'none') {
+      return false;
+    }
+
+    const pool = choice === 'finish' ? finishPool : executePool;
+    const chosenVideo =
+      pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : null;
+
+    // Push forward toward the victim in the 3D arena
+    this.faceTarget(actor, victim.id);
+    const toVictim = new THREE.Vector3().subVectors(victim.root.position, actor.root.position);
+    toVictim.y = 0;
+    const dist = toVictim.length();
+    if (dist > 0.65) {
+      const pushPos = actor.root.position
+        .clone()
+        .addScaledVector(toVictim.normalize(), Math.max(0.25, dist - 0.65));
+      await this.moveTo(actor, pushPos, 11.5, 0.36);
+    }
+
+    if (this.disposed) return true;
+
+    const coupIds = new Set(coupEvents.map(c => c.targetId));
+    const nonCoupEffects = allEffects.filter(
+      e => !(e.type === 'coup_de_grace' && coupIds.has(e.targetId)) && !(e.type === 'defeated' && coupIds.has(e.id))
+    );
+
+    if (chosenVideo) {
+      // Hide defeated victim(s) immediately so they are simply gone upon returning from the video
+      for (const cid of coupIds) {
+        const vf = this.fighters.get(cid);
+        if (vf) {
+          vf.shownStatus = 'defeated';
+          vf.stars.visible = false;
+          vf.root.visible = false;
+          setObjectOpacity(vf.root, 0);
+          setBattleWeaponsVisible(vf.root, false);
+        }
+      }
+      await this.playBattleVideo(chosenVideo);
+      if (this.disposed) return true;
+
+      if (nonCoupEffects.length > 0) {
+        await this.applyEffects(nonCoupEffects, actor);
+      }
+      // Return attacker cleanly to their home tile
+      actor.root.position.set(actor.home.x, actor.baseY, actor.home.z);
+      this.faceEnemy(actor);
+      this.playRest(actor);
+      this.emit({ state: this.state });
+      this.syncStatusVisuals();
+      this.computeAnchors();
+      await this.wait(0.2);
+      return true;
+    }
+
+    // No playable video (e.g., toggle off or no shared video, such as Spark picking Finish/Execute for +30 %)
+    await this.applyEffects(allEffects, actor);
+    await this.wait(0.22);
+    await this.moveTo(actor, actor.home, 10.5, 0.34);
+    this.faceEnemy(actor);
+    this.playRest(actor);
+    this.emit({ state: this.state });
+    return true;
+  }
+
   private async choreograph(ev: Extract<BattleEvent, { type: 'action' }>, effects: BattleEvent[]) {
     const actor = this.fighters.get(ev.actorId);
     const s = this.state!;
@@ -1232,6 +1423,15 @@ export class BattleDirector {
     const ab = ev.actionId === 'ability' ? abilityOf(actorC) : undefined;
     const anim = actor.anim();
     const weaponStyle = this.weaponStyleOf(actor, actorC);
+
+    // Check for dizzy execution (coup_de_grace) -> Finish / Execute / None flow
+    const coupEvents = effects.filter(
+      (e): e is Extract<BattleEvent, { type: 'coup_de_grace' }> => e.type === 'coup_de_grace'
+    );
+    if (coupEvents.length > 0) {
+      const handled = await this.handleDizzyFinisher(actor, actorC, coupEvents, effects);
+      if (handled) return;
+    }
 
     // 0. Grid Move / Ally Swap (1 AP)
     if (ev.actionId === 'move') {
@@ -1610,7 +1810,8 @@ export class BattleDirector {
         case 'spark_kraft': {
           const sp = this.fighters.get(e.sparkId);
           if (sp) {
-            const label = e.delta > 0 ? `+${e.delta} Kraft` : `−${Math.abs(e.delta)} Kraft`;
+            const barName = e.bar === 'drain' ? 'Entzug' : 'Heil-Kraft';
+            const label = e.delta > 0 ? `+${e.delta} ${barName}` : `−${Math.abs(e.delta)} ${barName}`;
             this.floater(sp, label, e.delta > 0 ? 'heal' : 'kraft');
           }
           this.emit({ state: this.state });
@@ -1892,6 +2093,8 @@ export interface BattleApi {
   hoverTarget(id: string | null): void;
   cancel(): void;
   endTurn(): void;
+  chooseFinisher(choice: FinisherChoice): void;
+  finishVideo(): void;
 }
 
 export function useBattleScene() {
@@ -1919,6 +2122,8 @@ export function useBattleScene() {
     hoverTarget: id => directorRef.current?.hoverTarget(id),
     cancel: () => directorRef.current?.cancel(),
     endTurn: () => directorRef.current?.endTurnClicked(),
+    chooseFinisher: choice => directorRef.current?.chooseFinisher(choice),
+    finishVideo: () => directorRef.current?.finishVideo(),
   }), []);
 
   return { ui, api, attach, detach, directorRef };

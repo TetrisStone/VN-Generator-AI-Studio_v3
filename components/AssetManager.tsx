@@ -1,17 +1,30 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { AssetItem, AssetCategory, Character, Scene, WorldMap, WorldInfo, DungeonChunkType, DungeonProject } from '../types';
+import { AssetItem, AssetCategory, Character, Scene, WorldMap, WorldInfo, DungeonChunkType, DungeonProject, EnemyTemplate, VideoContentRating } from '../types';
 import { Button } from './ui/Button';
 import { PageHeader, EmptyState } from './ui/Ornate';
 import { useI18n } from '../utils/i18n';
 import { AsyncImage } from './ui/AsyncImage';
+import { AsyncVideo } from './ui/AsyncVideo';
+import { AudioPreviewButton } from './ui/AudioPreviewButton';
 import { saveAsset, deleteAsset } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
 import { optimizeGlbBlob, formatBytes } from '../utils/optimizeGlb';
 import { generateComfyImageBlob, prepareComfyWorkflow } from '../services/comfyService';
 import { TagSelector } from './TagSelector';
-import { getEffectiveAssignment, PRESET_ARCHETYPES, getArchetypeLabel, inferDungeonAssetType } from '../utils/assetUtils';
 import {
+  getEffectiveAssignment,
+  getAudioAssetUsages,
+  getVideoAssetUsages,
+  isAudioAsset,
+  isVideoAsset,
+  PRESET_ARCHETYPES,
+  getArchetypeLabel,
+  inferDungeonAssetType,
+} from '../utils/assetUtils';
+import {
+  Film,
   ImageIcon,
+  Music,
   Plus,
   Upload,
   Sparkles,
@@ -43,6 +56,7 @@ import {
 interface AssetManagerProps {
   assets: AssetItem[];
   characters: Character[];
+  enemies?: EnemyTemplate[];
   scenes: Scene[];
   maps: WorldMap[];
   dungeonProjects?: DungeonProject[];
@@ -181,6 +195,7 @@ const ArchetypeSelector: React.FC<ArchetypeSelectorProps> = ({
 export const AssetManager: React.FC<AssetManagerProps> = ({
   assets,
   characters,
+  enemies = [],
   scenes,
   maps,
   dungeonProjects = [],
@@ -191,11 +206,13 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
   onUpdateMaps,
 }) => {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d'>('all');
+  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d' | 'audio' | 'video'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unassigned' | 'assigned'>('all');
   const [dungeonChunkFilter, setDungeonChunkFilter] = useState<'all' | DungeonChunkType>('all');
   const [uploadChunkType, setUploadChunkType] = useState<DungeonChunkType>('floor');
+  const [videoRatingFilter, setVideoRatingFilter] = useState<'all' | VideoContentRating>('all');
+  const [uploadVideoRating, setUploadVideoRating] = useState<VideoContentRating>('normal');
 
   // Character filters
   const [alignmentFilter, setAlignmentFilter] = useState<string>('all');
@@ -299,9 +316,44 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         const file = files[i];
         try {
           const isGlb = /\.(glb|gltf)$/i.test(file.name) || file.type === 'model/gltf-binary' || file.type === 'model/gltf+json';
+          const isAudioFile = file.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(file.name);
+          const isVideoFile = file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|ogv)$/i.test(file.name);
           const nameClean = file.name.replace(/\.[^/.]+$/, "");
 
-          if (isGlb || subTab === 'dungeon_3d') {
+          if (isVideoFile || subTab === 'video') {
+            if (!isVideoFile) {
+              failedFiles.push(`${file.name} (keine Video-Datei)`);
+              continue;
+            }
+            const newId = crypto.randomUUID();
+            await saveAsset(newId, file, { kind: 'video', mime: file.type || 'video/mp4' });
+            createdAssets.push({
+              id: newId,
+              name: nameClean || 'Video',
+              category: 'video',
+              fileUrl: newId,
+              assetType: 'video',
+              fileSize: file.size,
+              videoMeta: { rating: subTab === 'video' ? uploadVideoRating : 'normal' },
+              createdAt: Date.now() + i,
+            });
+          } else if (isAudioFile || subTab === 'audio') {
+            if (!isAudioFile) {
+              failedFiles.push(`${file.name} (keine Audio-Datei)`);
+              continue;
+            }
+            const newId = crypto.randomUUID();
+            await saveAsset(newId, file, { kind: 'audio', mime: file.type || 'audio/mpeg' });
+            createdAssets.push({
+              id: newId,
+              name: nameClean || 'Musik-Titel',
+              category: 'audio',
+              fileUrl: newId,
+              assetType: 'audio',
+              fileSize: file.size,
+              createdAt: Date.now() + i,
+            });
+          } else if (isGlb || subTab === 'dungeon_3d') {
             if (!isGlb) {
               failedFiles.push(`${file.name} (kein .glb/.gltf)`);
               continue;
@@ -550,15 +602,36 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     }
   };
 
+  const updateVideoRating = (assetId: string, rating: VideoContentRating) => {
+    onUpdateAssets(
+      assets.map(a =>
+        a.id === assetId
+          ? { ...a, videoMeta: { ...(a.videoMeta || {}), rating } }
+          : a
+      )
+    );
+  };
+
   // Filter Assets
   const filteredAssets = assets.filter(a => {
     // SubTab Filter
-    if (subTab !== 'all' && a.category !== subTab) return false;
+    if (subTab === 'audio') {
+      if (!isAudioAsset(a)) return false;
+    } else if (subTab === 'video') {
+      if (!isVideoAsset(a)) return false;
+    } else if (subTab !== 'all' && a.category !== subTab) {
+      return false;
+    }
 
     // Status Filter
-    const assignment = getEffectiveAssignment(a, scenes, maps, [], characters, dungeonProjects);
+    const assignment = getEffectiveAssignment(a, scenes, maps, [], characters, dungeonProjects, enemies);
     if (statusFilter === 'assigned' && !assignment) return false;
     if (statusFilter === 'unassigned' && assignment) return false;
+
+    // Video Rating Filter
+    if ((subTab === 'video' || isVideoAsset(a)) && videoRatingFilter !== 'all') {
+      if (isVideoAsset(a) && (a.videoMeta?.rating || 'normal') !== videoRatingFilter) return false;
+    }
 
     // 3D Dungeon Chunk Type Filter
     if ((subTab === 'dungeon_3d' || a.category === 'dungeon_3d') && dungeonChunkFilter !== 'all') {
@@ -624,9 +697,29 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               ref={fileInputRef}
               multiple
               onChange={handleUploadFile}
-              accept={subTab === 'dungeon_3d' ? '.glb,.gltf' : 'image/*,audio/*,.glb,.gltf'}
+              accept={
+                subTab === 'dungeon_3d'
+                  ? '.glb,.gltf'
+                  : subTab === 'audio'
+                    ? 'audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus'
+                    : subTab === 'video'
+                      ? 'video/*,.mp4,.webm,.mov,.m4v'
+                      : 'image/*,audio/*,video/*,.glb,.gltf'
+              }
               className="hidden"
             />
+            {subTab === 'video' && (
+              <select
+                value={uploadVideoRating}
+                onChange={e => setUploadVideoRating(e.target.value as VideoContentRating)}
+                className="bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-2 text-xs font-semibold text-gray-200 outline-none focus:border-rose-500"
+                title="Standard-Tag für den nächsten Video-Upload"
+              >
+                <option value="normal">Upload-Tag: Normal</option>
+                <option value="rg18">Upload-Tag: RG 18 (Execute)</option>
+                <option value="explicit">Upload-Tag: Explicit (Finish)</option>
+              </select>
+            )}
             {subTab === 'dungeon_3d' && (
               <select
                 value={uploadChunkType}
@@ -654,10 +747,14 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   ? `Hochladen (${uploadProgress.done}/${uploadProgress.total})…`
                   : subTab === 'dungeon_3d'
                     ? '3D-GLB hochladen'
-                    : t('assets.upload')}
+                    : subTab === 'audio'
+                      ? 'Musik hochladen'
+                      : subTab === 'video'
+                        ? 'Videos hochladen'
+                        : t('assets.upload')}
               </span>
             </Button>
-            {subTab !== 'dungeon_3d' && (
+            {subTab !== 'dungeon_3d' && subTab !== 'audio' && subTab !== 'video' && (
               <Button
                 onClick={() => setShowAiModal(true)}
                 className="text-xs py-2 px-3 flex items-center gap-2"
@@ -706,6 +803,18 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
             >
               <Box size={14} /> 3D-Dungeon ({assets.filter(a => a.category === 'dungeon_3d').length})
             </button>
+            <button
+              onClick={() => setSubTab('audio')}
+              className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'audio' ? 'vn-item--on text-blue-200' : 'text-gray-400 hover:text-white'}`}
+            >
+              <Music size={14} /> Musik ({assets.filter(a => isAudioAsset(a)).length})
+            </button>
+            <button
+              onClick={() => setSubTab('video')}
+              className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'video' ? 'vn-item--on text-rose-200' : 'text-gray-400 hover:text-white'}`}
+            >
+              <Film size={14} /> Videos ({assets.filter(a => isVideoAsset(a)).length})
+            </button>
           </div>
 
           {/* Search bar */}
@@ -735,6 +844,39 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
             <option value="unassigned">Nicht zugewiesen</option>
             <option value="assigned">Zugewiesen</option>
           </select>
+
+          {/* Video Rating Quick Pills */}
+          {subTab === 'video' && (() => {
+            const vidAssets = assets.filter(a => isVideoAsset(a));
+            const countRating = (r: VideoContentRating) => vidAssets.filter(a => (a.videoMeta?.rating || 'normal') === r).length;
+            const pills: Array<{ id: 'all' | VideoContentRating; label: string; count: number; activeCls: string }> = [
+              { id: 'all', label: 'Alle Videos', count: vidAssets.length, activeCls: 'bg-gray-800 border-gray-500 text-white' },
+              { id: 'normal', label: 'Normal', count: countRating('normal'), activeCls: 'bg-slate-800 border-slate-400 text-slate-100' },
+              { id: 'rg18', label: 'RG 18 (Execute)', count: countRating('rg18'), activeCls: 'bg-amber-950/90 border-amber-500 text-amber-200' },
+              { id: 'explicit', label: 'Explicit (Finish)', count: countRating('explicit'), activeCls: 'bg-rose-950/90 border-rose-500 text-rose-200' },
+            ];
+            return (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {pills.map(p => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setVideoRatingFilter(p.id);
+                      if (p.id !== 'all') setUploadVideoRating(p.id);
+                    }}
+                    className={`px-2.5 py-1 rounded-md border text-xs font-semibold transition-colors ${
+                      videoRatingFilter === p.id
+                        ? p.activeCls
+                        : 'bg-gray-950 border-gray-800 text-gray-400 hover:text-white hover:border-gray-700'
+                    }`}
+                  >
+                    {p.label} ({p.count})
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
 
           {/* 3D Dungeon Sub-Category Quick Pills */}
           {subTab === 'dungeon_3d' && (() => {
@@ -878,6 +1020,14 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
                   <Upload size={14} className="mr-1.5" /> Erstes 3D-GLB hochladen
                 </Button>
+              ) : subTab === 'audio' ? (
+                <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
+                  <Upload size={14} className="mr-1.5" /> Erste Musikdatei hochladen
+                </Button>
+              ) : subTab === 'video' ? (
+                <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
+                  <Upload size={14} className="mr-1.5" /> Erstes Video hochladen
+                </Button>
               ) : (
                 <Button onClick={() => setShowAiModal(true)} className="text-xs py-2 px-4">
                   <Sparkles size={14} className="mr-1.5" /> Erstes KI-Asset generieren
@@ -889,7 +1039,12 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
             {filteredAssets.map(asset => {
               const isModel3d = asset.category === 'dungeon_3d' || asset.assetType === 'model';
+              const isAudio = isAudioAsset(asset);
+              const isVideo = isVideoAsset(asset);
               const chunkType: DungeonChunkType = asset.dungeonChunkType || 'floor';
+              const videoRating: VideoContentRating = asset.videoMeta?.rating || 'normal';
+              const audioUsages = isAudio ? getAudioAssetUsages(asset, scenes, maps, dungeonProjects) : [];
+              const videoUsages = isVideo ? getVideoAssetUsages(asset, scenes, characters, enemies, dungeonProjects) : [];
               return (
               <div
                 key={asset.id}
@@ -897,7 +1052,42 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               >
                 {/* Preview Container */}
                 <div className={`${subTab === 'characters' ? 'aspect-[3/4]' : 'aspect-video'} w-full bg-gray-950 relative overflow-hidden flex items-center justify-center`}>
-                  {isModel3d ? (
+                  {isVideo ? (
+                    asset.fileUrl ? (
+                      <AsyncVideo
+                        src={asset.fileUrl}
+                        muted
+                        loop
+                        playsInline
+                        preload="metadata"
+                        onMouseEnter={(e) => {
+                          const v = e.currentTarget;
+                          v.play().catch(() => {});
+                        }}
+                        onMouseLeave={(e) => {
+                          const v = e.currentTarget;
+                          v.pause();
+                          v.currentTime = 0;
+                        }}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="text-xs text-gray-600 font-mono">Kein Video</div>
+                    )
+                  ) : isAudio ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-blue-950/70 via-indigo-950/50 to-gray-950 text-blue-300 px-3">
+                      <div className="flex items-center gap-2.5">
+                        <Music size={26} className="text-blue-400/90" />
+                        <AudioPreviewButton src={asset.fileUrl} size="md" />
+                      </div>
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-blue-200/80">
+                        Audio / BGM
+                        {typeof asset.fileSize === 'number' && asset.fileSize > 0
+                          ? ` · ${formatBytes(asset.fileSize)}`
+                          : ''}
+                      </span>
+                    </div>
+                  ) : isModel3d ? (
                     <div className={`w-full h-full flex flex-col items-center justify-center gap-1.5 ${
                       chunkType === 'floor'
                         ? 'bg-gradient-to-br from-emerald-950/60 to-gray-950 text-emerald-300'
@@ -935,8 +1125,24 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   )}
 
                   {/* Category Pill */}
-                  <span className="absolute top-2 left-2 px-2 py-0.5 bg-black/80 rounded text-[10px] font-bold text-gray-300 uppercase tracking-wide border border-gray-800">
-                    {asset.category === 'scene_bg'
+                  <span className={`absolute top-2 left-2 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide border ${
+                    isVideo
+                      ? videoRating === 'explicit'
+                        ? 'bg-rose-950/90 text-rose-200 border-rose-500/60'
+                        : videoRating === 'rg18'
+                          ? 'bg-amber-950/90 text-amber-200 border-amber-500/60'
+                          : 'bg-black/80 text-gray-200 border-gray-700'
+                      : 'bg-black/80 text-gray-300 border-gray-800'
+                  }`}>
+                    {isVideo
+                      ? videoRating === 'explicit'
+                        ? 'Explicit'
+                        : videoRating === 'rg18'
+                          ? 'RG 18'
+                          : 'Video'
+                      : isAudio
+                      ? 'Musik'
+                      : asset.category === 'scene_bg'
                       ? 'Scene BG'
                       : asset.category === 'characters'
                       ? 'Charakter'
@@ -948,17 +1154,33 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   {/* Assignment Status Pill */}
                   <div className="absolute top-2 right-2">
                     {(() => {
-                      const assignment = getEffectiveAssignment(asset, scenes, maps, [], characters, dungeonProjects);
+                      const assignment = getEffectiveAssignment(asset, scenes, maps, [], characters, dungeonProjects, enemies);
                       return assignment ? (
                         <span
                           className="px-2 py-0.5 bg-emerald-950/90 text-emerald-400 border border-emerald-500/40 rounded text-[10px] font-bold"
-                          title={`Zugewiesen an: ${assignment.targetName}`}
+                          title={
+                            isVideo && videoUsages.length > 0
+                              ? videoUsages.join(' · ')
+                              : isAudio && audioUsages.length > 0
+                                ? audioUsages.join(' · ')
+                                : `Zugewiesen an: ${assignment.targetName}`
+                          }
                         >
-                          {assignment.type === 'dungeon_chunk' ? 'Im Dungeon' : 'Zugewiesen'}
+                          {isVideo
+                            ? videoUsages.length > 1
+                              ? `${videoUsages.length}× eingesetzt`
+                              : 'Eingesetzt'
+                            : isAudio
+                              ? audioUsages.length > 1
+                                ? `${audioUsages.length}× eingesetzt`
+                                : 'Eingesetzt'
+                              : assignment.type === 'dungeon_chunk'
+                                ? 'Im Dungeon'
+                                : 'Zugewiesen'}
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 bg-gray-900/90 text-gray-400 border border-gray-700 rounded text-[10px] font-medium">
-                          {isModel3d ? 'Verfügbar' : 'Unbenutzt'}
+                          {isModel3d || isAudio || isVideo ? 'Verfügbar' : 'Unbenutzt'}
                         </span>
                       );
                     })()}
@@ -1028,7 +1250,76 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       </div>
                     )}
 
-                    {!isModel3d && asset.locationMeta && (
+                    {/* Video Content Rating Quick Switcher */}
+                    {isVideo && (
+                      <div className="space-y-1.5 mt-2">
+                        <div className="flex items-center gap-1">
+                          {([
+                            { id: 'normal', label: 'Normal', cls: 'bg-slate-800 border-slate-400 text-slate-100' },
+                            { id: 'rg18', label: 'RG 18', cls: 'bg-amber-950/90 border-amber-500 text-amber-200' },
+                            { id: 'explicit', label: 'Explicit', cls: 'bg-rose-950/90 border-rose-500 text-rose-200' },
+                          ] as const).map(opt => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => updateVideoRating(asset.id, opt.id)}
+                              className={`flex-1 py-0.5 px-1 rounded text-[10px] font-semibold border transition-colors ${
+                                videoRating === opt.id
+                                  ? opt.cls
+                                  : 'bg-gray-950 border-gray-800 text-gray-500 hover:text-gray-300'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        {typeof asset.fileSize === 'number' && asset.fileSize > 0 && (
+                          <div className="text-[10px] font-mono text-gray-500">
+                            {formatBytes(asset.fileSize)} · Hover für Vorschau
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {isVideo && videoUsages.length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {videoUsages.slice(0, 3).map((u, idx) => (
+                          <span
+                            key={idx}
+                            className="text-[10px] px-1.5 py-0.5 bg-rose-950/70 border border-rose-800/50 text-rose-200 rounded font-medium truncate max-w-full"
+                            title={u}
+                          >
+                            {u}
+                          </span>
+                        ))}
+                        {videoUsages.length > 3 && (
+                          <span className="text-[10px] px-1.5 py-0.5 bg-gray-800 border border-gray-700 text-gray-300 rounded">
+                            +{videoUsages.length - 3} weitere
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {isAudio && audioUsages.length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {audioUsages.slice(0, 3).map((u, idx) => (
+                          <span
+                            key={idx}
+                            className="text-[10px] px-1.5 py-0.5 bg-blue-950/80 border border-blue-800/50 text-blue-200 rounded font-medium truncate max-w-full"
+                            title={u}
+                          >
+                            {u}
+                          </span>
+                        ))}
+                        {audioUsages.length > 3 && (
+                          <span className="text-[10px] px-1.5 py-0.5 bg-gray-800 border border-gray-700 text-gray-300 rounded">
+                            +{audioUsages.length - 3} weitere
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {!isModel3d && !isAudio && !isVideo && asset.locationMeta && (
                       <div className="flex flex-wrap gap-1 mt-1.5">
                         {asset.locationMeta.environment && (
                           <span className="text-[10px] px-1.5 py-0.5 bg-amber-950/80 border border-amber-800/50 text-amber-300 rounded font-medium">
@@ -1047,8 +1338,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   {/* Quick Action buttons */}
                   <div className="pt-2 border-t border-gray-800/60 space-y-2">
                     
-                    {/* Create Entity 1-Click Action (2D assets only) */}
-                    {!isModel3d && (
+                    {/* Create Entity 1-Click Action (2D image assets only) */}
+                    {!isModel3d && !isAudio && !isVideo && (
                     <div className="flex items-center gap-1 text-[11px]">
                       {asset.category === 'characters' && (
                         <button
@@ -1132,7 +1423,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">Kategorie</label>
                 <select
                   value={editingAsset.category}
-                  disabled={editingAsset.assetType === 'model' || editingAsset.category === 'dungeon_3d'}
+                  disabled={editingAsset.assetType === 'model' || editingAsset.category === 'dungeon_3d' || isAudioAsset(editingAsset) || isVideoAsset(editingAsset)}
                   onChange={e => setEditingAsset({ ...editingAsset, category: e.target.value as AssetCategory })}
                   className="w-full bg-gray-950 border border-gray-700 rounded p-2 text-white outline-none focus:border-emerald-500 disabled:opacity-60"
                 >
@@ -1140,8 +1431,31 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   <option value="characters">Charakter</option>
                   <option value="maps">Weltkarte</option>
                   <option value="dungeon_3d">3D-Dungeon-Teil (GLB)</option>
+                  <option value="audio">Musik / Audio</option>
+                  <option value="video">Video</option>
                 </select>
               </div>
+
+              {/* Video Rating */}
+              {isVideoAsset(editingAsset) && (
+                <div className="p-3 bg-gray-950 border border-gray-800 rounded-lg">
+                  <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">Video-Freigabe / Tag</label>
+                  <select
+                    value={editingAsset.videoMeta?.rating || 'normal'}
+                    onChange={e =>
+                      setEditingAsset({
+                        ...editingAsset,
+                        videoMeta: { ...(editingAsset.videoMeta || {}), rating: e.target.value as VideoContentRating },
+                      })
+                    }
+                    className="w-full bg-gray-900 border border-gray-700 rounded p-1.5 text-white"
+                  >
+                    <option value="normal">Normal (immer erlaubt)</option>
+                    <option value="rg18">RG 18 (Execute / über Settings schaltbar)</option>
+                    <option value="explicit">Explicit (Finish / über Settings schaltbar)</option>
+                  </select>
+                </div>
+              )}
 
               {/* 3D Dungeon Chunk Type */}
               {(editingAsset.category === 'dungeon_3d' || editingAsset.assetType === 'model') && (
@@ -1227,7 +1541,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               )}
 
               {/* Location Details */}
-              {editingAsset.category !== 'characters' && editingAsset.category !== 'dungeon_3d' && editingAsset.assetType !== 'model' && (
+              {editingAsset.category !== 'characters' && editingAsset.category !== 'dungeon_3d' && editingAsset.assetType !== 'model' && !isAudioAsset(editingAsset) && !isVideoAsset(editingAsset) && (
                 <div className="space-y-3 p-3 bg-gray-950 border border-gray-800 rounded-lg">
                   <div>
                     <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">Umgebung</label>

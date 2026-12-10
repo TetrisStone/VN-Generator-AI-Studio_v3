@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Scene, Character, ChatMessage, GameState, GameSaveData, Chapter, WorldInfo, CharacterEmotion, RelationshipKeyMoment } from '../types';
+import { Scene, Character, ChatMessage, GameState, GameSaveData, Chapter, WorldInfo, CharacterEmotion, RelationshipKeyMoment, AssetItem } from '../types';
 import { generateGameTurn, generateImagePromptContext, selectRelevantLore, GameTurnMode } from '../services/geminiService';
 import { Button } from './ui/Button';
 import { ArrowLeft, RefreshCw, Send, Save, Map, CheckCircle, Play, MapPin, Heart, SkipForward, Target, Cpu, Sparkles, XCircle, Loader2, User, Image as ImageIcon, FastForward, RotateCcw } from 'lucide-react';
@@ -12,6 +12,7 @@ import { saveAsset } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
 import { computeStageLayout, parseDialogueSegments } from '../utils/vnStage';
 import { useDialogueTypewriter } from '../utils/useDialogueTypewriter';
+import { isVideoAssetPlayable } from '../utils/contentSettings';
 
 const KEY_MOMENT_THRESHOLD = 5;
 const COMFY_STANDARD_PROMPT = "masterpiece, best quality, score_9, anime, simple_background";
@@ -21,6 +22,7 @@ interface PlayerProps {
   characters: Character[];
   chapters: Chapter[];
   worldInfo: WorldInfo;
+  assets?: AssetItem[];
   initialState: any; // Using any loosely here because we are mixing save data types
   onExit: (success: boolean, history: ChatMessage[]) => void; 
   onSave: (vnState: any) => Promise<boolean>;
@@ -28,7 +30,7 @@ interface PlayerProps {
   onSceneUpdate?: (updatedScene: Scene) => void; // New prop to persist scene edits
 }
 
-export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, worldInfo, initialState, onExit, onSave, onCharacterUpdate, onSceneUpdate }) => {
+export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, worldInfo, assets = [], initialState, onExit, onSave, onCharacterUpdate, onSceneUpdate }) => {
   const [state, setState] = useState<GameState>({
     currentSceneIndex: initialState?.currentSceneIndex || 0,
     history: initialState?.history || [],
@@ -236,8 +238,12 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     setLastTurnError(null);
     setTypingTarget(null);
 
-    // Check for Intro Video
-    if (state.history.length === 0 && currentScene.introVideoSrc) {
+    // Check for Intro Video (skip silently if blocked by RG 18 / Explicit settings toggle)
+    if (
+      state.history.length === 0 &&
+      currentScene.introVideoSrc &&
+      isVideoAssetPlayable(currentScene.introVideoSrc, assets)
+    ) {
         setPlayingVideo(true);
     } else {
         setPlayingVideo(false);

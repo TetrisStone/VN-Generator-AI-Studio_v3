@@ -1,11 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { Volume2, VolumeX, Settings, X } from 'lucide-react';
 import { audioManager } from '../utils/audioManager';
+import { useContentSettings } from '../utils/contentSettings';
 
 export const SettingsOverlay: React.FC = () => {
     const [isOpen, setIsOpen] = useState(false);
     const [bgmVol, setBgmVol] = useState(audioManager.bgmVolume);
     const [sfxVol, setSfxVol] = useState(audioManager.sfxVolume);
+    const [contentSettings, updateContentSettings] = useContentSettings();
 
     const handleBgmChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const val = parseFloat(e.target.value);
@@ -49,6 +51,27 @@ export const SettingsOverlay: React.FC = () => {
                                 onChange={handleSfxChange} 
                                 className="w-full"
                             />
+                        </div>
+                        <div className="pt-3 border-t border-gray-800 space-y-2">
+                            <div className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">Video-Inhalte</div>
+                            <label className="flex items-center justify-between text-xs text-amber-200 cursor-pointer select-none">
+                                <span>RG 18 (Execute)</span>
+                                <input
+                                    type="checkbox"
+                                    checked={contentSettings.rg18Enabled}
+                                    onChange={e => updateContentSettings({ rg18Enabled: e.target.checked })}
+                                    className="accent-amber-500"
+                                />
+                            </label>
+                            <label className="flex items-center justify-between text-xs text-rose-200 cursor-pointer select-none">
+                                <span>Explicit (Finish)</span>
+                                <input
+                                    type="checkbox"
+                                    checked={contentSettings.explicitEnabled}
+                                    onChange={e => updateContentSettings({ explicitEnabled: e.target.checked })}
+                                    className="accent-rose-500"
+                                />
+                            </label>
                         </div>
                     </div>
                 </div>

@@ -1,7 +1,8 @@
 // Battle HUD v2: Shared AP (+ Strategist carryover), active 0-AP Spark actions,
 // 3x3 Move/Swap, Shieldwall intercept % preview, distance/cover/hard-hit preview, floaters.
 import React, { useEffect, useState } from 'react';
-import { Shield, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move, Volume2, VolumeX } from 'lucide-react';
+import { Ban, Film, Shield, SkipForward, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move, Volume2, VolumeX } from 'lucide-react';
+import { AsyncVideo } from '../ui/AsyncVideo';
 import {
   abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
   previewDamage, shieldwallInterceptChance,
@@ -109,12 +110,26 @@ function Nameplate({ c, s, x, y, isTarget, isSelected, preview, onEnter, onLeave
         <Bar value={c.hp} max={c.stats.maxHp} color={c.status === 'dizzy' ? '#a3a3a3' : enemy ? '#ef4444' : '#22c55e'} />
         <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.hp}/{c.stats.maxHp}</span>
       </div>
-      {(enemy || c.isSpark) && c.stats.maxKraft > 0 && (
+      {enemy && c.stats.maxKraft > 0 && (
         <div className="flex items-center gap-1 mt-0.5">
-          <Zap size={9} className={c.isSpark && c.kraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
-          <Bar value={c.kraft} max={c.stats.maxKraft} color={c.isSpark && c.kraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={5} />
+          <Zap size={9} className="text-amber-300 shrink-0" />
+          <Bar value={c.kraft} max={c.stats.maxKraft} color="#f59e0b" height={5} />
           <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.kraft}/{c.stats.maxKraft}</span>
         </div>
+      )}
+      {c.isSpark && c.stats.maxKraft > 0 && (
+        <>
+          <div className="flex items-center gap-1 mt-0.5" title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)">
+            <Heart size={9} className={c.kraft < SPARK_HEAL_COST ? 'text-rose-400 shrink-0' : 'text-emerald-400 shrink-0'} />
+            <Bar value={c.kraft} max={c.stats.maxKraft} color={c.kraft < SPARK_HEAL_COST ? '#f43f5e' : '#10b981'} height={4} />
+            <span className="text-[9px] text-emerald-200 tabular-nums w-11 text-right">{c.kraft}%</span>
+          </div>
+          <div className="flex items-center gap-1 mt-0.5" title="Kraftentzugs-Leiste (+30 % bei Execute)">
+            <Zap size={9} className={c.drainKraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
+            <Bar value={c.drainKraft} max={c.stats.maxKraft} color={c.drainKraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={4} />
+            <span className="text-[9px] text-amber-200 tabular-nums w-11 text-right">{c.drainKraft}%</span>
+          </div>
+        </>
       )}
       <StatusBadges statuses={c.statuses} />
       {preview && (
@@ -136,15 +151,15 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
   if (actionId === 'spark_heal') {
     if (target.status === 'dizzy') {
       return target.hp <= 0
-        ? `Stabilisieren (+35–60 % bis Aufstehen) · −${SPARK_HEAL_COST} Kraft`
-        : `Heilen (20–30 % LP) + Stabilisieren · −${SPARK_HEAL_COST} Kraft`;
+        ? `Stabilisieren (+35–60 % bis Aufstehen) · −${SPARK_HEAL_COST} Heil-Kraft`
+        : `Heilen (20–30 % LP) + Stabilisieren · −${SPARK_HEAL_COST} Heil-Kraft`;
     }
-    return `Heilen (20–30 % LP) · −${SPARK_HEAL_COST} Kraft`;
+    return `Heilen (20–30 % LP) · −${SPARK_HEAL_COST} Heil-Kraft`;
   }
   if (actionId === 'spark_drain') {
-    if (target.status === 'dizzy') return `GNADENSTOSS (+${SPARK_FINISHER_RECHARGE} Kraft) · 0 AP`;
+    if (target.status === 'dizzy') return `GNADENSTOSS (Finish +30 % Heil / Execute +30 % Entzug) · 0 AP`;
     const real = Math.max(0, Math.round(SPARK_DRAIN * (1 - target.stats.kraftResist)));
-    return `−${real} Kraft (Spark −${SPARK_DRAIN_COST}) · 0 AP`;
+    return `−${real} Kraft (Spark −${SPARK_DRAIN_COST} Entzug) · 0 AP`;
   }
 
   const ab = actionId === 'ability' ? abilityOf(actor) : undefined;
@@ -338,17 +353,28 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     ? 'bg-amber-950/90 border-amber-400 text-amber-100 hover:bg-amber-900 cursor-pointer'
                     : 'bg-gray-950/80 border-gray-700 text-gray-400 cursor-default'
                 }`}
-                title="Spark hat 1 kostenlose Aktion (0 AP) pro Zug: Heilen (kostet Kraft), Kraft entziehen (kostet Kraft) oder Gnadenstoß an wankendem Gegner (lädt Kraft auf)."
+                title="Spark hat 1 kostenlose Aktion (0 AP) pro Zug: Heilen (Heil-Leiste), Kraft entziehen (Entzugs-Leiste) oder Gnadenstoß an wankendem Gegner (Finish +30 % Heil / Execute +30 % Entzug)."
               >
                 <Sparkles size={13} className={!s.sparkActionUsed && playerTurn ? 'text-amber-300 animate-pulse' : 'text-gray-500'} />
                 Spark: {!s.sparkActionUsed ? 'Aktion frei (0 AP)' : 'genutzt'}
                 <span className="text-gray-300 font-semibold ml-1">{spark.hp}/{spark.stats.maxHp} LP</span>
                 {spark.stats.maxKraft > 0 && (
-                  <span className={`font-semibold ml-1 flex items-center gap-0.5 ${spark.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-300'}`}>
-                    <Zap size={11} />
-                    {spark.kraft}/{spark.stats.maxKraft} Kraft
-                    {spark.kraft < SPARK_DRAIN_COST && <span className="text-[10px] text-rose-400 font-normal ml-0.5">(Finisher lädt auf)</span>}
-                  </span>
+                  <>
+                    <span
+                      className={`font-semibold ml-1 flex items-center gap-0.5 ${spark.kraft < SPARK_HEAL_COST ? 'text-rose-300' : 'text-emerald-300'}`}
+                      title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)"
+                    >
+                      <Heart size={11} />
+                      {spark.kraft}%
+                    </span>
+                    <span
+                      className={`font-semibold ml-1 flex items-center gap-0.5 ${spark.drainKraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-300'}`}
+                      title="Kraftentzugs-Leiste (+30 % bei Execute)"
+                    >
+                      <Zap size={11} />
+                      {spark.drainKraft}%
+                    </span>
+                  </>
                 )}
               </button>
             )}
@@ -385,12 +411,21 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     <span className="text-[10px] text-gray-300 tabular-nums w-14 text-right">{h.hp}/{h.stats.maxHp}</span>
                   </div>
                   {h.isSpark && h.stats.maxKraft > 0 && (
-                    <div className="flex items-center gap-1.5 mt-1">
-                      <Zap size={10} className={h.kraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
-                      <Bar value={h.kraft} max={h.stats.maxKraft} color={h.kraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={5} />
-                      <span className={`text-[10px] tabular-nums w-14 text-right ${h.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
-                        {h.kraft}/{h.stats.maxKraft}
-                      </span>
+                    <div className="space-y-1 mt-1">
+                      <div className="flex items-center gap-1.5" title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)">
+                        <Heart size={10} className={h.kraft < SPARK_HEAL_COST ? 'text-rose-400 shrink-0' : 'text-emerald-400 shrink-0'} />
+                        <Bar value={h.kraft} max={h.stats.maxKraft} color={h.kraft < SPARK_HEAL_COST ? '#f43f5e' : '#10b981'} height={4} />
+                        <span className={`text-[9px] tabular-nums w-14 text-right ${h.kraft < SPARK_HEAL_COST ? 'text-rose-300' : 'text-emerald-200'}`}>
+                          Heil {h.kraft}%
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5" title="Kraftentzugs-Leiste (+30 % bei Execute)">
+                        <Zap size={10} className={h.drainKraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
+                        <Bar value={h.drainKraft} max={h.stats.maxKraft} color={h.drainKraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={4} />
+                        <span className={`text-[9px] tabular-nums w-14 text-right ${h.drainKraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
+                          Entz {h.drainKraft}%
+                        </span>
+                      </div>
                     </div>
                   )}
                   <StatusBadges statuses={h.statuses} />
@@ -467,9 +502,9 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                         : id === 'move'
                           ? 'Bewegen (1 AP): 1 Feld auf dem 3×3-Grid bewegen oder Platz mit Verbündetem tauschen.'
                           : id === 'spark_heal'
-                            ? `Heilen (0 AP, −${SPARK_HEAL_COST} Spark-Kraft): Heilt Verbündeten oder stabilisiert wankenden Gefährten.`
+                            ? `Heilen (0 AP, −${SPARK_HEAL_COST} Heil-Kraft): Heilt Verbündeten oder stabilisiert wankenden Gefährten.`
                             : id === 'spark_drain'
-                              ? `Kraft entziehen (0 AP): Kostet ${SPARK_DRAIN_COST} Kraft bei aktivem Gegner. Gegen wankenden Gegner: kostenloser Gnadenstoß (+${SPARK_FINISHER_RECHARGE} Kraft).`
+                              ? `Kraft entziehen (0 AP): Kostet ${SPARK_DRAIN_COST} Entzugs-Kraft bei aktivem Gegner. Gegen wankenden Gegner: kostenloser Gnadenstoß (Finish +${SPARK_FINISHER_RECHARGE} % Heil / Execute +${SPARK_FINISHER_RECHARGE} % Entzug).`
                               : meta.label;
                     return (
                       <button
@@ -512,6 +547,114 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                           : 'Figur → Aktion → Ziel. Spark hat jede Runde 1 kostenlose Aktion (0 AP).'}
                 </div>
               </div>
+            </div>
+          )}
+          {/* Finish / Execute / Nichts Choice Modal */}
+          {ui.finisherPrompt && (
+            <div className="absolute inset-0 z-[260] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 pointer-events-auto">
+              <div className="bg-gray-950/95 border border-gray-700 rounded-2xl shadow-2xl max-w-md w-full p-5 space-y-4">
+                <div className="text-center space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-widest text-rose-400">
+                    Gnadenstoß · {ui.finisherPrompt.actorName} → {ui.finisherPrompt.targetName}
+                  </div>
+                  <h3 className="text-lg font-extrabold text-white">Wie willst du den Gegner besiegen?</h3>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => api.chooseFinisher('finish')}
+                    className="w-full p-3 rounded-xl bg-rose-950/75 hover:bg-rose-800/85 border border-rose-500/70 text-left transition-all flex items-center justify-between gap-3 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Sparkles size={18} className="text-rose-300 shrink-0" />
+                      <div>
+                        <div className="text-sm font-bold text-rose-100">Finish</div>
+                        <div className="text-[11px] text-rose-200/80">
+                          {ui.finisherPrompt.isSpark
+                            ? 'Lädt Heil- & Wiederbelebungs-Leiste um +30 % auf'
+                            : 'Explicit-Finisher ausführen'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      {ui.finisherPrompt.isSpark && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-900/90 border border-emerald-500/60 text-emerald-200 text-[10px] font-bold">
+                          +30 % Heil
+                        </span>
+                      )}
+                      {ui.finisherPrompt.hasFinishVideo && (
+                        <span className="px-2 py-0.5 rounded bg-rose-900/90 border border-rose-400/60 text-rose-100 text-[10px] font-semibold flex items-center gap-1">
+                          <Film size={10} /> Explicit
+                        </span>
+                      )}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => api.chooseFinisher('execute')}
+                    className="w-full p-3 rounded-xl bg-amber-950/75 hover:bg-amber-800/85 border border-amber-500/70 text-left transition-all flex items-center justify-between gap-3 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Skull size={18} className="text-amber-300 shrink-0" />
+                      <div>
+                        <div className="text-sm font-bold text-amber-100">Execute</div>
+                        <div className="text-[11px] text-amber-200/80">
+                          {ui.finisherPrompt.isSpark
+                            ? 'Lädt Kraftentzugs-Leiste um +30 % auf'
+                            : 'RG-18-Execute ausführen'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      {ui.finisherPrompt.isSpark && (
+                        <span className="px-2 py-0.5 rounded bg-amber-900/90 border border-amber-400/60 text-amber-100 text-[10px] font-bold">
+                          +30 % Entzug
+                        </span>
+                      )}
+                      {ui.finisherPrompt.hasExecuteVideo && (
+                        <span className="px-2 py-0.5 rounded bg-amber-900/90 border border-amber-400/60 text-amber-100 text-[10px] font-semibold flex items-center gap-1">
+                          <Film size={10} /> RG 18
+                        </span>
+                      )}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => api.chooseFinisher('none')}
+                    className="w-full p-2.5 rounded-xl bg-gray-900 hover:bg-gray-800 border border-gray-700 text-left transition-all flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <Ban size={16} className="text-gray-400 shrink-0" />
+                    <div>
+                      <div className="text-xs font-bold text-gray-200">Nichts</div>
+                      <div className="text-[11px] text-gray-400">Normaler KO ohne Finisher-Video</div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Fullscreen Finisher Video Overlay */}
+          {ui.activeVideoSrc && (
+            <div className="absolute inset-0 z-[280] bg-black flex items-center justify-center pointer-events-auto">
+              <AsyncVideo
+                src={ui.activeVideoSrc}
+                autoPlay
+                playsInline
+                onEnded={() => api.finishVideo()}
+                onError={() => api.finishVideo()}
+                className="w-full h-full object-contain"
+              />
+              <button
+                type="button"
+                onClick={() => api.finishVideo()}
+                className="absolute bottom-8 right-8 bg-white/15 hover:bg-white/30 text-white px-5 py-2.5 rounded-full backdrop-blur-md flex items-center gap-2 font-bold text-sm border border-white/30 transition-all cursor-pointer"
+              >
+                <SkipForward size={18} fill="currentColor" /> Video überspringen
+              </button>
             </div>
           )}
         </>

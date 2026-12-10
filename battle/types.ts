@@ -47,7 +47,10 @@ export interface Combatant {
   isSpark: boolean;
   stats: ResolvedStats;
   hp: number;
+  /** Enemies: remaining Kraft. Spark: Heal & Revive bar (0..maxKraft, +30 % on Finish). */
   kraft: number;
+  /** Spark only: Kraft-Drain bar (0..maxKraft, +30 % on Execute). 0 for non-Spark. */
+  drainKraft: number;
   status: CombatantStatus;
   pos: GridPos;
   /** Incoming damage factor from own block (1 = none). Expires at own turn start */
@@ -93,6 +96,8 @@ export interface BattleState {
   dizzyCounter: number;
 }
 
+export type FinisherChoice = 'finish' | 'execute' | 'none';
+
 export interface BattleAction {
   actorId: string;
   actionId: ActionId;
@@ -100,6 +105,8 @@ export interface BattleAction {
   targetId?: string;
   /** Destination tile on own 3x3 grid (required for actionId === 'move') */
   targetPos?: GridPos;
+  /** Optional immediate finisher choice for Spark dizzy kills (else applied via applySparkFinisherChoice) */
+  finisherChoice?: FinisherChoice;
 }
 
 export type BattleEvent =
@@ -111,7 +118,7 @@ export type BattleEvent =
   | { type: 'guard_set'; guardianId: string; targetId: string; chance: number }
   | { type: 'intercept'; guardianId: string; protectedId: string; attackerId: string; success: boolean; chance: number }
   | { type: 'spark_heal'; targetId: string; recovery: number; delta: number; maxRecovery: number }
-  | { type: 'spark_kraft'; sparkId: string; delta: number; kraft: number; maxKraft: number }
+  | { type: 'spark_kraft'; sparkId: string; bar?: 'heal' | 'drain'; delta: number; kraft: number; maxKraft: number }
   | { type: 'revive'; id: string; hp: number }
   | { type: 'kraft'; targetId: string; amount: number; kraft: number }
   | { type: 'action'; actorId: string; actionId: ActionId; abilityId?: string; targetIds: string[]; animation: string }
@@ -140,8 +147,10 @@ export interface CombatantInit {
   isSpark?: boolean;
   stats: ResolvedStats;
   pos: GridPos;
-  /** Enemies & Spark: starting Kraft (persisted across fights in a dungeon run). Default maxKraft */
+  /** Enemies: starting Kraft. Spark: starting Heal/Revive bar (persisted across fights). Default maxKraft */
   kraft?: number;
+  /** Spark only: starting Drain bar (persisted across fights). Default maxKraft */
+  drainKraft?: number;
   /** Optional initial status for companions who stayed defeated when Spark lacked revive Kraft */
   initialStatus?: 'active' | 'defeated';
   placementId?: string;

@@ -2,16 +2,18 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Box, Copy, Eye, Film, Plus, Shield, Skull, Sparkles, Swords, Trash2, Upload, Zap,
 } from 'lucide-react';
-import type { AttackRange, BattleStats, EnemyArchetype, EnemyTemplate } from '../types';
+import type { AssetItem, AttackRange, BattleStats, EnemyArchetype, EnemyTemplate } from '../types';
 import { ENEMY_ARCHETYPES, buildEnemyStatsForTier, getEnemyArchetypeDef } from '../battle/classes';
 import { SPARK_DRAIN } from '../battle/config';
 import { saveAsset } from '../utils/assetStore';
 import { optimizeGlbBlob } from '../utils/optimizeGlb';
 import { Model3dAnimationModal } from './battle/CharacterModel3dAnimations';
+import { BattleVideoEditorSection } from './battle/BattleVideoEditorSection';
 import { AbilityBuilder } from './AbilityBuilder';
 
 interface EnemyEditorProps {
   enemies: EnemyTemplate[];
+  assets?: AssetItem[];
   onUpdateEnemies: (next: EnemyTemplate[]) => void;
 }
 
@@ -24,7 +26,7 @@ const ARCHETYPE_BADGE: Record<EnemyArchetype, string> = {
   boss: 'bg-red-950/90 border-red-400/80 text-red-100',
 };
 
-export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, onUpdateEnemies }) => {
+export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, assets = [], onUpdateEnemies }) => {
   const [selectedId, setSelectedId] = useState<string | null>(() => enemies[0]?.id ?? null);
   const [animModalOpen, setAnimModalOpen] = useState(false);
   const [uploadingGlb, setUploadingGlb] = useState(false);
@@ -538,6 +540,13 @@ export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, onUpdateEnemi
                 )}
               </div>
             </div>
+
+            {/* Battle Finisher Videos (RG 18 / Explicit) */}
+            <BattleVideoEditorSection
+              value={selected.battleVideos}
+              assets={assets}
+              onChange={(battleVideos) => updateSelected({ battleVideos })}
+            />
 
             {/* Optional Lore / Notes */}
             <div>

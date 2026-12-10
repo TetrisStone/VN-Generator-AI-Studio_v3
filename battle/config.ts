@@ -28,12 +28,14 @@ export const SHIELDWALL_CHANCE_BY_DIST: Record<number, number> = {
   4: 0.45,
 };
 
-/** Spark 0-AP active actions (1 per player turn) & Spark Kraft economy */
+/** Spark 0-AP active actions (1 per player turn) & Spark 2-bar Kraft economy */
 export const SPARK_DRAIN = 30;
 export const SPARK_HEAL_COST = 20;
 export const SPARK_DRAIN_COST = 15;
 export const SPARK_POST_BATTLE_REVIVE_COST = 25;
-export const SPARK_FINISHER_RECHARGE = 35;
+/** Finisher recharge ratio (+30 % of max bar: Finish -> Heal/Revive bar, Execute -> Drain bar) */
+export const SPARK_FINISHER_RECHARGE_RATIO = 0.3;
+export const SPARK_FINISHER_RECHARGE = 30;
 export const SPARK_HEAL_ACTIVE_MIN = 0.2;
 export const SPARK_HEAL_ACTIVE_MAX = 0.3;
 export const SPARK_HEAL_DIZZY_MIN = 35;

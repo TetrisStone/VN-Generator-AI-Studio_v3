@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  actionUnavailableReason, applyAction, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
+  actionUnavailableReason, applyAction, applySparkFinisherChoice, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
   distanceDamageFactor, endTurn, enemyPersistence, getCombatant, hasAnyValidAction, hasCover,
   previewDamage, resolvePostBattlePartyState, sameGridDistance, shieldwallInterceptChance, startTurn, validateAction, validMoveTiles,
 } from '../engine';
@@ -458,8 +458,8 @@ test('pure heal ability (mend) excludes full-HP allies and enemy AI skips warcry
   assert.equal(dCryFirst.action?.actionId, 'ability');
 });
 
-// ---------------------------------------------------------------- Spark Kraft economy
-test('Spark Kraft drains on heal & active drain, blocks when empty, and recharges on free finisher', () => {
+// ---------------------------------------------------------------- Spark 2-bar Kraft economy
+test('Spark uses separate Heal/Revive and Drain bars, blocks when empty, and recharges +30 % on Finish/Execute', () => {
   const s0 = createBattle(
     [hero('h1', 0), spark(), enemy('e1', 0), enemy('e2', 1)],
     'hero',
@@ -468,53 +468,60 @@ test('Spark Kraft drains on heal & active drain, blocks when empty, and recharge
   let s = startTurn(s0).state;
   const maxK = getCombatant(s, 'spark')!.stats.maxKraft;
   assert.equal(getCombatant(s, 'spark')!.kraft, maxK);
+  assert.equal(getCombatant(s, 'spark')!.drainKraft, maxK);
   assert.ok(maxK >= 100);
 
-  // 1. Heal costs SPARK_HEAL_COST and emits spark_kraft
+  // 1. Heal costs SPARK_HEAL_COST from Heal bar (kraft) without touching drainKraft
   s = patch(s, 'h1', { hp: 50 });
   const rHeal = applyAction(s, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' });
   assert.equal(getCombatant(rHeal.state, 'spark')!.kraft, maxK - SPARK_HEAL_COST);
-  assert.ok(rHeal.events.some(e => e.type === 'spark_kraft' && e.delta === -SPARK_HEAL_COST));
+  assert.equal(getCombatant(rHeal.state, 'spark')!.drainKraft, maxK);
+  assert.ok(rHeal.events.some(e => e.type === 'spark_kraft' && e.bar === 'heal' && e.delta === -SPARK_HEAL_COST));
 
-  // 2. Drain on active enemy costs SPARK_DRAIN_COST and emits spark_kraft
+  // 2. Drain on active enemy costs SPARK_DRAIN_COST from Drain bar (drainKraft) without touching Heal bar
   let s2 = endTurn(endTurn(rHeal.state).state).state;
-  const beforeDrain = getCombatant(s2, 'spark')!.kraft;
+  const beforeHeal = getCombatant(s2, 'spark')!.kraft;
+  const beforeDrain = getCombatant(s2, 'spark')!.drainKraft;
   const rDrain = applyAction(s2, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' });
-  assert.equal(getCombatant(rDrain.state, 'spark')!.kraft, beforeDrain - SPARK_DRAIN_COST);
-  assert.ok(rDrain.events.some(e => e.type === 'spark_kraft' && e.delta === -SPARK_DRAIN_COST));
+  assert.equal(getCombatant(rDrain.state, 'spark')!.kraft, beforeHeal);
+  assert.equal(getCombatant(rDrain.state, 'spark')!.drainKraft, beforeDrain - SPARK_DRAIN_COST);
+  assert.ok(rDrain.events.some(e => e.type === 'spark_kraft' && e.bar === 'drain' && e.delta === -SPARK_DRAIN_COST));
 
-  // 3. When Spark Kraft is 0: heal & active drain are blocked, Spark does NOT become dizzy
+  // 3. When both Spark bars are 0: heal & active drain are blocked, Spark does NOT become dizzy
   let sEmpty = endTurn(endTurn(rDrain.state).state).state;
-  sEmpty = patch(patch(sEmpty, 'spark', { kraft: 0 }), 'h1', { hp: 50 });
+  sEmpty = patch(patch(sEmpty, 'spark', { kraft: 0, drainKraft: 0 }), 'h1', { hp: 50 });
   assert.equal(getCombatant(sEmpty, 'spark')!.status, 'active');
-  assert.match(actionUnavailableReason(sEmpty, 'spark', 'spark_heal')!, /Nicht genug Kraft/);
-  assert.match(actionUnavailableReason(sEmpty, 'spark', 'spark_drain')!, /Nicht genug Kraft/);
-  assert.match(validateAction(sEmpty, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' })!, /Nicht genug Kraft/);
-  assert.match(validateAction(sEmpty, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' })!, /Nicht genug Kraft/);
+  assert.match(actionUnavailableReason(sEmpty, 'spark', 'spark_heal')!, /Heil-Kraft/);
+  assert.match(actionUnavailableReason(sEmpty, 'spark', 'spark_drain')!, /Entzugs-Kraft/);
+  assert.match(validateAction(sEmpty, { actorId: 'spark', actionId: 'spark_heal', targetId: 'h1' })!, /Heil-Kraft/);
+  assert.match(validateAction(sEmpty, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' })!, /Entzugs-Kraft/);
 
-  // At 0 AP with 0 Spark Kraft and no dizzy enemies -> hasAnyValidAction is false (no turn deadlock)
+  // At 0 AP with 0 Spark bars and no dizzy enemies -> hasAnyValidAction is false (no turn deadlock)
   const sNoAp = { ...sEmpty, ap: 0 };
   assert.equal(hasAnyValidAction(sNoAp), false);
 
-  // 4. Even at 0 Spark Kraft, finishing a dizzy enemy is FREE and recharges +SPARK_FINISHER_RECHARGE
+  // 4. Even at 0 bars, finishing a dizzy enemy is FREE:
+  //    Finish -> +30 % Heal/Revive bar, Execute -> +30 % Drain bar
   const sFin = patch(sNoAp, 'e1', { status: 'dizzy', hp: 0 });
   assert.equal(hasAnyValidAction(sFin), true);
   assert.equal(actionUnavailableReason(sFin, 'spark', 'spark_drain'), null);
-  // Active e2 is still NOT valid at 0 Kraft, only dizzy e1 is
-  assert.match(validateAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e2' })!, /Nicht genug Kraft/);
+  assert.match(validateAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e2' })!, /Entzugs-Kraft/);
   assert.equal(validateAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' }), null);
 
-  const rFin = applyAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1' });
+  const rFin = applyAction(sFin, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e1', finisherChoice: 'finish' });
   assert.ok(rFin.events.some(e => e.type === 'coup_de_grace' && e.targetId === 'e1'));
-  assert.ok(rFin.events.some(e => e.type === 'spark_kraft' && e.delta === SPARK_FINISHER_RECHARGE));
+  assert.ok(rFin.events.some(e => e.type === 'spark_kraft' && e.bar === 'heal' && e.delta === SPARK_FINISHER_RECHARGE));
   assert.equal(getCombatant(rFin.state, 'spark')!.kraft, SPARK_FINISHER_RECHARGE);
+  assert.equal(getCombatant(rFin.state, 'spark')!.drainKraft, 0);
 
-  // 5. Finisher recharge is capped at maxKraft
+  // 5. Execute via applySparkFinisherChoice recharges Drain bar (+30 %, capped at maxKraft)
   let sCap = endTurn(endTurn(rFin.state).state).state;
-  sCap = patch(patch(sCap, 'spark', { kraft: maxK - 10 }), 'e2', { status: 'dizzy', hp: 0 });
+  sCap = patch(patch(sCap, 'spark', { drainKraft: maxK - 10 }), 'e2', { status: 'dizzy', hp: 0 });
   const rCap = applyAction(sCap, { actorId: 'spark', actionId: 'spark_drain', targetId: 'e2' });
-  assert.equal(getCombatant(rCap.state, 'spark')!.kraft, maxK);
-  assert.ok(rCap.events.some(e => e.type === 'spark_kraft' && e.delta === 10));
+  assert.equal(getCombatant(rCap.state, 'spark')!.drainKraft, maxK - 10);
+  const rExec = applySparkFinisherChoice(rCap.state, 'spark', 'execute');
+  assert.equal(getCombatant(rExec.state, 'spark')!.drainKraft, maxK);
+  assert.ok(rExec.events.some(e => e.type === 'spark_kraft' && e.bar === 'drain' && e.delta === 10));
 });
 
 test('post-battle party state: Victory auto-revives fallen companions using Spark Kraft; Defeat respawns all with 0 Kraft', () => {

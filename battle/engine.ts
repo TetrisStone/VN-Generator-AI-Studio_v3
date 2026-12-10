@@ -5,7 +5,7 @@ import {
   ACTION_AP, AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, CRIT_MULT, DEF_CONSTANT,
   DEFAULT_ENEMY_COOLDOWN, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET, HARD_HIT_DIZZY_RATIO,
   HEAVY_MULT, MAX_AP_WITH_CARRYOVER, MELEE_FALLOFF_PER_TILE, MELEE_MIN_FACTOR, NORMAL_MULT,
-  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE,
+  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE_RATIO,
   SPARK_HEAL_ACTIVE_MAX, SPARK_HEAL_ACTIVE_MIN, SPARK_HEAL_COST, SPARK_HEAL_DIZZY_MAX,
   SPARK_HEAL_DIZZY_MIN, SPARK_POST_BATTLE_REVIVE_COST, STRATEGIST_MAX_CARRYOVER, VARIANCE,
   WIPE_MIN_KRAFT_FLAT, WIPE_MIN_KRAFT_RATIO,
@@ -14,7 +14,7 @@ import { resolveAbility, type AbilityDef } from './abilities';
 import { Rng } from './rng';
 import type {
   ActionId, ActionResult, BattleAction, BattleEvent, BattleState, Combatant, CombatantInit,
-  DizzyReason, GridPos, Outcome, Side, SparkDrainShape, StatusKind,
+  DizzyReason, FinisherChoice, GridPos, Outcome, Side, SparkDrainShape, StatusKind,
 } from './types';
 
 export function abilityOf(actor: Pick<Combatant, 'stats' | 'side'>): AbilityDef | undefined {
@@ -77,6 +77,11 @@ export function canSparkAfford(spark: Pick<Combatant, 'kraft' | 'stats'>, cost: 
   return spark.kraft >= cost;
 }
 
+export function canSparkAffordDrain(spark: Pick<Combatant, 'drainKraft' | 'stats'>, cost: number): boolean {
+  if (cost <= 0 || spark.stats.maxKraft <= 0) return true;
+  return spark.drainKraft >= cost;
+}
+
 const isSparkDrainable = (e: Combatant, canDrainActive = true): boolean =>
   e.status === 'dizzy' || (canDrainActive && e.status === 'active' && e.stats.maxKraft > 0);
 
@@ -122,6 +127,7 @@ export function createCombatant(init: CombatantInit): Combatant {
   const isSpark = !!init.isSpark;
   const maxKraft = init.side === 'enemy' || isSpark ? init.stats.maxKraft : 0;
   const kraft = maxKraft > 0 ? Math.max(0, Math.min(maxKraft, init.kraft ?? maxKraft)) : 0;
+  const drainKraft = isSpark && maxKraft > 0 ? Math.max(0, Math.min(maxKraft, init.drainKraft ?? maxKraft)) : 0;
   const preDefeated = !isSpark && init.initialStatus === 'defeated';
   return {
     id: init.id,
@@ -131,6 +137,7 @@ export function createCombatant(init: CombatantInit): Combatant {
     stats: { ...init.stats, maxKraft },
     hp: preDefeated ? 0 : init.stats.maxHp,
     kraft,
+    drainKraft,
     status: preDefeated ? 'defeated' : (init.side === 'enemy' && maxKraft > 0 && kraft <= 0 ? 'dizzy' : 'active'),
     pos: { ...init.pos },
     damageFactor: 1,
@@ -245,7 +252,7 @@ export function resolveTargets(s: BattleState, actor: Combatant, actionId: Actio
     return pickOne(pool);
   }
   if (actionId === 'spark_drain') {
-    const canDrainActive = canSparkAfford(actor, SPARK_DRAIN_COST);
+    const canDrainActive = canSparkAffordDrain(actor, SPARK_DRAIN_COST);
     const drainable = enemiesOf(s).filter(e => isSparkDrainable(e, canDrainActive));
     const primary = drainable.find(e => e.id === targetId);
     if (!primary) return null;
@@ -307,7 +314,7 @@ export function validTargets(s: BattleState, actorId: string, actionId: ActionId
     return s.combatants.filter(c => c.side === actor.side && !c.isSpark && (c.status === 'dizzy' || (c.status === 'active' && c.hp < c.stats.maxHp)));
   }
   if (actionId === 'spark_drain') {
-    const canDrainActive = canSparkAfford(actor, SPARK_DRAIN_COST);
+    const canDrainActive = canSparkAffordDrain(actor, SPARK_DRAIN_COST);
     return enemiesOf(s).filter(e => isSparkDrainable(e, canDrainActive));
   }
   const ab = abilityOf(actor);
@@ -335,12 +342,12 @@ export function validateAction(s: BattleState, action: BattleAction): string | n
     if (!isSparkAction) return 'Spark kann nur Heilen oder Kraft entziehen.';
     if (s.sparkActionUsed) return 'Spark hat in diesem Zug bereits gehandelt.';
     if (action.actionId === 'spark_heal' && !canSparkAfford(actor, SPARK_HEAL_COST)) {
-      return `Nicht genug Kraft (${actor.kraft}/${SPARK_HEAL_COST}) — wankende Gegner finishen zum Aufladen.`;
+      return `Nicht genug Heil-Kraft (${actor.kraft}/${SPARK_HEAL_COST}) — Gegner mit Finish besiegen lädt +30 % auf.`;
     }
-    if (action.actionId === 'spark_drain' && !canSparkAfford(actor, SPARK_DRAIN_COST)) {
+    if (action.actionId === 'spark_drain' && !canSparkAffordDrain(actor, SPARK_DRAIN_COST)) {
       const t = action.targetId ? getCombatant(s, action.targetId) : undefined;
       if (!t || t.status !== 'dizzy') {
-        return `Nicht genug Kraft (${actor.kraft}/${SPARK_DRAIN_COST}) — nur wankende Gegner können gefinished werden.`;
+        return `Nicht genug Entzugs-Kraft (${actor.drainKraft}/${SPARK_DRAIN_COST}) — nur wankende Gegner können gefinished werden.`;
       }
     }
     if (!resolveTargets(s, actor, action.actionId, action.targetId)) return 'Ungültiges Ziel.';
@@ -383,13 +390,13 @@ export function actionUnavailableReason(s: BattleState, actorId: string, actionI
     if (!isSparkAction) return 'Nur für Kämpfer.';
     if (s.sparkActionUsed) return 'Spark-Aktion in diesem Zug bereits genutzt.';
     if (actionId === 'spark_heal' && !canSparkAfford(actor, SPARK_HEAL_COST)) {
-      return `Nicht genug Kraft (${actor.kraft}/${SPARK_HEAL_COST}) — Gegner finishen lädt auf.`;
+      return `Nicht genug Heil-Kraft (${actor.kraft}/${SPARK_HEAL_COST}) — Finish lädt +30 % auf.`;
     }
     const pool = validTargets(s, actor.id, actionId);
     if (pool.length === 0) {
       if (actionId === 'spark_heal') return 'Alle Verbündeten haben volle LP.';
-      if (!canSparkAfford(actor, SPARK_DRAIN_COST)) {
-        return `Nicht genug Kraft (${actor.kraft}/${SPARK_DRAIN_COST}) — wankende Gegner finishen zum Aufladen.`;
+      if (!canSparkAffordDrain(actor, SPARK_DRAIN_COST)) {
+        return `Nicht genug Entzugs-Kraft (${actor.drainKraft}/${SPARK_DRAIN_COST}) — Execute lädt +30 % auf.`;
       }
       return 'Kein gültiges Ziel.';
     }
@@ -852,6 +859,7 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
           ev.push({
             type: 'spark_kraft',
             sparkId: actor.id,
+            bar: 'heal',
             delta: actor.kraft - beforeK,
             kraft: actor.kraft,
             maxKraft: actor.stats.maxKraft,
@@ -883,27 +891,46 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
         ev.push({ type: 'heal', targetId: t.id, amount: t.hp - before, hp: t.hp });
       }
     } else {
-      const beforeK = actor.kraft;
+      const beforeDrain = actor.drainKraft;
+      const beforeHeal = actor.kraft;
       const drainsActive = targets.some(e => e.status !== 'dizzy');
       if (drainsActive && actor.stats.maxKraft > 0) {
-        actor.kraft = Math.max(0, actor.kraft - SPARK_DRAIN_COST);
+        actor.drainKraft = Math.max(0, actor.drainKraft - SPARK_DRAIN_COST);
       }
+      let finisherKills = 0;
       for (const e of targets) {
         if (e.status === 'dizzy') {
           ev.push({ type: 'coup_de_grace', targetId: e.id, sourceId: actor.id });
           setDefeated(e, ev);
-          if (actor.stats.maxKraft > 0) {
-            actor.kraft = Math.min(actor.stats.maxKraft, actor.kraft + SPARK_FINISHER_RECHARGE);
-          }
+          finisherKills++;
         } else {
           drainKraft(s, e, SPARK_DRAIN, ev);
         }
       }
-      if (actor.stats.maxKraft > 0 && actor.kraft !== beforeK) {
+      if (finisherKills > 0 && action.finisherChoice && actor.stats.maxKraft > 0) {
+        const recharge = Math.round(actor.stats.maxKraft * SPARK_FINISHER_RECHARGE_RATIO) * finisherKills;
+        if (action.finisherChoice === 'finish') {
+          actor.kraft = Math.min(actor.stats.maxKraft, actor.kraft + recharge);
+        } else if (action.finisherChoice === 'execute') {
+          actor.drainKraft = Math.min(actor.stats.maxKraft, actor.drainKraft + recharge);
+        }
+      }
+      if (actor.stats.maxKraft > 0 && actor.drainKraft !== beforeDrain) {
         ev.push({
           type: 'spark_kraft',
           sparkId: actor.id,
-          delta: actor.kraft - beforeK,
+          bar: 'drain',
+          delta: actor.drainKraft - beforeDrain,
+          kraft: actor.drainKraft,
+          maxKraft: actor.stats.maxKraft,
+        });
+      }
+      if (actor.stats.maxKraft > 0 && actor.kraft !== beforeHeal) {
+        ev.push({
+          type: 'spark_kraft',
+          sparkId: actor.id,
+          bar: 'heal',
+          delta: actor.kraft - beforeHeal,
           kraft: actor.kraft,
           maxKraft: actor.stats.maxKraft,
         });
@@ -982,21 +1009,71 @@ export function enemyPersistence(
 }
 
 export interface PostBattlePartyState {
-  /** Remaining Spark Kraft for the current dungeon run (undefined if Spark is not in party) */
+  /** Remaining Spark Heal/Revive bar for the current dungeon run (undefined if Spark is not in party) */
   sparkKraft: number | undefined;
+  /** Remaining Spark Drain bar for the current dungeon run (undefined if Spark is not in party) */
+  sparkDrainKraft: number | undefined;
   /** Companion characterIds (or combatant ids) who stay defeated because Spark lacked Kraft to revive them */
   defeatedHeroIds: string[];
   /** Companions automatically revived by Spark after victory */
   revivedHeroIds: string[];
-  /** Total Spark Kraft spent on automatic post-battle revivals */
+  /** Total Spark Heal/Revive Kraft spent on automatic post-battle revivals */
   reviveCostTotal: number;
 }
 
 /**
- * Resolves Spark's remaining Kraft and fallen companion status after a fight:
- * - Defeat (Spark died -> full party respawn): ALWAYS revives all companions; Spark's Kraft is reset to 0.
- * - Victory: Spark automatically spends `SPARK_POST_BATTLE_REVIVE_COST` per defeated companion.
- *   Companions that cannot be paid for remain defeated until Spark recharges Kraft (or full respawn / dungeon exit).
+ * Applies Spark's +30 % bar recharge after a dizzy finisher choice:
+ * - 'finish'  -> +30 % Heal / Revive bar (`kraft`)
+ * - 'execute' -> +30 % Drain bar (`drainKraft`)
+ * - 'none'    -> no recharge
+ */
+export function applySparkFinisherChoice(
+  state: BattleState,
+  sparkId: string,
+  choice: FinisherChoice
+): ActionResult {
+  const s = structuredClone(state);
+  const ev: BattleEvent[] = [];
+  if (choice === 'none') return { state: s, events: ev };
+
+  const spark = getCombatant(s, sparkId);
+  if (!spark || !spark.isSpark || spark.stats.maxKraft <= 0) return { state: s, events: ev };
+
+  const recharge = Math.round(spark.stats.maxKraft * SPARK_FINISHER_RECHARGE_RATIO);
+  if (choice === 'finish') {
+    const before = spark.kraft;
+    spark.kraft = Math.min(spark.stats.maxKraft, spark.kraft + recharge);
+    if (spark.kraft !== before) {
+      ev.push({
+        type: 'spark_kraft',
+        sparkId: spark.id,
+        bar: 'heal',
+        delta: spark.kraft - before,
+        kraft: spark.kraft,
+        maxKraft: spark.stats.maxKraft,
+      });
+    }
+  } else if (choice === 'execute') {
+    const before = spark.drainKraft;
+    spark.drainKraft = Math.min(spark.stats.maxKraft, spark.drainKraft + recharge);
+    if (spark.drainKraft !== before) {
+      ev.push({
+        type: 'spark_kraft',
+        sparkId: spark.id,
+        bar: 'drain',
+        delta: spark.drainKraft - before,
+        kraft: spark.drainKraft,
+        maxKraft: spark.stats.maxKraft,
+      });
+    }
+  }
+  return { state: s, events: ev };
+}
+
+/**
+ * Resolves Spark's remaining Heal & Drain bars and fallen companion status after a fight:
+ * - Defeat (Spark died -> full party respawn): ALWAYS revives all companions; both Spark bars reset to 0.
+ * - Victory: Spark automatically spends `SPARK_POST_BATTLE_REVIVE_COST` from its Heal/Revive bar per defeated companion.
  */
 export function resolvePostBattlePartyState(
   s: BattleState,
@@ -1004,10 +1081,22 @@ export function resolvePostBattlePartyState(
 ): PostBattlePartyState {
   const spark = sparkOf(s);
   if (!spark) {
-    return { sparkKraft: undefined, defeatedHeroIds: [], revivedHeroIds: [], reviveCostTotal: 0 };
+    return {
+      sparkKraft: undefined,
+      sparkDrainKraft: undefined,
+      defeatedHeroIds: [],
+      revivedHeroIds: [],
+      reviveCostTotal: 0,
+    };
   }
   if (outcome === 'defeat') {
-    return { sparkKraft: 0, defeatedHeroIds: [], revivedHeroIds: [], reviveCostTotal: 0 };
+    return {
+      sparkKraft: 0,
+      sparkDrainKraft: 0,
+      defeatedHeroIds: [],
+      revivedHeroIds: [],
+      reviveCostTotal: 0,
+    };
   }
   let kraft = spark.kraft;
   const revivedHeroIds: string[] = [];
@@ -1027,7 +1116,13 @@ export function resolvePostBattlePartyState(
       defeatedHeroIds.push(key);
     }
   }
-  return { sparkKraft: kraft, defeatedHeroIds, revivedHeroIds, reviveCostTotal };
+  return {
+    sparkKraft: kraft,
+    sparkDrainKraft: spark.drainKraft,
+    defeatedHeroIds,
+    revivedHeroIds,
+    reviveCostTotal,
+  };
 }
 
 /** Draws a float from the state RNG (for the AI); returns the new state */

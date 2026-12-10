@@ -101,6 +101,20 @@ export interface BattleStats {
   customAbility?: CustomAbility;
 }
 
+export type VideoContentRating = 'normal' | 'rg18' | 'explicit';
+
+export interface BattleVideoRoleLists {
+  executer?: string[];
+  victim?: string[];
+}
+
+export interface BattleVideoConfig {
+  /** Execute finisher videos (RG 18) */
+  rg18?: BattleVideoRoleLists;
+  /** Finish finisher videos (Explicit) */
+  explicit?: BattleVideoRoleLists;
+}
+
 /** Dedicated enemy template managed in the Editor's Bestiary / Enemies tab */
 export interface EnemyTemplate {
   id: string;
@@ -117,6 +131,8 @@ export interface EnemyTemplate {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  /** Finisher videos (RG 18 = Execute, Explicit = Finish) as Executer or Victim */
+  battleVideos?: BattleVideoConfig;
   updatedAt?: number;
 }
 
@@ -217,6 +233,9 @@ export interface Character {
   rig2dOffsetY?: number;
   rig2dEmotionMap?: Partial<Record<CharacterEmotion, string>>;
   rig2dTalkAnim?: string;
+
+  /** Finisher videos (RG 18 = Execute, Explicit = Finish) as Executer or Victim */
+  battleVideos?: BattleVideoConfig;
 }
 
 export interface Scene {
@@ -423,7 +442,12 @@ export interface GameSaveData {
 }
 
 // ==================== ASSET LIBRARY TYPES ====================
-export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d';
+export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d' | 'audio' | 'video';
+
+export interface VideoAssetMeta {
+  rating: VideoContentRating;
+  tags?: string[];
+}
 
 export interface CharacterAssetMeta {
   alignment?: 'gut' | 'neutral' | 'boese' | string;
@@ -441,15 +465,31 @@ export interface AssetItem {
   id: string;
   name: string;
   category: AssetCategory;
-  fileUrl: string | null; // Image/Audio/Model ID or DataURL in IndexedDB
-  assetType?: 'image' | 'audio' | 'model';
+  fileUrl: string | null; // Image/Audio/Video/Model ID or DataURL in IndexedDB
+  assetType?: 'image' | 'audio' | 'video' | 'model';
   /** Chunk/prop role for category === 'dungeon_3d' (floor 8x8m, wall 8m, door, building, prop) */
   dungeonChunkType?: DungeonChunkType;
   fileSize?: number;
   characterMeta?: CharacterAssetMeta;
   locationMeta?: LocationAssetMeta;
+  videoMeta?: VideoAssetMeta;
   assignedTo?: {
-    type: 'character_idle' | 'character_emotion' | 'character_sprite' | 'character_map' | 'scene_bg' | 'map_bg' | 'dungeon_chunk';
+    type:
+      | 'character_idle'
+      | 'character_emotion'
+      | 'character_sprite'
+      | 'character_map'
+      | 'scene_bg'
+      | 'map_bg'
+      | 'dungeon_chunk'
+      | 'scene_bgm'
+      | 'map_bgm'
+      | 'dungeon_bgm'
+      | 'dungeon_battle_bgm'
+      | 'scene_intro_video'
+      | 'dungeon_event_video'
+      | 'character_battle_video'
+      | 'enemy_battle_video';
     targetId: string;
     targetName?: string;
     emotionName?: string;
@@ -637,6 +677,8 @@ export interface DungeonZone {
   pairColorIndex?: number;
   /** For kind === 'event': optional VN story scene launched when playable */
   sceneId?: string;
+  /** For kind === 'event': optional video asset played when this event zone triggers */
+  videoSrc?: string | null;
   /** For kind === 'event': optional 1..N in-world bark lines shown when no active story scene triggers */
   barkLines?: string[];
   /** Optional speaker name for event zone barks */

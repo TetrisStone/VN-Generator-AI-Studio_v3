@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Save, Download, Upload, Check, Cpu, Sparkles, Globe, Volume2, ArrowLeft, Loader2, CheckCircle2, AlertCircle, Plug } from 'lucide-react';
+import { Save, Download, Upload, Check, Cpu, Sparkles, Globe, Volume2, ArrowLeft, Loader2, CheckCircle2, AlertCircle, Plug, ShieldAlert } from 'lucide-react';
 import { WorldInfo } from '../types';
 import { getDefaultWorkflow } from '../services/comfyService';
 import {
@@ -10,6 +10,7 @@ import {
   testOpenAiConnection,
 } from '../services/geminiService';
 import { audioManager } from '../utils/audioManager';
+import { useContentSettings } from '../utils/contentSettings';
 import { useI18n, Lang } from '../utils/i18n';
 import { OrnateFrame, FantasyButton, Panel, PageHeader } from './ui/Ornate';
 import { StorageOptimizer } from './StorageOptimizer';
@@ -34,6 +35,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
   const [quickSaveSuccess, setQuickSaveSuccess] = useState(false);
   const [bgmVol, setBgmVol] = useState(audioManager.bgmVolume);
   const [sfxVol, setSfxVol] = useState(audioManager.sfxVolume);
+  const [contentSettings, updateContentSettings] = useContentSettings();
   const [isTestingOpenAi, setIsTestingOpenAi] = useState(false);
   const [openAiTestResult, setOpenAiTestResult] = useState<OpenAiConnectionTestResult | null>(null);
 
@@ -97,6 +99,39 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
               <input type="range" min="0" max="1" step="0.01" value={sfxVol} className="w-full accent-[#c9a45c]"
                 onChange={e => { const v = parseFloat(e.target.value); setSfxVol(v); audioManager.setSfxVolume(v); }} />
             </div>
+          </div>
+        </Section>
+
+        <Section
+          title="Video-Inhalte (RG 18 & Explicit)"
+          icon={<ShieldAlert size={16} />}
+          hint="Deaktivierte Video-Kategorien werden überall im Spiel (Szenen, Dungeon-Events, Kämpfe) lautlos übersprungen."
+        >
+          <div className="space-y-3">
+            <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-gray-900/70 border border-amber-700/40 cursor-pointer select-none">
+              <div>
+                <div className="text-sm font-semibold text-amber-200">RG 18 Videos erlauben</div>
+                <div className="text-[11px] text-gray-400">Execute-Finisher im Kampf &amp; RG-18-getaggte Videos</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={contentSettings.rg18Enabled}
+                onChange={e => updateContentSettings({ rg18Enabled: e.target.checked })}
+                className="w-4 h-4 accent-amber-500 rounded"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-gray-900/70 border border-rose-700/40 cursor-pointer select-none">
+              <div>
+                <div className="text-sm font-semibold text-rose-200">Explicit Videos erlauben</div>
+                <div className="text-[11px] text-gray-400">Finish-Videos im Kampf &amp; Explicit-getaggte Videos</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={contentSettings.explicitEnabled}
+                onChange={e => updateContentSettings({ explicitEnabled: e.target.checked })}
+                className="w-4 h-4 accent-rose-500 rounded"
+              />
+            </label>
           </div>
         </Section>
 

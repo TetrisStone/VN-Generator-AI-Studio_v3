@@ -11,7 +11,7 @@ import {
   ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
   Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus,
-  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound, Sun
+  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound, Sun, Heart, SkipForward
 } from 'lucide-react';
 import {
   AbilityAnimConfig, AssetItem, BattleClipKey, Chapter, Character, ChatMessage,
@@ -28,7 +28,7 @@ import { Model3dAnimationModal, type AnimationConfigPatch } from './battle/Chara
 import { BattleAnimator, autoMapClipNames, computeCharacterBounds, ensureUniqueMaterials, sanitizeCharacterMaterials, setBattleWeaponsVisible, stripRootMotion } from '../battle/animation';
 import { buildPartyRoster, resolveLeaderModel } from '../battle/roster';
 import { resolveEnemyStats, resolveSparkStats } from '../battle/stats';
-import { ENEMY_GROUP_RADIUS, SPARK_DRAIN_COST } from '../battle/config';
+import { ENEMY_GROUP_RADIUS, SPARK_DRAIN_COST, SPARK_HEAL_COST } from '../battle/config';
 import { hasLineOfSight, tileDist } from '../battle/detection';
 import { hasArenaSpaceAtTile } from '../battle/arena';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
@@ -37,6 +37,9 @@ import { DungeonBuilderSidebar } from './DungeonBuilderSidebar';
 import { DungeonAtmospherePanel } from './DungeonAtmospherePanel';
 import { DungeonLightInspector } from './DungeonLightInspector';
 import { VillageDialogueOverlay, type VillageDialogueSession } from './VillageDialogueOverlay';
+import { AssetSelectorModal } from './AssetSelectorModal';
+import { AsyncVideo } from './ui/AsyncVideo';
+import { isVideoAssetPlayable } from '../utils/contentSettings';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
@@ -49,7 +52,7 @@ import {
   findDungeonPath,
   type PropFootprintObstacle,
 } from '../utils/dungeonPathfinding';
-import { inferDungeonAssetType } from '../utils/assetUtils';
+import { getVideoAssetRating, inferDungeonAssetType, resolveVideoAssetName } from '../utils/assetUtils';
 import {
   checkWalkInZones,
   findPortalEndpoint,
@@ -959,10 +962,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const partyRef = useRef<Party | null>(null);
   const { ui: battleUi, api: battleApi, attach: attachBattle, detach: detachBattle, directorRef: battleRef } = useBattleScene();
   const enemyStateRef = useRef<EnemyStateMap>(enemyState ?? {});
-  /** Dungeon-run persistence for Spark's Kraft bar and companions that couldn't be revived after a victory. Resets when leaving the dungeon. */
+  /** Dungeon-run persistence for Spark's Heal & Drain bars and unrevived companions. Resets when leaving the dungeon. */
   const sparkKraftRef = useRef<number | undefined>(undefined);
+  const sparkDrainKraftRef = useRef<number | undefined>(undefined);
   const defeatedHeroIdsRef = useRef<Set<string>>(new Set());
-  const [sparkRunHud, setSparkRunHud] = useState<{ kraft: number; maxKraft: number; defeatedCount: number } | null>(null);
+  const [sparkRunHud, setSparkRunHud] = useState<{
+    kraft: number;
+    drainKraft: number;
+    maxKraft: number;
+    defeatedCount: number;
+  } | null>(null);
+  const [zoneVideoPickerZoneId, setZoneVideoPickerZoneId] = useState<string | null>(null);
+  const [activeEventVideo, setActiveEventVideo] = useState<{ src: string; onAfter?: () => void } | null>(null);
   const onEnemyStateChangeRef = useRef(onEnemyStateChange);
   useEffect(() => {
     onEnemyStateChangeRef.current = onEnemyStateChange;
@@ -6904,6 +6915,38 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             rpgStateRef.current,
             triggeredBarkZoneIdsRef.current
           );
+          const canPlayZoneVideo =
+            !!ez.videoSrc &&
+            isVideoAssetPlayable(ez.videoSrc, assetsRef.current) &&
+            !(ez.eventOncePerVisit !== false && triggeredBarkZoneIdsRef.current.has(ez.id));
+
+          const triggerFollowUp = () => {
+            if (action.kind === 'story_scene') {
+              launchStorySceneRef.current(action.sceneId);
+            } else if (action.kind === 'bark') {
+              setActiveDialogue({
+                kind: 'bark',
+                speakerName: action.speakerName,
+                speakerColor: action.speakerColor,
+                portraitSrc: action.portraitSrc,
+                lines: action.lines,
+              });
+            }
+          };
+
+          if (canPlayZoneVideo) {
+            suppressedZoneIdsRef.current.add(ez.id);
+            if (ez.eventOncePerVisit !== false) {
+              triggeredBarkZoneIdsRef.current.add(ez.id);
+            }
+            targetWorldPosRef.current = null;
+            moveQueueRef.current = [];
+            setAnimState('IDLE');
+            updateMovementAnimationRef.current(false);
+            setActiveEventVideo({ src: ez.videoSrc!, onAfter: triggerFollowUp });
+            return true;
+          }
+
           if (action.kind === 'story_scene') {
             suppressedZoneIdsRef.current.add(ez.id);
             targetWorldPosRef.current = null;
@@ -7154,8 +7197,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       const sparkMaxKraft = sparkRosterEntry ? resolveSparkStats(sparkChar?.battleStats).maxKraft : 0;
       if (sparkRosterEntry && sparkMaxKraft > 0) {
         const initialKraft = sparkKraftRef.current ?? sparkMaxKraft;
+        const initialDrain = sparkDrainKraftRef.current ?? sparkMaxKraft;
         sparkKraftRef.current = initialKraft;
-        setSparkRunHud({ kraft: initialKraft, maxKraft: sparkMaxKraft, defeatedCount: defeatedHeroIdsRef.current.size });
+        sparkDrainKraftRef.current = initialDrain;
+        setSparkRunHud({
+          kraft: initialKraft,
+          drainKraft: initialDrain,
+          maxKraft: sparkMaxKraft,
+          defeatedCount: defeatedHeroIdsRef.current.size,
+        });
       } else {
         setSparkRunHud(null);
       }
@@ -7179,6 +7229,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         dungeonId: () => dungeonIdOf(),
         characters: () => charactersRef.current,
         enemies: () => enemiesRef.current,
+        assets: () => assetsRef.current,
         partyFormation: () => partyFormationRef.current,
         party: () => partyRef.current,
         npcLibrary: () => npcLibraryRef.current,
@@ -7244,13 +7295,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           onEnemyStateChangeRef.current?.(patch);
         },
         sparkKraft: () => sparkKraftRef.current,
+        sparkDrainKraft: () => sparkDrainKraftRef.current,
         defeatedHeroIds: () => defeatedHeroIdsRef.current,
         persistPartyState: (post) => {
           sparkKraftRef.current = post.sparkKraft;
+          sparkDrainKraftRef.current = post.sparkDrainKraft;
           defeatedHeroIdsRef.current = new Set(post.defeatedHeroIds);
           if (sparkMaxKraft > 0 && post.sparkKraft !== undefined) {
             setSparkRunHud({
               kraft: post.sparkKraft,
+              drainKraft: post.sparkDrainKraft ?? sparkMaxKraft,
               maxKraft: sparkMaxKraft,
               defeatedCount: post.defeatedHeroIds.length,
             });
@@ -7848,31 +7902,48 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           </span>
         </button>
 
-        {/* PLAY MODE: Spark Kraft bar (persists across battles for this dungeon run) */}
+        {/* PLAY MODE: Spark Heal & Drain bars (persist across battles for this dungeon run) */}
         {playMode && !battleUi.active && sparkRunHud && (
           <div
             className={`pointer-events-auto flex items-center gap-2.5 px-3 py-1.5 bg-gray-950/90 border rounded-2xl text-xs shadow-xl backdrop-blur-md ${
-              sparkRunHud.kraft < SPARK_DRAIN_COST ? 'border-rose-500/70' : 'border-amber-500/60'
+              sparkRunHud.kraft < SPARK_HEAL_COST || sparkRunHud.drainKraft < SPARK_DRAIN_COST
+                ? 'border-rose-500/70'
+                : 'border-amber-500/60'
             }`}
-            title="Sparks Kraft für diesen Dungeon-Durchlauf: sinkt bei Heilen, Kraft entziehen & Wiederbeleben. Lädt durch eigene Finisher wieder auf. Verlassen des Dungeons stellt alles wieder her."
+            title="Sparks Leisten für diesen Dungeon-Durchlauf: Heil-Leiste (+30 % bei Finish) & Entzugs-Leiste (+30 % bei Execute). Verlassen des Dungeons stellt alles wieder her."
           >
             <div className="flex items-center gap-1 font-bold text-amber-200">
-              <Sparkles size={13} className={sparkRunHud.kraft < SPARK_DRAIN_COST ? 'text-rose-400' : 'text-amber-300'} />
+              <Sparkles size={13} className="text-amber-300" />
               <span>Spark</span>
             </div>
-            <div className="flex items-center gap-1.5">
-              <Zap size={12} className={sparkRunHud.kraft < SPARK_DRAIN_COST ? 'text-rose-400' : 'text-amber-300'} />
-              <div className="w-24 h-2 bg-black/70 rounded-full overflow-hidden border border-white/10">
+            <div className="flex items-center gap-1" title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)">
+              <Heart size={11} className={sparkRunHud.kraft < SPARK_HEAL_COST ? 'text-rose-400' : 'text-emerald-400'} />
+              <div className="w-16 h-2 bg-black/70 rounded-full overflow-hidden border border-white/10">
                 <div
                   className="h-full rounded-full transition-all duration-300"
                   style={{
                     width: `${Math.max(0, Math.min(100, (sparkRunHud.kraft / Math.max(1, sparkRunHud.maxKraft)) * 100))}%`,
-                    background: sparkRunHud.kraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b',
+                    background: sparkRunHud.kraft < SPARK_HEAL_COST ? '#f43f5e' : '#10b981',
                   }}
                 />
               </div>
-              <span className={`font-mono text-[11px] font-bold tabular-nums ${sparkRunHud.kraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
-                {sparkRunHud.kraft}/{sparkRunHud.maxKraft}
+              <span className={`font-mono text-[10px] font-bold tabular-nums ${sparkRunHud.kraft < SPARK_HEAL_COST ? 'text-rose-300' : 'text-emerald-200'}`}>
+                {sparkRunHud.kraft}%
+              </span>
+            </div>
+            <div className="flex items-center gap-1" title="Kraftentzugs-Leiste (+30 % bei Execute)">
+              <Zap size={11} className={sparkRunHud.drainKraft < SPARK_DRAIN_COST ? 'text-rose-400' : 'text-amber-300'} />
+              <div className="w-16 h-2 bg-black/70 rounded-full overflow-hidden border border-white/10">
+                <div
+                  className="h-full rounded-full transition-all duration-300"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, (sparkRunHud.drainKraft / Math.max(1, sparkRunHud.maxKraft)) * 100))}%`,
+                    background: sparkRunHud.drainKraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b',
+                  }}
+                />
+              </div>
+              <span className={`font-mono text-[10px] font-bold tabular-nums ${sparkRunHud.drainKraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
+                {sparkRunHud.drainKraft}%
               </span>
             </div>
             {sparkRunHud.defeatedCount > 0 && (
@@ -8924,6 +8995,39 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                       {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                     </select>
 
+                    {/* Optional Event-Video from Video Assets */}
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setZoneVideoPickerZoneId(selectedZone.id)}
+                        className={`px-2 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1 max-w-[190px] transition-colors ${
+                          selectedZone.videoSrc
+                            ? 'bg-rose-950/75 border-rose-600/70 text-rose-100 hover:bg-rose-900'
+                            : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
+                        }`}
+                        title={
+                          selectedZone.videoSrc
+                            ? `Event-Video: ${resolveVideoAssetName(selectedZone.videoSrc, assets)} (${getVideoAssetRating(selectedZone.videoSrc, assets)})`
+                            : 'Optionales Video aus den Assets bei diesem Dungeon-Event abspielen'
+                        }
+                      >
+                        <Film size={12} className="shrink-0" />
+                        <span className="truncate">
+                          {selectedZone.videoSrc ? resolveVideoAssetName(selectedZone.videoSrc, assets) : 'Event-Video'}
+                        </span>
+                      </button>
+                      {selectedZone.videoSrc && (
+                        <button
+                          type="button"
+                          onClick={() => updateSelectedZone(selectedZone.id, { videoSrc: null })}
+                          className="p-1 rounded bg-red-950/60 hover:bg-red-800 text-red-300 hover:text-white border border-red-800/50"
+                          title="Event-Video entfernen"
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+
                     <select
                       value={selectedZone.barkCharacterId ?? ''}
                       onChange={(e) => updateSelectedZone(selectedZone.id, { barkCharacterId: e.target.value || undefined })}
@@ -9175,6 +9279,54 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           onToggleMoveSpeed={() => setMoveSpeed(prev => (prev <= 3.6 ? 5.4 : 3.6))}
           onResetToCenter={resetToCenter}
         />
+      )}
+
+      {/* Event Zone Video Picker Modal */}
+      {zoneVideoPickerZoneId && (
+        <AssetSelectorModal
+          assets={assets}
+          categoryFilter="video"
+          title="Dungeon-Event Video aus Assets wählen"
+          onSelect={(asset) => {
+            if (asset.fileUrl) {
+              updateSelectedZone(zoneVideoPickerZoneId, { videoSrc: asset.fileUrl });
+            }
+          }}
+          onClose={() => setZoneVideoPickerZoneId(null)}
+        />
+      )}
+
+      {/* Fullscreen Dungeon Event Video Overlay */}
+      {activeEventVideo && (
+        <div className="fixed inset-0 z-[350] bg-black flex items-center justify-center">
+          <AsyncVideo
+            src={activeEventVideo.src}
+            autoPlay
+            playsInline
+            onEnded={() => {
+              const after = activeEventVideo.onAfter;
+              setActiveEventVideo(null);
+              after?.();
+            }}
+            onError={() => {
+              const after = activeEventVideo.onAfter;
+              setActiveEventVideo(null);
+              after?.();
+            }}
+            className="w-full h-full object-contain"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const after = activeEventVideo.onAfter;
+              setActiveEventVideo(null);
+              after?.();
+            }}
+            className="absolute bottom-8 right-8 bg-white/15 hover:bg-white/30 text-white px-5 py-2.5 rounded-full backdrop-blur-md flex items-center gap-2 font-bold text-sm border border-white/30 transition-all cursor-pointer"
+          >
+            <SkipForward size={18} fill="currentColor" /> Video überspringen
+          </button>
+        </div>
       )}
 
       {/* Unified Battle Animation Assignment Modal (base character or npcLibrary entry) */}
