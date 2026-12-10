@@ -72,6 +72,15 @@ export const BattleVideoEditorSection: React.FC<BattleVideoEditorSectionProps> =
     onChange(cleanBattleVideos(next));
   };
 
+  const toggleVideo = (category: 'rg18' | 'explicit', role: 'executer' | 'victim', ref: string) => {
+    const current = getList(category, role);
+    if (current.includes(ref)) {
+      removeVideo(category, role, ref);
+    } else {
+      addVideo(category, role, ref);
+    }
+  };
+
   const renderRoleList = (
     category: 'rg18' | 'explicit',
     role: 'executer' | 'victim',
@@ -95,14 +104,14 @@ export const BattleVideoEditorSection: React.FC<BattleVideoEditorSectionProps> =
             onClick={() => setPicker({ category, role })}
             className={`px-2 py-1 rounded border text-[10px] font-semibold flex items-center gap-1 transition-colors ${btnCls}`}
           >
-            <Plus size={11} /> Video
+            <Plus size={11} /> Videos wählen
           </button>
         </div>
 
         {list.length === 0 ? (
           <div className="text-[11px] text-gray-500 italic">Keine Videos zugewiesen</div>
         ) : (
-          <div className="space-y-1">
+          <div className="space-y-1 max-h-52 overflow-y-auto pr-0.5">
             {list.map(ref => {
               const name = resolveVideoAssetName(ref, assets);
               const rating: VideoContentRating = getVideoAssetRating(ref, assets);
@@ -181,12 +190,18 @@ export const BattleVideoEditorSection: React.FC<BattleVideoEditorSectionProps> =
           categoryFilter="video"
           initialVideoRating={picker.category}
           selectedRefs={getList(picker.category, picker.role)}
+          multiSelect
           title={`${picker.category === 'rg18' ? 'RG 18 (Execute)' : 'Explicit (Finish)'} — ${
             picker.role === 'executer' ? 'Als Executer' : 'Als Victim'
           }`}
           onSelect={(asset) => {
             if (asset.fileUrl) {
               addVideo(picker.category, picker.role, asset.fileUrl);
+            }
+          }}
+          onToggleSelect={(asset) => {
+            if (asset.fileUrl) {
+              toggleVideo(picker.category, picker.role, asset.fileUrl);
             }
           }}
           onClose={() => setPicker(null)}

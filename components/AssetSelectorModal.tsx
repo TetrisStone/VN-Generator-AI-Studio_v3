@@ -14,7 +14,10 @@ interface AssetSelectorModalProps {
   initialVideoRating?: 'all' | VideoContentRating;
   /** Optional list of already-assigned fileUrls/ids to mark as selected */
   selectedRefs?: string[];
+  /** When true (video mode), clicking toggles selection without closing the modal */
+  multiSelect?: boolean;
   onSelect: (asset: AssetItem) => void;
+  onToggleSelect?: (asset: AssetItem) => void;
   onClose: () => void;
   title?: string;
 }
@@ -24,7 +27,9 @@ export const AssetSelectorModal: React.FC<AssetSelectorModalProps> = ({
   categoryFilter,
   initialVideoRating = 'all',
   selectedRefs = [],
+  multiSelect = false,
   onSelect,
+  onToggleSelect,
   onClose,
   title = "Asset aus der Bibliothek wählen"
 }) => {
@@ -334,8 +339,12 @@ export const AssetSelectorModal: React.FC<AssetSelectorModalProps> = ({
                   <div
                     key={asset.id}
                     onClick={() => {
-                      onSelect(asset);
-                      onClose();
+                      if (multiSelect && onToggleSelect) {
+                        onToggleSelect(asset);
+                      } else {
+                        onSelect(asset);
+                        onClose();
+                      }
                     }}
                     className={`group relative bg-gray-950 border rounded-xl overflow-hidden cursor-pointer transition-all hover:shadow-lg flex flex-col ${
                       alreadyPicked
@@ -382,8 +391,12 @@ export const AssetSelectorModal: React.FC<AssetSelectorModalProps> = ({
                           <div className="text-[10px] text-gray-500 font-mono">{formatBytes(asset.fileSize)}</div>
                         )}
                       </div>
-                      <span className="px-2 py-1 rounded bg-rose-950/70 group-hover:bg-rose-600 text-rose-200 group-hover:text-white text-[10px] font-semibold shrink-0 transition-colors">
-                        Wählen
+                      <span className={`px-2 py-1 rounded text-[10px] font-semibold shrink-0 transition-colors ${
+                        multiSelect && alreadyPicked
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-rose-950/70 group-hover:bg-rose-600 text-rose-200 group-hover:text-white'
+                      }`}>
+                        {multiSelect ? (alreadyPicked ? 'Aktiv ✓' : '+ Zuweisen') : 'Wählen'}
                       </span>
                     </div>
                   </div>
@@ -510,12 +523,23 @@ export const AssetSelectorModal: React.FC<AssetSelectorModalProps> = ({
 
         {/* Footer */}
         <div className="p-3 border-t border-gray-800 bg-gray-950 flex justify-between items-center text-xs text-gray-400">
-          <span>{filteredAssets.length} von {assets.length} Assets</span>
+          <span>
+            {multiSelect
+              ? `${selectedRefs.length} Video(s) in dieser Liste · Klick zum Hinzufügen/Entfernen`
+              : `${filteredAssets.length} von ${assets.length} Assets`}
+          </span>
           <button
-            onClick={onClose}
-            className="px-4 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg transition-colors"
+            onClick={() => {
+              if (isAudioMode) stopActiveAudioPreview();
+              onClose();
+            }}
+            className={`px-4 py-1.5 text-white rounded-lg transition-colors font-semibold ${
+              multiSelect
+                ? 'bg-emerald-600 hover:bg-emerald-500'
+                : 'bg-gray-800 hover:bg-gray-700'
+            }`}
           >
-            Abbrechen
+            {multiSelect ? 'Fertig' : 'Abbrechen'}
           </button>
         </div>
 

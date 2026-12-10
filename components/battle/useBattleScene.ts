@@ -515,9 +515,12 @@ export class BattleDirector {
     for (const e of enemiesSorted) {
       const stats = this.enemyStats(e.fig);
       this.involvedEnemyOrigins.push({ col: e.col, row: e.row, ini: stats.ini });
+      const resolvedEnemyTplId =
+        e.fig.enemyTemplateId ??
+        (e.fig.libraryId?.startsWith('enemy_tpl_') ? e.fig.libraryId.slice('enemy_tpl_'.length) : undefined);
       inits.push({
         id: e.id, name: this.b.figureName(e.fig), side: 'enemy', stats, pos: enemyPos.get(e.id) ?? { row: 2, lane: 1 },
-        kraft: es[`${did}:${e.id}`]?.kraft, placementId: e.id, characterId: e.fig.characterId, enemyTemplateId: e.fig.enemyTemplateId,
+        kraft: es[`${did}:${e.id}`]?.kraft, placementId: e.id, characterId: e.fig.characterId, enemyTemplateId: resolvedEnemyTplId,
       });
     }
     this.state = createBattle(inits, enc.initiative, randomSeed());
@@ -1261,14 +1264,47 @@ export class BattleDirector {
   private lookupBattleVideos(combatantId: string): BattleVideoConfig | undefined {
     const c = this.state ? getCombatant(this.state, combatantId) : undefined;
     if (!c) return undefined;
+
+    const chars = this.b.characters();
+    const enemies = this.b.enemies?.() ?? [];
+    const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
     if (c.characterId) {
-      const ch = this.b.characters().find(x => x.id === c.characterId);
+      const ch = chars.find(x => x.id === c.characterId);
       if (ch?.battleVideos) return ch.battleVideos;
     }
     if (c.enemyTemplateId) {
-      const en = this.b.enemies?.().find(x => x.id === c.enemyTemplateId);
+      const en = enemies.find(x => x.id === c.enemyTemplateId);
       if (en?.battleVideos) return en.battleVideos;
     }
+
+    // Fallback: resolve via placed figure's libraryId (enemy_tpl_... / proj_...) or normalized display name
+    const fig = c.placementId ? this.b.figures().find(f => f.id === c.placementId) : undefined;
+    if (fig?.libraryId?.startsWith('enemy_tpl_')) {
+      const tplId = fig.libraryId.slice('enemy_tpl_'.length);
+      const en = enemies.find(x => x.id === tplId);
+      if (en?.battleVideos) return en.battleVideos;
+    }
+    if (fig?.libraryId?.startsWith('proj_')) {
+      const chId = fig.libraryId.slice('proj_'.length);
+      const ch = chars.find(x => x.id === chId);
+      if (ch?.battleVideos) return ch.battleVideos;
+    }
+
+    const targetName = norm(c.name || '');
+    if (targetName) {
+      if (c.side === 'enemy') {
+        const byEnemyName = enemies.find(e => norm(e.name) === targetName && e.battleVideos);
+        if (byEnemyName?.battleVideos) return byEnemyName.battleVideos;
+        const byEnemyPartial = enemies.find(
+          e => e.battleVideos && (targetName.includes(norm(e.name)) || norm(e.name).includes(targetName))
+        );
+        if (byEnemyPartial?.battleVideos) return byEnemyPartial.battleVideos;
+      }
+      const byCharName = chars.find(ch => norm(ch.name) === targetName && ch.battleVideos);
+      if (byCharName?.battleVideos) return byCharName.battleVideos;
+    }
+
     return undefined;
   }
 
@@ -1323,9 +1359,21 @@ export class BattleDirector {
         });
       }
     } else {
-      // Enemy AI: 40 % Finish, 40 % Execute, 20 % None
+      // Enemy AI: 40 % Finish, 40 % Execute, 20 % None.
+      // When only one of the two categories has a playable video match, use the full 80 % finisher
+      // budget for the available category (20 % still None); if neither matches, skip cleanly.
+      const hasFinish = finishPool.length > 0;
+      const hasExecute = executePool.length > 0;
       const roll = Math.random();
-      choice = roll < 0.4 ? 'finish' : roll < 0.8 ? 'execute' : 'none';
+      if (hasFinish && hasExecute) {
+        choice = roll < 0.4 ? 'finish' : roll < 0.8 ? 'execute' : 'none';
+      } else if (hasFinish) {
+        choice = roll < 0.8 ? 'finish' : 'none';
+      } else if (hasExecute) {
+        choice = roll < 0.8 ? 'execute' : 'none';
+      } else {
+        choice = 'none';
+      }
     }
 
     if (this.disposed) return true;
