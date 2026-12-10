@@ -3914,7 +3914,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     scene.add(fillLight);
     scene.add(fillLight.target);
 
-    const playerTorchLight = new THREE.PointLight(0xffa94d, 0, 14, 1.5);
+    const playerTorchLight = new THREE.PointLight(0xffa94d, 0, 18, 1.1);
     playerTorchLight.visible = false;
     scene.add(playerTorchLight);
 
@@ -7038,7 +7038,16 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       syncSunRigToTarget();
       if (activeAtmosphere.playerTorch) {
         const anchorPos = characterRootRef.current?.position ?? characterPosRef.current;
-        playerTorchLight.position.set(anchorPos.x, anchorPos.y + 1.95, anchorPos.z);
+        const facing = currentFacingAngleRef.current;
+        const fwdX = Math.sin(facing);
+        const fwdZ = Math.cos(facing);
+        const rightX = Math.cos(facing);
+        const rightZ = -Math.sin(facing);
+        playerTorchLight.position.set(
+          anchorPos.x + fwdX * 0.65 + rightX * 0.35,
+          anchorPos.y + 2.85,
+          anchorPos.z + fwdZ * 0.65 + rightZ * 0.35
+        );
         const flicker = 0.92 + Math.sin(elapsed * 7.3) * 0.05 + Math.sin(elapsed * 13.7) * 0.03;
         playerTorchLight.intensity = activeAtmosphere.definition.torchIntensity * flicker;
       }
