@@ -454,9 +454,38 @@ export interface AssetItem {
 // (DungeonEditor tab). Exact chunk/figure semantics live in the editor view.
 // ==========================================================================
 
+export type DungeonAtmospherePresetId =
+  | 'sunny_village'
+  | 'golden_hour'
+  | 'moonlit_night'
+  | 'torch_dungeon'
+  | 'misty_forest'
+  | 'studio_classic';
+
+export interface DungeonSectionAtmosphere {
+  preset: DungeonAtmospherePresetId;
+  /** Renderer toneMappingExposure (0.6 - 1.8) */
+  exposure?: number;
+  /** Sun / key light azimuth angle in degrees (0 - 360) */
+  sunAzimuth?: number;
+  /** Sun / key light elevation angle in degrees (15 - 80) */
+  sunElevation?: number;
+  /** Real-time soft shadows enabled */
+  shadowsEnabled?: boolean;
+  /** IBL environment reflection intensity (0 - 1.5) */
+  envIntensity?: number;
+  /** Atmospheric fog / distance haze intensity (0 - 1) */
+  fogStrength?: number;
+  /** Warm flickering point light following the hero (ideal for dungeons & nights) */
+  playerTorch?: boolean;
+  /** Optional custom backdrop hex color (#rrggbb) overriding the preset sky gradient */
+  customBgColor?: string;
+}
+
 export interface DungeonSection {
   id: string;
   name: string;
+  atmosphere?: DungeonSectionAtmosphere;
 }
 
 export type DungeonStructuralChunkType = 'floor' | 'wall' | 'door';

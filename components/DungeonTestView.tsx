@@ -1,18 +1,20 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { 
   ArrowLeft, RotateCcw, Upload, Compass, Shield, User, 
   ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
   Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus,
-  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound
+  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound, Sun
 } from 'lucide-react';
 import {
   AbilityAnimConfig, AssetItem, BattleClipKey, Chapter, Character, ChatMessage,
   EnemyTemplate, FormationSlotPos, RPGState, Scene, WorldInfo,
   DungeonProject, DungeonBaseGLB, DungeonChunkType, DungeonPropKind, DungeonPropPlacement,
   DungeonStructuralChunkType, DungeonNpcPlacement, DungeonNpcDialogueMode, DungeonNpcSceneTriggerMode,
+  DungeonSection, DungeonSectionAtmosphere,
   DungeonZone, DungeonZoneKind, DungeonZoneTriggerMode, DungeonReturnPoint
 } from '../types';
 import { isPassivePartyMember } from '../utils/companions';
@@ -28,6 +30,7 @@ import { hasArenaSpaceAtTile } from '../battle/arena';
 import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/useBattleScene';
 import { BattleOverlay } from './battle/BattleOverlay';
 import { DungeonBuilderSidebar } from './DungeonBuilderSidebar';
+import { DungeonAtmospherePanel } from './DungeonAtmospherePanel';
 import { VillageDialogueOverlay, type VillageDialogueSession } from './VillageDialogueOverlay';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
@@ -64,6 +67,14 @@ import {
   resolveZoneEvent,
 } from '../utils/dungeonEvents';
 import { pruneUnmountedChunks } from '../utils/dungeonCleanup';
+import {
+  computeOrthoFogRange,
+  computeSunOffset,
+  createSkyGradientTexture,
+  mergeStoredSections,
+  resolveAtmosphere,
+  type ResolvedDungeonAtmosphere,
+} from '../utils/dungeonAtmosphere';
 
 interface DungeonTestViewProps {
   onExit: () => void;
@@ -195,10 +206,7 @@ interface PlacedChunkInstance {
 type PlacedPropInstance = DungeonPropPlacement;
 type PlacedZoneInstance = DungeonZone;
 
-interface SectionInfo {
-  id: string;
-  name: string;
-}
+type SectionInfo = DungeonSection;
 
 interface PlacementSession {
   type: PlacementType;
@@ -300,18 +308,32 @@ function tileToWorld(col: number, row: number, tileSize: number = TILE_SIZE, sur
   return new THREE.Vector3(x, surfaceY, z);
 }
 
-// Material tuning for static environment chunks (used by base chunk & all placed copies)
-function prepareChunkModel(root: THREE.Object3D) {
+// Material & shadow tuning for static environment chunks and props
+function prepareChunkModel(
+  root: THREE.Object3D,
+  opts?: { castShadow?: boolean; receiveShadow?: boolean; anisotropy?: number }
+) {
+  const castShadow = opts?.castShadow ?? true;
+  const receiveShadow = opts?.receiveShadow ?? true;
+  const anisotropy = opts?.anisotropy ?? 4;
   root.traverse((child: any) => {
     if (child.isMesh) {
-      child.castShadow = false;
-      child.receiveShadow = false;
+      child.castShadow = castShadow;
+      child.receiveShadow = receiveShadow;
       child.frustumCulled = false;
       const mats = Array.isArray(child.material) ? child.material : [child.material];
       mats.forEach((m: any) => {
-        if (m && m.map) {
+        if (!m) return;
+        if (m.map) {
           m.map.colorSpace = THREE.SRGBColorSpace;
+          m.map.anisotropy = Math.max(m.map.anisotropy || 1, anisotropy);
           m.map.needsUpdate = true;
+        }
+        if (m.normalMap) {
+          m.normalMap.anisotropy = Math.max(m.normalMap.anisotropy || 1, anisotropy);
+        }
+        if (m.roughnessMap) {
+          m.roughnessMap.anisotropy = Math.max(m.roughnessMap.anisotropy || 1, anisotropy);
         }
       });
     }
@@ -1355,6 +1377,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   }, [sections]);
   const [activeSection, setActiveSection] = useState<string>('root');
   const activeSectionRef = useRef<string>('root');
+  const [showAtmospherePanel, setShowAtmospherePanel] = useState<boolean>(false);
+  const applySectionAtmosphereRef = useRef<(sectionId?: string) => void>(() => {});
   // File name of the first door picked while linking two doors
   const [linkPickName, setLinkPickName] = useState<string | null>(null);
   // Transient purple info pill (e.g. "door leads nowhere")
@@ -1658,7 +1682,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     dirtyProjectSaveRef.current = false;
     const bd = baseDataStateRef.current;
     onSaveProjectRef.current({
-      sections: sectionsRef.current.map(s => ({ ...s })),
+      sections: sectionsRef.current.map(s => ({
+        ...s,
+        ...(s.atmosphere ? { atmosphere: { ...s.atmosphere } } : {}),
+      })),
       chunkLibrary: chunkLibraryRef.current,
       placedChunks: placedChunksRef.current,
       placedProps: placedPropsRef.current,
@@ -1907,15 +1934,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     // Normalize materials and skinning
     model.traverse((child: any) => {
       if (child.isMesh) {
-        child.castShadow = false;
-        child.receiveShadow = false;
+        child.castShadow = true;
+        child.receiveShadow = true;
         child.frustumCulled = false;
 
         const mats = Array.isArray(child.material) ? child.material : [child.material];
         mats.forEach((m: any) => {
           if (m) {
-            if ('roughness' in m) m.roughness = 0.85;
-            if ('metalness' in m) m.metalness = 0.05;
+            if ('roughness' in m) m.roughness = 0.72;
+            if ('metalness' in m) m.metalness = 0.08;
           }
         });
       }
@@ -1956,12 +1983,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     root.name = 'CharacterRoot';
     root.add(innerWrapper);
 
-    // Soft grounded shadow beneath character
+    // Soft grounded contact shadow beneath character
     const shadowGeo = new THREE.CircleGeometry(0.42, 24);
     const shadowMat = new THREE.MeshBasicMaterial({
       color: 0x111111,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.28,
       depthWrite: false
     });
     const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
@@ -2034,20 +2061,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     model.name = 'UserCustomFloorScene';
     floorGltfSceneRef.current = model;
 
-    model.traverse((child: any) => {
-      if (child.isMesh) {
-        child.castShadow = false;
-        child.receiveShadow = false;
-        child.frustumCulled = false;
-        const mats = Array.isArray(child.material) ? child.material : [child.material];
-        mats.forEach((m: any) => {
-          if (m && m.map) {
-            m.map.colorSpace = THREE.SRGBColorSpace;
-            m.map.needsUpdate = true;
-          }
-        });
-      }
-    });
+    const aniso = Math.min(8, rendererRef.current?.capabilities.getMaxAnisotropy() || 4);
+    prepareChunkModel(model, { castShadow: false, receiveShadow: true, anisotropy: aniso });
 
     customFloorGroupRef.current.add(model);
     customFloorGroupRef.current.visible = true;
@@ -2079,20 +2094,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     baseModel.name = 'UserCustomWallBase';
     wallGltfSceneRef.current = baseModel;
 
-    baseModel.traverse((child: any) => {
-      if (child.isMesh) {
-        child.castShadow = false;
-        child.receiveShadow = false;
-        child.frustumCulled = false;
-        const mats = Array.isArray(child.material) ? child.material : [child.material];
-        mats.forEach((m: any) => {
-          if (m && m.map) {
-            m.map.colorSpace = THREE.SRGBColorSpace;
-            m.map.needsUpdate = true;
-          }
-        });
-      }
-    });
+    const aniso = Math.min(8, rendererRef.current?.capabilities.getMaxAnisotropy() || 4);
+    prepareChunkModel(baseModel, { castShadow: true, receiveShadow: true, anisotropy: aniso });
 
     const posX = config?.offsetX ?? wallOffsetX;
     const posY = config?.offsetY ?? wallOffsetY;
@@ -2151,20 +2154,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     baseModel.name = 'UserCustomDoorBase';
     doorGltfSceneRef.current = baseModel;
 
-    baseModel.traverse((child: any) => {
-      if (child.isMesh) {
-        child.castShadow = false;
-        child.receiveShadow = false;
-        child.frustumCulled = false;
-        const mats = Array.isArray(child.material) ? child.material : [child.material];
-        mats.forEach((m: any) => {
-          if (m && m.map) {
-            m.map.colorSpace = THREE.SRGBColorSpace;
-            m.map.needsUpdate = true;
-          }
-        });
-      }
-    });
+    const aniso = Math.min(8, rendererRef.current?.capabilities.getMaxAnisotropy() || 4);
+    prepareChunkModel(baseModel, { castShadow: true, receiveShadow: true, anisotropy: aniso });
 
     const posX = config?.offsetX ?? doorOffsetX;
     const posY = config?.offsetY ?? doorOffsetY;
@@ -2708,8 +2699,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     const num = sectionsRef.current.length + 1;
     const newSection: SectionInfo = { id: `sec_${Date.now().toString(36)}`, name: `Abschnitt ${num}` };
     const merged = [...sectionsRef.current, newSection];
+    sectionsRef.current = merged;
     setSections(merged);
-    setItem(CHUNK_SECTIONS_KEY, merged.filter(s => s.id !== 'root')).catch((e) => {
+    setItem(CHUNK_SECTIONS_KEY, merged).catch((e) => {
       console.warn('Could not save dungeon sections:', e);
     });
     focusSectionRef.current(newSection.id);
@@ -2721,6 +2713,35 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     if (id === activeSectionRef.current) return;
     focusSectionRef.current(id);
     playTactileSfx('click');
+  }, [playTactileSfx]);
+
+  // Update lighting & atmosphere for the currently active section (live 3D update + persist)
+  const updateActiveSectionAtmosphere = useCallback((next: DungeonSectionAtmosphere) => {
+    const secId = activeSectionRef.current;
+    const updated = sectionsRef.current.map((s) =>
+      s.id === secId ? { ...s, atmosphere: { ...next } } : s
+    );
+    sectionsRef.current = updated;
+    setSections(updated);
+    applySectionAtmosphereRef.current(secId);
+    setItem(CHUNK_SECTIONS_KEY, updated).catch((e) => {
+      console.warn('Could not save section atmosphere:', e);
+    });
+  }, []);
+
+  // Copy a lighting & atmosphere setup onto every section in this dungeon
+  const applyAtmosphereToAllSections = useCallback((next: DungeonSectionAtmosphere) => {
+    const updated = sectionsRef.current.map((s) => ({
+      ...s,
+      atmosphere: { ...next },
+    }));
+    sectionsRef.current = updated;
+    setSections(updated);
+    applySectionAtmosphereRef.current(activeSectionRef.current);
+    setItem(CHUNK_SECTIONS_KEY, updated).catch((e) => {
+      console.warn('Could not save section atmosphere:', e);
+    });
+    playTactileSfx('success');
   }, [playTactileSfx]);
 
   // Load Character GLB File
@@ -3710,26 +3731,143 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     camera.lookAt(camTarget);
     cameraRef.current = camera;
 
-    // 3. Renderer
+    // 3. Renderer (ACES Filmic Tone Mapping + Soft Real-Time Shadows)
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.shadowMap.enabled = false;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.14;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
-    // 4. Soft Studio Lighting (Diffuse Ambient + Directional Key)
-    const hemiLight = new THREE.HemisphereLight(0xfff6ea, 0x475569, 1.1);
+    // 4. PBR Environment (IBL) & Per-Section Dynamic Lighting / Atmosphere
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnvironment = new RoomEnvironment();
+    const envRenderTarget = pmremGenerator.fromScene(roomEnvironment, 0.04);
+    scene.environment = envRenderTarget.texture;
+    roomEnvironment.dispose();
+    pmremGenerator.dispose();
+
+    const hemiLight = new THREE.HemisphereLight(0xeaf5ff, 0x667a54, 1.0);
     scene.add(hemiLight);
 
-    const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
-    dirLight.position.set(-15, 25, 15);
+    const dirLight = new THREE.DirectionalLight(0xfff1d4, 2.55);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    dirLight.shadow.bias = -0.0004;
+    dirLight.shadow.normalBias = 0.045;
+    dirLight.shadow.radius = 2.5;
+    dirLight.shadow.camera.near = 2;
+    dirLight.shadow.camera.far = 140;
+    const initialShadowHalf = 24;
+    dirLight.shadow.camera.left = -initialShadowHalf;
+    dirLight.shadow.camera.right = initialShadowHalf;
+    dirLight.shadow.camera.top = initialShadowHalf;
+    dirLight.shadow.camera.bottom = -initialShadowHalf;
     scene.add(dirLight);
+    scene.add(dirLight.target);
 
-    const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.4);
-    fillLight.position.set(15, 10, -15);
+    const fillLight = new THREE.DirectionalLight(0x9bcaff, 0.7);
     scene.add(fillLight);
+    scene.add(fillLight.target);
+
+    const playerTorchLight = new THREE.PointLight(0xffa94d, 0, 14, 1.5);
+    playerTorchLight.visible = false;
+    scene.add(playerTorchLight);
+
+    const sunOffsetVec = new THREE.Vector3(18, 30, 22);
+    let activeAtmosphere: ResolvedDungeonAtmosphere = resolveAtmosphere(null);
+    let activeSkyTexture: THREE.CanvasTexture | null = null;
+    let activeSkyKey = '';
+    let lastShadowHalf = initialShadowHalf;
+
+    const syncSunRigToTarget = () => {
+      dirLight.target.position.copy(camTarget);
+      dirLight.position.copy(camTarget).add(sunOffsetVec);
+      fillLight.target.position.copy(camTarget);
+      fillLight.position.set(
+        camTarget.x - sunOffsetVec.x * 0.65,
+        camTarget.y + Math.max(12, sunOffsetVec.y * 0.55),
+        camTarget.z - sunOffsetVec.z * 0.65
+      );
+      const desiredHalf = Math.max(22, frustumSize * 1.45);
+      if (Math.abs(desiredHalf - lastShadowHalf) > 0.75) {
+        lastShadowHalf = desiredHalf;
+        dirLight.shadow.camera.left = -desiredHalf;
+        dirLight.shadow.camera.right = desiredHalf;
+        dirLight.shadow.camera.top = desiredHalf;
+        dirLight.shadow.camera.bottom = -desiredHalf;
+        dirLight.shadow.camera.updateProjectionMatrix();
+      }
+    };
+
+    const applySectionAtmosphere = (sectionId?: string) => {
+      const targetId = sectionId ?? activeSectionRef.current;
+      const section = sectionsRef.current.find((s) => s.id === targetId);
+      const resolved = resolveAtmosphere(section?.atmosphere);
+      activeAtmosphere = resolved;
+      const def = resolved.definition;
+
+      renderer.toneMappingExposure = resolved.exposure;
+      renderer.shadowMap.enabled = resolved.shadowsEnabled;
+      dirLight.castShadow = resolved.shadowsEnabled;
+      renderer.shadowMap.needsUpdate = true;
+
+      scene.environmentIntensity = resolved.envIntensity;
+
+      hemiLight.color.set(def.hemiSkyColor);
+      hemiLight.groundColor.set(def.hemiGroundColor);
+      hemiLight.intensity = def.hemiIntensity;
+
+      dirLight.color.set(def.sunColor);
+      dirLight.intensity = def.sunIntensity;
+
+      fillLight.color.set(def.fillColor);
+      fillLight.intensity = def.fillIntensity;
+
+      const offset = computeSunOffset(resolved.sunAzimuth, resolved.sunElevation, 42);
+      sunOffsetVec.set(offset.x, offset.y, offset.z);
+      syncSunRigToTarget();
+
+      // Backdrop: custom solid color or smooth vertical sky gradient
+      if (resolved.customBgColor) {
+        if (activeSkyTexture) {
+          activeSkyTexture.dispose();
+          activeSkyTexture = null;
+          activeSkyKey = '';
+        }
+        scene.background = new THREE.Color(resolved.customBgColor);
+      } else {
+        const key = def.skyColors.join('|');
+        if (key !== activeSkyKey || !activeSkyTexture) {
+          if (activeSkyTexture) activeSkyTexture.dispose();
+          activeSkyTexture = createSkyGradientTexture(def.skyColors);
+          activeSkyKey = key;
+        }
+        scene.background = activeSkyTexture ?? new THREE.Color(def.skyColors[1]);
+      }
+
+      // Distance haze calibrated around the isometric orthographic camera distance
+      const camDistLen = camera.position.distanceTo(camTarget);
+      const fogRange = computeOrthoFogRange(resolved.fogStrength, camDistLen);
+      if (fogRange) {
+        const fogColorHex = resolved.customBgColor ?? def.fogColor;
+        scene.fog = new THREE.Fog(fogColorHex, fogRange.near, fogRange.far);
+      } else {
+        scene.fog = null;
+      }
+
+      // Player torch / lantern point light
+      playerTorchLight.color.set(def.torchColor);
+      playerTorchLight.distance = def.torchDistance;
+      playerTorchLight.visible = resolved.playerTorch;
+      playerTorchLight.intensity = resolved.playerTorch ? def.torchIntensity : 0;
+    };
+    applySectionAtmosphereRef.current = applySectionAtmosphere;
+    applySectionAtmosphere(activeSectionRef.current);
 
     // 5. Custom chunk groups (prefab diorama removed - dungeon is built from GLB chunks)
     const customFloorGroup = new THREE.Group();
@@ -4078,14 +4216,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         ]);
         if (disposed) return;
 
-        // Custom sections (the root section always exists)
+        // Custom sections (the root section always exists; preserve saved atmosphere on all sections)
         if (Array.isArray(storedSections)) {
-          const merged = [
-            { id: 'root', name: 'Abschnitt 1' },
-            ...storedSections.filter(s => s.id !== 'root')
-          ];
+          const merged = mergeStoredSections(storedSections);
           setSections(merged);
           sectionsRef.current = merged;
+          applySectionAtmosphere(activeSectionRef.current);
         }
 
         if (Array.isArray(storedLibrary) && storedLibrary.length > 0) {
@@ -4467,7 +4603,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       const holder = new THREE.Group();
       holder.name = `Placed_${inst.type}_${inst.id}`;
       const model = gltfScene.clone(true);
-      prepareChunkModel(model);
+      const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 4);
+      prepareChunkModel(model, {
+        castShadow: inst.type !== 'floor',
+        receiveShadow: true,
+        anisotropy: aniso,
+      });
       holder.add(model);
       holder.position.set(inst.cellX * CHUNK_CELL, 0, inst.cellZ * CHUNK_CELL);
       holder.rotation.y = (inst.rotationY * Math.PI) / 180;
@@ -4502,7 +4643,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
 
       const model = gltfScene.clone(true);
-      prepareChunkModel(model);
+      const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 4);
+      prepareChunkModel(model, { castShadow: true, receiveShadow: true, anisotropy: aniso });
       model.updateMatrixWorld(true);
       const box = new THREE.Box3().setFromObject(model);
       const size = box.getSize(new THREE.Vector3());
@@ -4727,14 +4869,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       // Same material fix-up as the player character
       model.traverse((child: any) => {
         if (child.isMesh) {
-          child.castShadow = false;
-          child.receiveShadow = false;
+          child.castShadow = true;
+          child.receiveShadow = true;
           child.frustumCulled = false;
           const mats = Array.isArray(child.material) ? child.material : [child.material];
           mats.forEach((m: any) => {
             if (m) {
-              if ('roughness' in m) m.roughness = 0.85;
-              if ('metalness' in m) m.metalness = 0.05;
+              if ('roughness' in m) m.roughness = 0.72;
+              if ('metalness' in m) m.metalness = 0.08;
             }
           });
         }
@@ -5268,11 +5410,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       pendingPortalTileRef.current = null;
     };
 
-    // Switch to a section: visibility, walkable tiles, character position/camera
+    // Switch to a section: visibility, atmosphere, walkable tiles, character position/camera
     const focusSection = (sectionId: string, endpoint?: PortalEndpoint) => {
       activeSectionRef.current = sectionId;
       setActiveSection(sectionId);
       applySectionVisibility(sectionId);
+      applySectionAtmosphere(sectionId);
       refreshWalkableTiles({ section: sectionId });
 
       if (endpoint?.kind === 'door') {
@@ -6449,6 +6592,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       battleRef.current?.tick(delta, elapsed);
       partyRef.current?.tick(delta, elapsed, moveSpeedRef.current, !!battleRef.current?.active);
 
+      // Keep directional sun/shadow rig centered on camera focus & animate player torchlight
+      syncSunRigToTarget();
+      if (activeAtmosphere.playerTorch) {
+        const anchorPos = characterRootRef.current?.position ?? characterPosRef.current;
+        playerTorchLight.position.set(anchorPos.x, anchorPos.y + 1.95, anchorPos.z);
+        const flicker = 0.92 + Math.sin(elapsed * 7.3) * 0.05 + Math.sin(elapsed * 13.7) * 0.03;
+        playerTorchLight.intensity = activeAtmosphere.definition.torchIntensity * flicker;
+      }
+
       renderer.render(scene, camera);
     };
 
@@ -6770,6 +6922,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       if (renderer.domElement && renderer.domElement.parentNode) {
         renderer.domElement.parentNode.removeChild(renderer.domElement);
       }
+      applySectionAtmosphereRef.current = () => {};
+      if (activeSkyTexture) {
+        activeSkyTexture.dispose();
+        activeSkyTexture = null;
+      }
+      envRenderTarget.dispose();
       renderer.dispose();
       scene.clear();
     };
@@ -7463,7 +7621,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
               <Trash2 size={13} /> Entfernen
             </button>
             <button
-              onClick={() => { setShowBalanceOverlay(v => !v); playTactileSfx('click'); }}
+              onClick={() => {
+                setShowBalanceOverlay(v => {
+                  const next = !v;
+                  if (next) setShowAtmospherePanel(false);
+                  return next;
+                });
+                playTactileSfx('click');
+              }}
               className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors ${
                 showBalanceOverlay
                   ? 'bg-amber-600 text-white border-amber-300'
@@ -7473,9 +7638,42 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             >
               <Eye size={13} /> Sichtweite &amp; Gruppen
             </button>
+            <button
+              onClick={() => {
+                setShowAtmospherePanel(v => {
+                  const next = !v;
+                  if (next) setShowBalanceOverlay(false);
+                  return next;
+                });
+                playTactileSfx('click');
+              }}
+              className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors ${
+                showAtmospherePanel
+                  ? 'bg-amber-500 text-gray-950 border-amber-300'
+                  : 'bg-gray-800 text-amber-200 border-gray-700 hover:text-white hover:bg-gray-700'
+              }`}
+              title="Licht, Schatten, Tageszeit-Presets und Nebel für den aktuellen Abschnitt anpassen"
+            >
+              <Sun size={13} /> Licht &amp; Ambiente
+            </button>
           </div>
         </div>
       )}
+
+      {/* BUILDER: Lighting & Atmosphere Popover (per section) */}
+      {!playMode && showAtmospherePanel && (() => {
+        const curSec = sections.find(s => s.id === activeSection);
+        return (
+          <DungeonAtmospherePanel
+            sectionName={curSec?.name || 'Abschnitt 1'}
+            sectionCount={sections.length}
+            atmosphere={curSec?.atmosphere}
+            onChange={updateActiveSectionAtmosphere}
+            onApplyToAllSections={applyAtmosphereToAllSections}
+            onClose={() => setShowAtmospherePanel(false)}
+          />
+        );
+      })()}
 
       {/* BUILDER: Encounter Balance Summary when Balance Overlay is active */}
       {!playMode && showBalanceOverlay && (() => {

@@ -32,12 +32,18 @@ export async function loadCharacterGlb(c: Character | undefined): Promise<{ scen
 
 function proceduralHero(color: number): THREE.Group {
   const g = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.8, 4, 12), new THREE.MeshLambertMaterial({ color }));
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.8, 4, 12), new THREE.MeshStandardMaterial({ color, roughness: 0.72, metalness: 0.08 }));
   body.position.y = 0.75;
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 12), new THREE.MeshLambertMaterial({ color: 0xffe4d6 }));
+  body.castShadow = true;
+  body.receiveShadow = true;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 12), new THREE.MeshStandardMaterial({ color: 0xffe4d6, roughness: 0.75, metalness: 0.02 }));
   head.position.y = 1.55;
-  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.08, 0.1), new THREE.MeshLambertMaterial({ color: 0x1f2937 }));
+  head.castShadow = true;
+  head.receiveShadow = true;
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.08, 0.1), new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.4, metalness: 0.3 }));
   visor.position.set(0, 1.57, 0.18);
+  visor.castShadow = true;
+  visor.receiveShadow = true;
   g.add(body, head, visor);
   return g;
 }
@@ -91,6 +97,8 @@ function buildFigure(
     const model = cloneSkeleton(glb.scene) as THREE.Group;
     model.traverse((o: any) => {
       if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
         o.frustumCulled = false;
       }
     });

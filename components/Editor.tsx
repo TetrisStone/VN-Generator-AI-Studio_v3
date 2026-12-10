@@ -27,6 +27,7 @@ import { compressImage, ImagePreset } from '../utils/compressImage';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
 import { useAssetUrl } from './ui/useAssetUrl';
 import { getItem } from '../utils/db';
+import { mergeStoredSections } from '../utils/dungeonAtmosphere';
 import { CharacterModel3dAnimations } from './battle/CharacterModel3dAnimations';
 
 // Keys of the raw 3D dungeon sandbox (DungeonTestView) in the keyval store
@@ -2875,7 +2876,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
         setIsImportingSandbox(true);
         try {
             const [storedSections, chunkLibrary, placedChunks, placedProps, npcLibrary, placedNpcs, baseFloor, baseWall, baseDoor, baseCharacter] = await Promise.all([
-                getItem<Array<{ id: string; name: string }>>(DUNGEON_SANDBOX_KEYS.sections),
+                getItem<DungeonSection[]>(DUNGEON_SANDBOX_KEYS.sections),
                 getItem<DungeonChunkLibraryEntry[]>(DUNGEON_SANDBOX_KEYS.chunkLibrary),
                 getItem<DungeonChunkPlacement[]>(DUNGEON_SANDBOX_KEYS.placedChunks),
                 getItem<DungeonPropPlacement[]>(DUNGEON_SANDBOX_KEYS.placedProps),
@@ -2898,10 +2899,7 @@ export const Editor: React.FC<EditorProps> = (props) => {
             const project: DungeonProject = {
                 id: crypto.randomUUID(),
                 name: `Importierter Dungeon ${list.length + 1}`,
-                sections: [
-                    { id: 'root', name: 'Abschnitt 1' },
-                    ...(storedSections || []).filter(s => s.id !== 'root')
-                ],
+                sections: mergeStoredSections(storedSections),
                 baseFloor: baseFloor || null,
                 baseWall: baseWall || null,
                 baseDoor: baseDoor || null,
