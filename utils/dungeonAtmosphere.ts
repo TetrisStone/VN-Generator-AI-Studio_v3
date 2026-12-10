@@ -2,9 +2,14 @@ import * as THREE from 'three';
 import type {
   DungeonAtmospherePresetId,
   DungeonAtmosphereValues,
+  DungeonLightKind,
+  DungeonLightPlacement,
+  DungeonParticleStyle,
   DungeonSection,
   DungeonSectionAtmosphere,
 } from '../types';
+
+export type ConcreteParticleStyle = Exclude<DungeonParticleStyle, 'auto'>;
 
 export interface AtmospherePresetDefinition {
   id: DungeonAtmospherePresetId;
@@ -31,6 +36,8 @@ export interface AtmospherePresetDefinition {
   torchColor: string;
   torchIntensity: number;
   torchDistance: number;
+  /** Signature atmospheric particle style when particleStyle === 'auto' */
+  defaultParticleStyle: ConcreteParticleStyle;
   /** Default tunable values */
   defaults: {
     exposure: number;
@@ -40,6 +47,9 @@ export interface AtmospherePresetDefinition {
     envIntensity: number;
     fogStrength: number;
     playerTorch: boolean;
+    particleStyle: DungeonParticleStyle;
+    particleDensity: number;
+    bloomStrength: number;
   };
 }
 
@@ -54,12 +64,119 @@ export interface ResolvedDungeonAtmosphere {
   fogStrength: number;
   playerTorch: boolean;
   customBgColor?: string;
+  particleStyle: DungeonParticleStyle;
+  resolvedParticleStyle: ConcreteParticleStyle;
+  particleDensity: number;
+  bloomStrength: number;
+}
+
+export interface LightPresetDefinition {
+  kind: DungeonLightKind;
+  label: string;
+  shortLabel: string;
+  description: string;
+  color: string;
+  intensity: number;
+  distance: number;
+  heightY: number;
+  flicker: number;
+  showGlow: boolean;
+  /** Whether the animation uses organic fire flicker vs smooth magical pulse */
+  animationMode: 'fire' | 'pulse';
 }
 
 export const DEFAULT_ATMOSPHERE_PRESET: DungeonAtmospherePresetId = 'sunny_village';
 
 /** Default distance of the isometric orthographic camera from camTarget: length((-24, 24*1.15, 24)) */
 export const DEFAULT_ISO_CAM_DISTANCE = Math.hypot(24, 24 * 1.15, 24);
+
+/** Maximum simultaneous dynamic PointLights from placed lights (keeps WebGL shader count safe) */
+export const MAX_ACTIVE_PLACED_LIGHTS = 10;
+
+export const PARTICLE_STYLE_OPTIONS: Array<{ id: DungeonParticleStyle; label: string }> = [
+  { id: 'auto', label: 'Auto (Preset)' },
+  { id: 'none', label: 'Aus' },
+  { id: 'pollen', label: 'Sonnen-Pollen' },
+  { id: 'fireflies', label: 'Glühwürmchen' },
+  { id: 'embers', label: 'Glut & Asche' },
+  { id: 'spores', label: 'Nebel-Sporen' },
+];
+
+export const LIGHT_PRESETS: Record<DungeonLightKind, LightPresetDefinition> = {
+  lantern: {
+    kind: 'lantern',
+    label: 'Laterne (Warm)',
+    shortLabel: 'Laterne',
+    description: 'Gemütliches warmes Laternenlicht für Hauseingänge, Fenster und Dorfwege.',
+    color: '#ffbe6b',
+    intensity: 7.5,
+    distance: 11,
+    heightY: 2.1,
+    flicker: 0.14,
+    showGlow: true,
+    animationMode: 'fire',
+  },
+  torch: {
+    kind: 'torch',
+    label: 'Fackel (Flackernd)',
+    shortLabel: 'Fackel',
+    description: 'Lebendiges orange-warmes Fackellicht für Mauern, Höhlen und Dungeons.',
+    color: '#ff8a34',
+    intensity: 10.5,
+    distance: 13,
+    heightY: 2.0,
+    flicker: 0.42,
+    showGlow: true,
+    animationMode: 'fire',
+  },
+  campfire: {
+    kind: 'campfire',
+    label: 'Lagerfeuer',
+    shortLabel: 'Feuer',
+    description: 'Kräftiges Boden-Feuer mit großem Lichtradius und warmem Flackern.',
+    color: '#ff6f22',
+    intensity: 15.0,
+    distance: 16,
+    heightY: 0.85,
+    flicker: 0.55,
+    showGlow: true,
+    animationMode: 'fire',
+  },
+  arcane: {
+    kind: 'arcane',
+    label: 'Magisches Licht (Cyan)',
+    shortLabel: 'Arkan',
+    description: 'Sanft pulsierendes blau-türkises Licht für Portale, Schreine & Magier.',
+    color: '#38bdf8',
+    intensity: 9.5,
+    distance: 12,
+    heightY: 1.8,
+    flicker: 0.25,
+    showGlow: true,
+    animationMode: 'pulse',
+  },
+  crystal: {
+    kind: 'crystal',
+    label: 'Kristall-Leuchten (Violett)',
+    shortLabel: 'Kristall',
+    description: 'Mystisches violettes Schimmern für Ruinen, Wälder und geheime Orte.',
+    color: '#c084fc',
+    intensity: 9.0,
+    distance: 12,
+    heightY: 1.6,
+    flicker: 0.28,
+    showGlow: true,
+    animationMode: 'pulse',
+  },
+};
+
+export const LIGHT_PRESET_LIST: LightPresetDefinition[] = [
+  LIGHT_PRESETS.lantern,
+  LIGHT_PRESETS.torch,
+  LIGHT_PRESETS.campfire,
+  LIGHT_PRESETS.arcane,
+  LIGHT_PRESETS.crystal,
+];
 
 export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePresetDefinition> = {
   sunny_village: {
@@ -80,6 +197,7 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
     torchColor: '#ffb156',
     torchIntensity: 4.5,
     torchDistance: 13,
+    defaultParticleStyle: 'pollen',
     defaults: {
       exposure: 1.14,
       sunAzimuth: 58,
@@ -88,6 +206,9 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
       envIntensity: 0.78,
       fogStrength: 0.2,
       playerTorch: false,
+      particleStyle: 'auto',
+      particleDensity: 0.45,
+      bloomStrength: 0.16,
     },
   },
   golden_hour: {
@@ -108,6 +229,7 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
     torchColor: '#ff9d42',
     torchIntensity: 6.5,
     torchDistance: 14,
+    defaultParticleStyle: 'pollen',
     defaults: {
       exposure: 1.16,
       sunAzimuth: 40,
@@ -116,6 +238,9 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
       envIntensity: 0.68,
       fogStrength: 0.32,
       playerTorch: false,
+      particleStyle: 'auto',
+      particleDensity: 0.6,
+      bloomStrength: 0.28,
     },
   },
   moonlit_night: {
@@ -136,6 +261,7 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
     torchColor: '#ffa94d',
     torchIntensity: 8.5,
     torchDistance: 15,
+    defaultParticleStyle: 'fireflies',
     defaults: {
       exposure: 1.08,
       sunAzimuth: 64,
@@ -144,6 +270,9 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
       envIntensity: 0.42,
       fogStrength: 0.35,
       playerTorch: true,
+      particleStyle: 'auto',
+      particleDensity: 0.65,
+      bloomStrength: 0.38,
     },
   },
   torch_dungeon: {
@@ -164,6 +293,7 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
     torchColor: '#ff9638',
     torchIntensity: 11.5,
     torchDistance: 16,
+    defaultParticleStyle: 'embers',
     defaults: {
       exposure: 1.1,
       sunAzimuth: 55,
@@ -172,6 +302,9 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
       envIntensity: 0.38,
       fogStrength: 0.45,
       playerTorch: true,
+      particleStyle: 'auto',
+      particleDensity: 0.6,
+      bloomStrength: 0.4,
     },
   },
   misty_forest: {
@@ -192,6 +325,7 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
     torchColor: '#ffc266',
     torchIntensity: 6.0,
     torchDistance: 13,
+    defaultParticleStyle: 'spores',
     defaults: {
       exposure: 1.12,
       sunAzimuth: 70,
@@ -200,6 +334,9 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
       envIntensity: 0.68,
       fogStrength: 0.5,
       playerTorch: false,
+      particleStyle: 'auto',
+      particleDensity: 0.65,
+      bloomStrength: 0.25,
     },
   },
   studio_classic: {
@@ -220,6 +357,7 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
     torchColor: '#ffb156',
     torchIntensity: 5.0,
     torchDistance: 13,
+    defaultParticleStyle: 'none',
     defaults: {
       exposure: 1.12,
       sunAzimuth: 55,
@@ -228,6 +366,9 @@ export const ATMOSPHERE_PRESETS: Record<DungeonAtmospherePresetId, AtmospherePre
       envIntensity: 0.72,
       fogStrength: 0,
       playerTorch: false,
+      particleStyle: 'auto',
+      particleDensity: 0,
+      bloomStrength: 0,
     },
   },
 };
@@ -240,6 +381,15 @@ export const ATMOSPHERE_PRESET_LIST: AtmospherePresetDefinition[] = [
   ATMOSPHERE_PRESETS.misty_forest,
   ATMOSPHERE_PRESETS.studio_classic,
 ];
+
+const VALID_PARTICLE_STYLES: ReadonlySet<string> = new Set([
+  'auto',
+  'none',
+  'pollen',
+  'fireflies',
+  'embers',
+  'spores',
+]);
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
@@ -259,6 +409,20 @@ export function resolveAtmosphere(
       : DEFAULT_ATMOSPHERE_PRESET;
   const def = ATMOSPHERE_PRESETS[presetId];
   const d = def.defaults;
+
+  const particleStyle: DungeonParticleStyle =
+    typeof raw?.particleStyle === 'string' && VALID_PARTICLE_STYLES.has(raw.particleStyle)
+      ? (raw.particleStyle as DungeonParticleStyle)
+      : d.particleStyle;
+  const resolvedParticleStyle: ConcreteParticleStyle =
+    particleStyle === 'auto' ? def.defaultParticleStyle : particleStyle;
+
+  const rawDensity =
+    typeof raw?.particleDensity === 'number' && Number.isFinite(raw.particleDensity)
+      ? clamp(raw.particleDensity, 0, 1)
+      : particleStyle !== 'auto' && particleStyle !== 'none' && d.particleDensity === 0
+        ? 0.55
+        : d.particleDensity;
 
   return {
     preset: presetId,
@@ -285,6 +449,12 @@ export function resolveAtmosphere(
       ? raw.playerTorch
       : d.playerTorch,
     customBgColor: isValidHexColor(raw?.customBgColor) ? raw.customBgColor : undefined,
+    particleStyle,
+    resolvedParticleStyle,
+    particleDensity: resolvedParticleStyle === 'none' ? 0 : rawDensity,
+    bloomStrength: typeof raw?.bloomStrength === 'number' && Number.isFinite(raw.bloomStrength)
+      ? clamp(raw.bloomStrength, 0, 1)
+      : d.bloomStrength,
   };
 }
 
@@ -297,6 +467,9 @@ function extractValues(resolved: ResolvedDungeonAtmosphere): DungeonAtmosphereVa
     envIntensity: resolved.envIntensity,
     fogStrength: resolved.fogStrength,
     playerTorch: resolved.playerTorch,
+    particleStyle: resolved.particleStyle,
+    particleDensity: resolved.particleDensity,
+    bloomStrength: resolved.bloomStrength,
     ...(resolved.customBgColor ? { customBgColor: resolved.customBgColor } : {}),
   };
 }
@@ -333,6 +506,9 @@ export function createAtmosphereFromPreset(
     envIntensity: d.envIntensity,
     fogStrength: d.fogStrength,
     playerTorch: d.playerTorch,
+    particleStyle: d.particleStyle,
+    particleDensity: d.particleDensity,
+    bloomStrength: d.bloomStrength,
   };
 }
 
@@ -349,6 +525,15 @@ export function patchAtmosphereValues(
     ...extractValues(resolved),
     ...updates,
   };
+  // If user switches from 'none' (density 0) to a concrete particle style, restore a sensible default density
+  if (
+    updates.particleStyle &&
+    updates.particleStyle !== 'none' &&
+    updates.particleDensity === undefined &&
+    (nextValues.particleDensity ?? 0) <= 0.01
+  ) {
+    nextValues.particleDensity = 0.55;
+  }
   if (!nextValues.customBgColor) {
     delete nextValues.customBgColor;
   }
@@ -395,6 +580,9 @@ export function switchAtmospherePreset(
     envIntensity: mergedNext.envIntensity,
     fogStrength: mergedNext.fogStrength,
     playerTorch: mergedNext.playerTorch,
+    particleStyle: mergedNext.particleStyle,
+    particleDensity: mergedNext.particleDensity,
+    bloomStrength: mergedNext.bloomStrength,
     ...(mergedNext.customBgColor ? { customBgColor: mergedNext.customBgColor } : {}),
     presetOverrides: overrides,
   };
@@ -414,6 +602,81 @@ export function resetAtmospherePreset(
     ...base,
     ...(Object.keys(nextOverrides).length > 0 ? { presetOverrides: nextOverrides } : {}),
   };
+}
+
+/** Create a new placeable 3D light initialized from one of the 5 light presets. */
+export function createLightPlacementFromKind(
+  id: string,
+  kind: DungeonLightKind,
+  worldX: number,
+  worldZ: number,
+  sectionId: string,
+  overrides?: Partial<Omit<DungeonLightPlacement, 'id' | 'worldX' | 'worldZ' | 'sectionId'>>
+): DungeonLightPlacement {
+  const p = LIGHT_PRESETS[kind] ?? LIGHT_PRESETS.lantern;
+  return {
+    id,
+    kind: p.kind,
+    sectionId,
+    worldX: Math.round(worldX * 1000) / 1000,
+    worldZ: Math.round(worldZ * 1000) / 1000,
+    heightY: overrides?.heightY ?? p.heightY,
+    color: overrides?.color ?? p.color,
+    intensity: overrides?.intensity ?? p.intensity,
+    distance: overrides?.distance ?? p.distance,
+    flicker: overrides?.flicker ?? p.flicker,
+    showGlow: overrides?.showGlow ?? p.showGlow,
+    ...(overrides?.label ? { label: overrides.label } : {}),
+  };
+}
+
+/**
+ * Select up to `maxActive` placed lights in the active section closest to the camera target
+ * so the scene stays well within WebGL dynamic PointLight limits even on large maps.
+ */
+export function selectNearestLightsForPool(
+  lights: DungeonLightPlacement[],
+  activeSectionId: string,
+  targetX: number,
+  targetZ: number,
+  maxActive = MAX_ACTIVE_PLACED_LIGHTS
+): DungeonLightPlacement[] {
+  if (lights.length === 0 || maxActive <= 0) return [];
+  const inSection = lights.filter((l) => (l.sectionId ?? 'root') === activeSectionId);
+  if (inSection.length <= maxActive) return inSection;
+  return [...inSection]
+    .sort((a, b) => {
+      const da = (a.worldX - targetX) ** 2 + (a.worldZ - targetZ) ** 2;
+      const db = (b.worldX - targetX) ** 2 + (b.worldZ - targetZ) ** 2;
+      return da - db;
+    })
+    .slice(0, maxActive);
+}
+
+/**
+ * Compute organic animated light intensity for a placed light source.
+ * Uses multi-harmonic fire flicker for torches/campfires/lanterns and smooth breathing pulse for arcane/crystal.
+ */
+export function evaluateLightFlicker(
+  kind: DungeonLightKind,
+  baseIntensity: number,
+  flickerAmount: number,
+  elapsed: number,
+  phaseOffset: number
+): number {
+  const f = clamp(flickerAmount, 0, 1);
+  if (f <= 0.001) return Math.max(0, baseIntensity);
+  const mode = (LIGHT_PRESETS[kind] ?? LIGHT_PRESETS.lantern).animationMode;
+  const t = elapsed + phaseOffset;
+  if (mode === 'pulse') {
+    const wave = Math.sin(t * 2.1) * 0.65 + Math.sin(t * 3.7) * 0.35;
+    return Math.max(0.05, baseIntensity * (1 + wave * f * 0.28));
+  }
+  const flame =
+    Math.sin(t * 6.8) * 0.45 +
+    Math.sin(t * 13.3 + 1.1) * 0.35 +
+    Math.sin(t * 21.7 + 2.4) * 0.2;
+  return Math.max(0.05, baseIntensity * (1 + flame * f * 0.34));
 }
 
 /** Compute directional light position offset from spherical azimuth & elevation angles. */

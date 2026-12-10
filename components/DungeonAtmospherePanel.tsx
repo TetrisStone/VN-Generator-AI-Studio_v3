@@ -1,12 +1,14 @@
 import React from 'react';
-import { Flame, RotateCcw, Sun, X, CopyCheck, CloudFog, Sparkles, Check } from 'lucide-react';
+import { Flame, RotateCcw, Sun, X, CopyCheck, CloudFog, Sparkles, Check, Wand2 } from 'lucide-react';
 import type {
   DungeonAtmospherePresetId,
   DungeonAtmosphereValues,
+  DungeonParticleStyle,
   DungeonSectionAtmosphere,
 } from '../types';
 import {
   ATMOSPHERE_PRESET_LIST,
+  PARTICLE_STYLE_OPTIONS,
   cloneAtmosphere,
   patchAtmosphereValues,
   resetAtmospherePreset,
@@ -212,6 +214,62 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
             className="w-full accent-emerald-400 h-1.5 bg-gray-800 rounded-lg cursor-pointer"
           />
         </label>
+
+        {/* Subtle Bloom Glow */}
+        <label className="block space-y-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-gray-200 font-medium flex items-center gap-1">
+              <Wand2 size={11} className="text-fuchsia-300" /> Bloom (Licht-Leuchten)
+            </span>
+            <span className="font-mono text-fuchsia-300">{Math.round(resolved.bloomStrength * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={resolved.bloomStrength}
+            onChange={(e) => patch({ bloomStrength: parseFloat(e.target.value) })}
+            className="w-full accent-fuchsia-400 h-1.5 bg-gray-800 rounded-lg cursor-pointer"
+          />
+        </label>
+      </div>
+
+      {/* Atmospheric Particles */}
+      <div className="space-y-2 border-t border-gray-800 pt-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-gray-200 font-medium flex items-center gap-1">
+            <Sparkles size={11} className="text-amber-300" /> Partikel
+          </span>
+          <select
+            value={resolved.particleStyle}
+            onChange={(e) => patch({ particleStyle: e.target.value as DungeonParticleStyle })}
+            className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] font-semibold"
+          >
+            {PARTICLE_STYLE_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        {resolved.resolvedParticleStyle !== 'none' && (
+          <label className="block space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-gray-300">Partikel-Dichte</span>
+              <span className="font-mono text-amber-300">{Math.round(resolved.particleDensity * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={resolved.particleDensity}
+              onChange={(e) => patch({ particleDensity: parseFloat(e.target.value) })}
+              className="w-full accent-amber-400 h-1.5 bg-gray-800 rounded-lg cursor-pointer"
+            />
+          </label>
+        )}
       </div>
 
       {/* Toggles */}

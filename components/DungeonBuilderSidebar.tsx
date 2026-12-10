@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   DoorClosed,
+  Flame,
   Home,
   Move,
   Package,
@@ -20,7 +21,8 @@ import {
   Users,
   Zap,
 } from 'lucide-react';
-import type { Character, DungeonChunkType, DungeonZoneKind, EnemyTemplate } from '../types';
+import type { Character, DungeonChunkType, DungeonLightKind, DungeonZoneKind, EnemyTemplate } from '../types';
+import { LIGHT_PRESET_LIST } from '../utils/dungeonAtmosphere';
 
 export interface SidebarChunkItem {
   id: string;
@@ -38,7 +40,7 @@ export interface DungeonBuilderSidebarProps {
 
   // Placement state
   placementMode: {
-    type: 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'npc' | 'enemy' | 'zone';
+    type: 'floor' | 'wall' | 'door' | 'building' | 'prop' | 'npc' | 'enemy' | 'zone' | 'light';
     libId: string;
     rotationY: number;
   } | null;
@@ -59,10 +61,13 @@ export interface DungeonBuilderSidebarProps {
   villageNpcPlacedCount: number;
   portalZonePlacedCount: number;
   eventZonePlacedCount: number;
+  lightPlacedCounts: Record<DungeonLightKind, number>;
   onStartChunkPlacement: (type: DungeonChunkType, entry: SidebarChunkItem) => void;
   onStartVillageNpcPlacement: (entry: SidebarChunkItem) => void;
   onStartZonePlacement: (kind: DungeonZoneKind) => void;
   onClearZones: () => void;
+  onStartLightPlacement: (kind: DungeonLightKind) => void;
+  onClearLights: () => void;
   onRemoveChunkEntry: (id: string, isProjectAsset: boolean) => void;
   onRemoveVillageNpcEntry: (id: string, isProjectAsset: boolean) => void;
   onClearPlacementsOfType: (type: DungeonChunkType) => void;
@@ -142,7 +147,7 @@ export interface DungeonBuilderSidebarProps {
   onResetToCenter: () => void;
 }
 
-type SectionKey = 'floor' | 'wall' | 'door' | 'zones' | 'building' | 'prop' | 'villageNpcs' | 'characters' | 'bestiary' | 'testParty';
+type SectionKey = 'floor' | 'wall' | 'door' | 'zones' | 'lights' | 'building' | 'prop' | 'villageNpcs' | 'characters' | 'bestiary' | 'testParty';
 
 const stripExt = (name: string) => name.replace(/\.(glb|gltf)$/i, '');
 
@@ -165,10 +170,13 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
   villageNpcPlacedCount,
   portalZonePlacedCount,
   eventZonePlacedCount,
+  lightPlacedCounts,
   onStartChunkPlacement,
   onStartVillageNpcPlacement,
   onStartZonePlacement,
   onClearZones,
+  onStartLightPlacement,
+  onClearLights,
   onRemoveChunkEntry,
   onRemoveVillageNpcEntry,
   onClearPlacementsOfType,
@@ -198,6 +206,7 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
     wall: false,
     door: false,
     zones: false,
+    lights: false,
     building: false,
     prop: false,
     villageNpcs: false,
@@ -611,6 +620,79 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
             </div>
           )}
         </div>
+
+        {/* 3c. PLATZIERBARE LICHTQUELLEN (LATERNEN, FACKELN, LAGERFEUER, MAGIE) */}
+        {(() => {
+          const totalLights = LIGHT_PRESET_LIST.reduce((acc, p) => acc + (lightPlacedCounts[p.kind] || 0), 0);
+          return (
+            <div>
+              <button
+                type="button"
+                onClick={() => toggle('lights')}
+                className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs font-semibold text-gray-200 hover:bg-gray-900/70 transition-colors"
+              >
+                {open.lights ? <ChevronDown size={13} className="text-gray-500 shrink-0" /> : <ChevronRight size={13} className="text-gray-500 shrink-0" />}
+                <Flame size={13} className="text-amber-400 shrink-0" />
+                <span className="truncate">Lichtquellen (Laternen)</span>
+                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-amber-950 text-amber-300 border border-amber-800/70 ml-auto">
+                  {totalLights}
+                </span>
+              </button>
+
+              {open.lights && (
+                <div className="px-2.5 pb-2.5 space-y-1.5">
+                  <div className="space-y-1">
+                    {LIGHT_PRESET_LIST.map((preset) => {
+                      const active = placementMode?.type === 'light' && placementMode.libId === `light_${preset.kind}`;
+                      const count = lightPlacedCounts[preset.kind] || 0;
+                      return (
+                        <button
+                          key={preset.kind}
+                          type="button"
+                          onClick={() => (active ? onCancelPlacement() : onStartLightPlacement(preset.kind))}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-2 text-left transition-colors ${
+                            active
+                              ? 'bg-amber-600 border-amber-400 text-white'
+                              : 'bg-gray-900/80 border-gray-800 text-gray-200 hover:bg-gray-800 hover:border-amber-700/70 hover:text-white'
+                          }`}
+                          title={preset.description}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0 border border-white/35 shadow-sm"
+                            style={{ backgroundColor: preset.color, boxShadow: `0 0 8px ${preset.color}` }}
+                          />
+                          <span className="truncate flex-1">{preset.label}</span>
+                          {active ? (
+                            <Move size={12} className="shrink-0" />
+                          ) : (
+                            <span className="text-[10px] font-mono text-gray-400 shrink-0">{count}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {totalLights > 0 && (
+                    <div className="flex items-center justify-between text-[10px] text-gray-500 pt-0.5 px-1">
+                      <span>{totalLights} platziert</span>
+                      <button
+                        type="button"
+                        onClick={onClearLights}
+                        className="hover:text-rose-300 underline transition-colors"
+                      >
+                        Alle entfernen
+                      </button>
+                    </div>
+                  )}
+
+                  <p className="text-[10px] text-gray-500 px-1 pt-0.5 leading-snug">
+                    Frei an Häuser, Fenster, Laternen &amp; Wege setzen. Klick im Bau-Modus für Höhe, Farbe, Reichweite, Flackern &amp; sichtbaren Glüh-Kern.
+                  </p>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* 4. GEBÄUDE (BUILDINGS) — frei auf Boden-Kacheln platzierbar */}
         {renderChunkSection(

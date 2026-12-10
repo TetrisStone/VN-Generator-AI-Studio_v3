@@ -2,6 +2,10 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { 
   ArrowLeft, RotateCcw, Upload, Compass, Shield, User, 
   ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
@@ -14,7 +18,7 @@ import {
   EnemyTemplate, FormationSlotPos, RPGState, Scene, WorldInfo,
   DungeonProject, DungeonBaseGLB, DungeonChunkType, DungeonPropKind, DungeonPropPlacement,
   DungeonStructuralChunkType, DungeonNpcPlacement, DungeonNpcDialogueMode, DungeonNpcSceneTriggerMode,
-  DungeonSection, DungeonSectionAtmosphere,
+  DungeonSection, DungeonSectionAtmosphere, DungeonLightKind, DungeonLightPlacement,
   DungeonZone, DungeonZoneKind, DungeonZoneTriggerMode, DungeonReturnPoint
 } from '../types';
 import { isPassivePartyMember } from '../utils/companions';
@@ -31,6 +35,7 @@ import { useBattleScene, type BattleBridge, type EnemyStateMap } from './battle/
 import { BattleOverlay } from './battle/BattleOverlay';
 import { DungeonBuilderSidebar } from './DungeonBuilderSidebar';
 import { DungeonAtmospherePanel } from './DungeonAtmospherePanel';
+import { DungeonLightInspector } from './DungeonLightInspector';
 import { VillageDialogueOverlay, type VillageDialogueSession } from './VillageDialogueOverlay';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
@@ -68,14 +73,24 @@ import {
 } from '../utils/dungeonEvents';
 import { pruneUnmountedChunks } from '../utils/dungeonCleanup';
 import {
+  LIGHT_PRESETS,
+  MAX_ACTIVE_PLACED_LIGHTS,
   cloneAtmosphere,
   computeOrthoFogRange,
   computeSunOffset,
+  createLightPlacementFromKind,
   createSkyGradientTexture,
+  evaluateLightFlicker,
   mergeStoredSections,
   resolveAtmosphere,
+  selectNearestLightsForPool,
   type ResolvedDungeonAtmosphere,
 } from '../utils/dungeonAtmosphere';
+import {
+  buildLightVisualGroup,
+  createAtmosphereParticleSystem,
+  hashStringPhase,
+} from '../utils/dungeonEffects';
 
 interface DungeonTestViewProps {
   onExit: () => void;
@@ -206,6 +221,7 @@ interface PlacedChunkInstance {
 
 type PlacedPropInstance = DungeonPropPlacement;
 type PlacedZoneInstance = DungeonZone;
+type PlacedLightInstance = DungeonLightPlacement;
 
 type SectionInfo = DungeonSection;
 
@@ -224,6 +240,8 @@ interface PlacementSession {
   moveNpcId?: string;
   /** Set while an existing placed invisible zone is being moved (id of that instance) */
   moveZoneId?: string;
+  /** Set while an existing placed light source is being moved (id of that instance) */
+  moveLightId?: string;
 }
 
 type ChunkEditMode = 'move' | 'delete' | 'link' | null;
@@ -235,8 +253,8 @@ type ChunkEditMode = 'move' | 'delete' | 'link' | null;
 
 type NpcKind = 'npc' | 'enemy';
 
-// Placement scope: chunks snap to the 8m chunk grid, characters to sub-tiles, props & zones free-placed
-type PlacementType = ChunkType | NpcKind | 'zone';
+// Placement scope: chunks snap to the 8m chunk grid, characters to sub-tiles, props, zones & lights free-placed
+type PlacementType = ChunkType | NpcKind | 'zone' | 'light';
 
 // One uploaded character GLB file, reusable for arbitrarily many placements
 interface NpcLibraryEntry {
@@ -258,6 +276,7 @@ const CHUNK_LIBRARY_KEY = 'dungeon_chunk_library';
 const CHUNK_PLACEMENTS_KEY = 'dungeon_chunk_placements';
 const PROP_PLACEMENTS_KEY = 'dungeon_prop_placements';
 const ZONE_PLACEMENTS_KEY = 'dungeon_zone_placements';
+const LIGHT_PLACEMENTS_KEY = 'dungeon_light_placements';
 const CHUNK_SECTIONS_KEY = 'dungeon_sections';
 const NPC_LIBRARY_KEY = 'dungeon_npc_library';
 const NPC_PLACEMENTS_KEY = 'dungeon_npc_placements';
@@ -267,8 +286,8 @@ function makePlacementId(prefix: string): string {
 }
 
 // Ids for placing chunk copies (used by the pointerdown handler)
-// — shared helper so chunk, prop, npc and zone placements use the same format
-const PLACEMENT_ID_PREFIX = { chunk: 'plt', prop: 'ppl', npc: 'npl', zone: 'zon' } as const;
+// — shared helper so chunk, prop, npc, zone and light placements use the same format
+const PLACEMENT_ID_PREFIX = { chunk: 'plt', prop: 'ppl', npc: 'npl', zone: 'zon', light: 'lgt' } as const;
 
 // Rotation -> which cell edge the door mesh sits on (left = north at 0,
 // upper = east at -90/270) and its interior approach tile offsets
@@ -1313,6 +1332,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   useEffect(() => {
     selectedZoneIdRef.current = selectedZoneId;
   }, [selectedZoneId]);
+  // ---- Freely placed 3D light sources (lanterns, torches, campfires, magic glows) ----
+  const [placedLights, setPlacedLights] = useState<PlacedLightInstance[]>([]);
+  const placedLightsRef = useRef<PlacedLightInstance[]>([]);
+  const placedLightsGroupRef = useRef<THREE.Group | null>(null);
+  const [selectedLightId, setSelectedLightId] = useState<string | null>(null);
+  const selectedLightIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedLightIdRef.current = selectedLightId;
+  }, [selectedLightId]);
   const [propGridSnap, setPropGridSnap] = useState<boolean>(false);
   const propGridSnapRef = useRef<boolean>(false);
   useEffect(() => {
@@ -1329,11 +1357,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     moveNpcId?: string;
     movePropId?: string;
     moveZoneId?: string;
+    moveLightId?: string;
     zoneKind?: DungeonZoneKind;
     zoneWidth?: number;
     zoneDepth?: number;
     zoneHeight?: number;
     zoneTriggerMode?: DungeonZoneTriggerMode;
+    lightKind?: DungeonLightKind;
+    lightConfig?: Partial<PlacedLightInstance>;
     propNormScale?: number;
     propBaseHalfX?: number;
     propBaseHalfZ?: number;
@@ -1453,6 +1484,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const startZoneMoveByIdRef = useRef<(id: string) => void>(() => {});
   const updateZoneLiveVisualRef = useRef<(inst: PlacedZoneInstance) => void>(() => {});
   const mountZoneInstanceRef = useRef<(inst: PlacedZoneInstance) => void>(() => {});
+  const removePlacedLightByIdRef = useRef<(id: string) => void>(() => {});
+  const startLightMoveByIdRef = useRef<(id: string) => void>(() => {});
+  const updateLightLiveVisualRef = useRef<(inst: PlacedLightInstance) => void>(() => {});
+  const syncLightsGroupRef = useRef<(list: PlacedLightInstance[]) => void>(() => {});
+  const refreshLightVisualSelectionRef = useRef<() => void>(() => {});
   const updateGhostScaleVisualRef = useRef<() => void>(() => {});
 
   const runInteractRef = useRef<() => void>(() => {});
@@ -1620,6 +1656,27 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     setSelectedZoneId(null);
   }, [selectedZoneId]);
 
+  // Builder: selected placed 3D light source quick inspector actions
+  const selectedLight = placedLights.find(l => l.id === selectedLightId) ?? null;
+  const updateSelectedLight = useCallback((lightId: string, patch: Partial<PlacedLightInstance>) => {
+    let updatedInst: PlacedLightInstance | null = null;
+    const next = placedLightsRef.current.map(l => {
+      if (l.id !== lightId) return l;
+      updatedInst = { ...l, ...patch };
+      return updatedInst;
+    });
+    placedLightsRef.current = next;
+    setPlacedLights(next);
+    if (updatedInst) updateLightLiveVisualRef.current(updatedInst);
+    setItem(LIGHT_PLACEMENTS_KEY, next).catch(err => console.warn('light update save failed:', err));
+  }, [setItem]);
+
+  const removeSelectedLight = useCallback(() => {
+    if (!selectedLightId) return;
+    removePlacedLightByIdRef.current(selectedLightId);
+    setSelectedLightId(null);
+  }, [selectedLightId]);
+
   const adjustGhostScale = useCallback((delta: number) => {
     const placement = placementSceneRef.current;
     if (!placement || !isPropKind(placement.type)) return;
@@ -1691,6 +1748,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       placedChunks: placedChunksRef.current,
       placedProps: placedPropsRef.current,
       placedZones: placedZonesRef.current,
+      placedLights: placedLightsRef.current,
       npcLibrary: npcLibraryRef.current,
       placedNpcs: placedNpcsRef.current,
       baseFloor: bd.floor,
@@ -1708,7 +1766,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       flushProjectSave();
     }, 800);
     return () => clearTimeout(t);
-  }, [chunkLibrary, placedChunks, placedProps, placedZones, npcLibrary, placedNpcs, sections, baseDataState, flushProjectSave]);
+  }, [chunkLibrary, placedChunks, placedProps, placedZones, placedLights, npcLibrary, placedNpcs, sections, baseDataState, flushProjectSave]);
   useEffect(() => {
     return () => {
       if (dirtyProjectSaveRef.current) {
@@ -2473,6 +2531,28 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     playTactileSfx('click');
   }, [playTactileSfx]);
 
+  // Remove all placed 3D light sources in the active section
+  const clearAllLights = useCallback(async () => {
+    if (placementSceneRef.current?.type === 'light') {
+      placementSceneRef.current = null;
+      placementRequestSeqRef.current += 1;
+      setPlacementMode(null);
+      hideGhostRef.current?.();
+    }
+    const sec = activeSectionRef.current;
+    const remaining = placedLightsRef.current.filter(l => (l.sectionId ?? 'root') !== sec);
+    placedLightsRef.current = remaining;
+    setPlacedLights(remaining);
+    setSelectedLightId(null);
+    syncLightsGroupRef.current?.(remaining);
+    try {
+      await setItem(LIGHT_PLACEMENTS_KEY, remaining);
+    } catch (e) {
+      console.warn('Could not clear lights:', e);
+    }
+    playTactileSfx('click');
+  }, [playTactileSfx]);
+
   // Remove all placed copies of one type (chunks OR buildings/props)
   const clearPlacementsOfType = useCallback(async (type: ChunkType) => {
     // Exit placement mode if a copy of this type was being placed
@@ -2656,6 +2736,65 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       libId,
       fileName: labelName,
       rotationY: initRot,
+    });
+    applyGhostRef.current?.();
+    playTactileSfx('success');
+  }, [playTactileSfx]);
+
+  // Enter Placement Mode for a freely placed 3D light source (lantern, torch, campfire, arcane, crystal)
+  const startLightPlacement = useCallback((
+    kind: DungeonLightKind,
+    opts?: Partial<PlacedLightInstance>
+  ) => {
+    setHoveredCoord(null);
+    setSelectedNpcId(null);
+    setSelectedPropId(null);
+    setSelectedZoneId(null);
+    setSelectedLightId(null);
+    editModeRef.current = null;
+    setEditMode(null);
+    handleLinkModeChangedRef.current(false);
+
+    const preset = LIGHT_PRESETS[kind] ?? LIGHT_PRESETS.lantern;
+    const config: Partial<PlacedLightInstance> = {
+      kind: preset.kind,
+      color: opts?.color ?? preset.color,
+      intensity: opts?.intensity ?? preset.intensity,
+      distance: opts?.distance ?? preset.distance,
+      heightY: opts?.heightY ?? preset.heightY,
+      flicker: opts?.flicker ?? preset.flicker,
+      showGlow: opts?.showGlow ?? preset.showGlow,
+    };
+
+    ghostRotationRef.current = 0;
+    ghostScaleRef.current = 1.0;
+    ghostOffsetYRef.current = 0;
+
+    const ghostVisual = buildLightVisualGroup(
+      {
+        kind: preset.kind,
+        heightY: config.heightY ?? preset.heightY,
+        color: config.color ?? preset.color,
+        intensity: config.intensity ?? preset.intensity,
+        showGlow: config.showGlow ?? preset.showGlow,
+      },
+      { isPlayMode: false, isGhost: true }
+    );
+    const libId = `light_${preset.kind}`;
+
+    placementRequestSeqRef.current += 1;
+    placementSceneRef.current = {
+      type: 'light',
+      libId,
+      gltfScene: ghostVisual,
+      lightKind: preset.kind,
+      lightConfig: config,
+    };
+    setPlacementMode({
+      type: 'light',
+      libId,
+      fileName: preset.label,
+      rotationY: 0,
     });
     applyGhostRef.current?.();
     playTactileSfx('success');
@@ -3805,6 +3944,33 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
     };
 
+    // 4b. Subtle HDR Bloom post-processing (only runs when activeAtmosphere.bloomStrength > 0.01)
+    const composer = new EffectComposer(renderer);
+    const renderPass = new RenderPass(scene, camera);
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, container.clientWidth), Math.max(1, container.clientHeight)),
+      0.14,
+      0.42,
+      0.86
+    );
+    const outputPass = new OutputPass();
+    composer.addPass(renderPass);
+    composer.addPass(bloomPass);
+    composer.addPass(outputPass);
+    composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    // 4c. 1-Draw-Call Atmospheric Particle System (pollen, fireflies, embers, spores)
+    const atmosphereParticles = createAtmosphereParticleSystem(220);
+    scene.add(atmosphereParticles.points);
+
+    // 4d. Pooled dynamic PointLights for freely placed lanterns/torches/campfires/magic glows
+    const placedLightPool: THREE.PointLight[] = Array.from({ length: MAX_ACTIVE_PLACED_LIGHTS }, () => {
+      const pl = new THREE.PointLight(0xffbe6b, 0, 12, 1.6);
+      pl.visible = false;
+      scene.add(pl);
+      return pl;
+    });
+
     const applySectionAtmosphere = (sectionId?: string) => {
       const targetId = sectionId ?? activeSectionRef.current;
       const section = sectionsRef.current.find((s) => s.id === targetId);
@@ -3816,6 +3982,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       renderer.shadowMap.enabled = resolved.shadowsEnabled;
       dirLight.castShadow = resolved.shadowsEnabled;
       renderer.shadowMap.needsUpdate = true;
+      bloomPass.strength = resolved.bloomStrength * 0.85;
 
       scene.environmentIntensity = resolved.envIntensity;
 
@@ -3905,6 +4072,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     placedZonesGroup.name = 'PlacedZonesGroup';
     scene.add(placedZonesGroup);
     placedZonesGroupRef.current = placedZonesGroup;
+
+    // Freely placed 3D light sources (lanterns, torches, campfires, arcane, crystals)
+    const placedLightsGroup = new THREE.Group();
+    placedLightsGroup.name = 'PlacedLightsGroup';
+    scene.add(placedLightsGroup);
+    placedLightsGroupRef.current = placedLightsGroup;
 
     // Placed NPC/enemy characters (stand idle on walkable sub-tiles)
     const placedNpcsGroup = new THREE.Group();
@@ -4332,6 +4505,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             mountZoneInstanceRef.current(z);
           }
         }
+
+        // 4d. Restore freely placed 3D light sources (lanterns, torches, campfires, arcane, crystals)
+        const storedLights = await loadDungeonData<PlacedLightInstance[]>(LIGHT_PLACEMENTS_KEY, 'placedLights');
+        if (disposed) return;
+        if (Array.isArray(storedLights) && storedLights.length > 0) {
+          placedLightsRef.current = storedLights;
+          setPlacedLights(storedLights);
+          for (const l of storedLights) {
+            updateLightLiveVisualRef.current(l);
+          }
+        }
       } catch (err) {
         console.warn('Failed to restore placed chunks:', err);
       }
@@ -4536,7 +4720,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     const canPlaceAt = (t: PlacementType, cx: number, cz: number, rotY: number): boolean => {
       if (t === 'npc') return isNpcCellFree(cx, cz);
       if (t === 'enemy') return isNpcCellFree(cx, cz) && hasEnemyArenaSpace(cx, cz);
-      if (t === 'zone') return true;
+      if (t === 'zone' || t === 'light') return true;
       if (isPropKind(t)) return canPlacePropAt(cx, cz);
       const sectionEmpty = !placedChunksRef.current.some(p => sectOf(p) === activeSectionRef.current);
       const noAnchor = activeSectionRef.current !== 'root' || !hasBaseAnchor();
@@ -4852,6 +5036,92 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     };
 
     // -----------------------------------------------------------------------
+    // Placed 3D light sources (lanterns, torches, campfires, arcane, crystals)
+    // -----------------------------------------------------------------------
+    const mountLightInstance = (inst: PlacedLightInstance) => {
+      for (let i = placedLightsGroup.children.length - 1; i >= 0; i--) {
+        const existing = placedLightsGroup.children[i];
+        if (existing.userData?.lightId === inst.id) {
+          disposeObjectTree(existing);
+          placedLightsGroup.remove(existing);
+        }
+      }
+      const holder = new THREE.Group();
+      holder.name = `PlacedLight_${inst.kind}_${inst.id}`;
+      const visual = buildLightVisualGroup(inst, {
+        isPlayMode: playModeRef.current,
+        isSelected: !playModeRef.current && selectedLightIdRef.current === inst.id,
+      });
+      visual.position.y = getPickPlaneY();
+      holder.add(visual);
+      holder.position.set(inst.worldX, 0, inst.worldZ);
+      holder.visible = (inst.sectionId ?? 'root') === activeSectionRef.current;
+      holder.userData = {
+        lightId: inst.id,
+        lightKind: inst.kind,
+        sectionId: inst.sectionId ?? 'root',
+        phase: hashStringPhase(inst.id),
+      };
+      placedLightsGroup.add(holder);
+      return holder;
+    };
+    updateLightLiveVisualRef.current = (inst: PlacedLightInstance) => {
+      mountLightInstance(inst);
+    };
+
+    const syncLightsGroup = (list: PlacedLightInstance[]) => {
+      const keep = new Set(list.map(l => l.id));
+      for (let i = placedLightsGroup.children.length - 1; i >= 0; i--) {
+        const child = placedLightsGroup.children[i];
+        if (!keep.has(child.userData?.lightId)) {
+          disposeObjectTree(child);
+          placedLightsGroup.remove(child);
+        }
+      }
+    };
+    syncLightsGroupRef.current = syncLightsGroup;
+
+    const refreshLightVisualSelection = () => {
+      for (const l of placedLightsRef.current) {
+        mountLightInstance(l);
+      }
+    };
+    refreshLightVisualSelectionRef.current = refreshLightVisualSelection;
+
+    const deletePlacedLight = (inst: PlacedLightInstance) => {
+      const remaining = placedLightsRef.current.filter(l => l.id !== inst.id);
+      placedLightsRef.current = remaining;
+      setPlacedLights(remaining);
+      setSelectedLightId(prev => (prev === inst.id ? null : prev));
+      syncLightsGroup(remaining);
+      setItem(LIGHT_PLACEMENTS_KEY, remaining).catch(err => console.warn('light save failed:', err));
+      playTactileSfx('click');
+    };
+    removePlacedLightByIdRef.current = (id: string) => {
+      const inst = placedLightsRef.current.find(l => l.id === id);
+      if (inst) deletePlacedLight(inst);
+    };
+
+    const findPlacedLightAtEvent = (e: MouseEvent): { inst: PlacedLightInstance } | null => {
+      if (playModeRef.current || placedLightsRef.current.length === 0) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, camera);
+      const visibleChildren = placedLightsGroup.children.filter(c => c.visible);
+      if (visibleChildren.length === 0) return null;
+      const hits = raycaster.intersectObjects(visibleChildren, true);
+      for (const h of hits) {
+        let obj: THREE.Object3D | null = h.object;
+        while (obj && !obj.userData?.lightId) obj = obj.parent;
+        if (!obj) continue;
+        const inst = placedLightsRef.current.find(l => l.id === obj!.userData.lightId);
+        if (inst) return { inst };
+      }
+      return null;
+    };
+
+    // -----------------------------------------------------------------------
     // Placed NPC & enemy characters (idle figures on walkable sub-tiles)
     // -----------------------------------------------------------------------
 
@@ -5042,6 +5312,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     let npcMoveSession: { inst: PlacedNpcInstance; gltfScene: THREE.Group; animations: THREE.AnimationClip[] } | null = null;
     // Carried freely placed invisible zone
     let zoneMoveSession: { inst: PlacedZoneInstance } | null = null;
+    // Carried freely placed 3D light source
+    let lightMoveSession: { inst: PlacedLightInstance } | null = null;
 
     // Puts a carried chunk back on its original cell (aborted move)
     const restoreMoveSession = () => {
@@ -5089,12 +5361,24 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       setPlacedZones(back);
     };
 
-    // Shared restore for every abort path (chunks, props, zones AND characters)
+    // Puts a carried 3D light source back at its original position (aborted move)
+    const restoreLightMoveSession = () => {
+      const src = lightMoveSession;
+      if (!src) return;
+      lightMoveSession = null;
+      mountLightInstance(src.inst);
+      const back = [...placedLightsRef.current, src.inst];
+      placedLightsRef.current = back;
+      setPlacedLights(back);
+    };
+
+    // Shared restore for every abort path (chunks, props, zones, lights AND characters)
     const restoreActiveMove = () => {
       restoreMoveSession();
       restorePropMoveSession();
       restoreNpcMoveSession();
       restoreZoneMoveSession();
+      restoreLightMoveSession();
     };
     restoreMoveRef.current = restoreActiveMove;
 
@@ -5135,6 +5419,42 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     startZoneMoveByIdRef.current = (id: string) => {
       const inst = placedZonesRef.current.find(z => z.id === id);
       if (inst) startZoneMoveSession(inst);
+    };
+
+    const startLightMoveSession = (inst: PlacedLightInstance) => {
+      restoreActiveMove();
+      setSelectedLightId(null);
+      lightMoveSession = { inst };
+      const next = placedLightsRef.current.filter(l => l.id !== inst.id);
+      placedLightsRef.current = next;
+      setPlacedLights(next);
+      syncLightsGroup(next);
+      ghostRotationRef.current = 0;
+      ghostScaleRef.current = 1.0;
+      ghostOffsetYRef.current = 0;
+      const ghostVisual = buildLightVisualGroup(inst, { isPlayMode: false, isGhost: true });
+      const libId = `light_${inst.kind}`;
+      placementSceneRef.current = {
+        type: 'light',
+        libId,
+        gltfScene: ghostVisual,
+        moveLightId: inst.id,
+        lightKind: inst.kind,
+        lightConfig: inst,
+      };
+      setPlacementMode({
+        type: 'light',
+        libId,
+        fileName: inst.label?.trim() || LIGHT_PRESETS[inst.kind]?.label || 'Lichtquelle',
+        rotationY: 0,
+        moveLightId: inst.id,
+      });
+      applyGhostRef.current?.();
+      playTactileSfx('success');
+    };
+    startLightMoveByIdRef.current = (id: string) => {
+      const inst = placedLightsRef.current.find(l => l.id === id);
+      if (inst) startLightMoveSession(inst);
     };
 
     // Raycast against placed chunk copies, resolves the owning instance
@@ -5369,6 +5689,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         const zid = child.userData?.zoneId as string | undefined;
         const z = zid ? placedZonesRef.current.find(item => item.id === zid) : undefined;
         child.visible = z ? isZoneVisibleInCurrentMode(z, sectionId) : false;
+      });
+      placedLightsGroup.children.forEach(child => {
+        const childSect = (child.userData?.sectionId as string) ?? 'root';
+        child.visible = childSect === sectionId;
       });
       placedNpcsGroup.children.forEach(child => {
         const childSect = (child.userData?.sectionId as string) ?? 'root';
@@ -5655,6 +5979,22 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         ghostModelHolder.remove(ghostModelHolder.children[0]);
       }
       const pickY = getPickPlaneY();
+      if (placement.type === 'light') {
+        const lightGhost = placement.gltfScene.clone(true);
+        lightGhost.position.y = pickY;
+        ghostModelHolder.add(lightGhost);
+        ghostModelHolder.rotation.y = 0;
+        const fs = 0.65 / CHUNK_CELL;
+        ghostFootprint.scale.set(fs, fs, 1);
+        ghostBorder.scale.set(fs, fs, 1);
+        ghostFootprint.rotation.z = 0;
+        ghostBorder.rotation.z = 0;
+        ghostFootprint.position.y = pickY + 0.02;
+        ghostBorder.position.y = pickY + 0.025;
+        ghostGroupRef.current.visible = false;
+        return;
+      }
+
       if (placement.type === 'zone') {
         const zoneGhost = placement.gltfScene.clone(true);
         zoneGhost.position.y = pickY + ghostOffsetYRef.current;
@@ -5752,7 +6092,31 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       const isChar = placement.type === 'npc' || placement.type === 'enemy';
       const isProp = isPropKind(placement.type);
       const isZone = placement.type === 'zone';
+      const isLight = placement.type === 'light';
       const pickY = getPickPlaneY();
+
+      if (isLight) {
+        const snap = propGridSnapRef.current || e.shiftKey;
+        const wx = snap ? Math.round(rayHitVec.x / tSize) * tSize : rayHitVec.x;
+        const wz = snap ? Math.round(rayHitVec.z / tSize) * tSize : rayHitVec.z;
+        lastGhostCell = { x: wx, z: wz };
+        lastGhostValid = true;
+
+        const lColorHex = new THREE.Color(placement.lightConfig?.color || '#ffbe6b').getHex();
+        ghostFootprintMat.color.setHex(lColorHex);
+        ghostBorderMat.color.setHex(lColorHex);
+        const fs = 0.65 / CHUNK_CELL;
+        ghostFootprint.scale.set(fs, fs, 1);
+        ghostBorder.scale.set(fs, fs, 1);
+        ghostFootprint.rotation.z = 0;
+        ghostBorder.rotation.z = 0;
+        ghostFootprint.position.y = pickY + 0.02;
+        ghostBorder.position.y = pickY + 0.025;
+        ghostGroupRef.current.position.set(wx, 0, wz);
+        ghostModelHolder.rotation.y = 0;
+        ghostGroupRef.current.visible = true;
+        return true;
+      }
 
       if (isZone) {
         const snap = propGridSnapRef.current || e.shiftKey;
@@ -5889,9 +6253,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         return;
       }
 
-      // Edit modes: hovering a placed zone, prop, chunk or character signals "pickable"
+      // Edit modes: hovering a placed light, zone, prop, chunk or character signals "pickable"
       if (editModeRef.current) {
-        const hit = findPlacedZoneAtEvent(e) || findPlacedPropAtEvent(e) || findPlacedNpcAtEvent(e) || findPlacedChunkAtEvent(e);
+        const hit = findPlacedLightAtEvent(e) || findPlacedZoneAtEvent(e) || findPlacedPropAtEvent(e) || findPlacedNpcAtEvent(e) || findPlacedChunkAtEvent(e);
         if (hit) {
           setHoveredCoord(null);
           if (hoverIndicatorRef.current) hoverIndicatorRef.current.visible = false;
@@ -5957,6 +6321,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           }
           return;
         }
+        const lightHit = findPlacedLightAtEvent(e);
+        if (lightHit) {
+          if (editModeRef.current === 'delete') deletePlacedLight(lightHit.inst);
+          else startLightMoveSession(lightHit.inst);
+          return;
+        }
         const zoneHit = findPlacedZoneAtEvent(e);
         if (zoneHit) {
           if (editModeRef.current === 'delete') deletePlacedZone(zoneHit.inst);
@@ -5983,12 +6353,33 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         return;
       }
 
-      // Builder only: click a placed zone, character, or building/prop to open its quick settings.
+      // Builder only: click a placed light, zone, character, or building/prop to open its quick settings.
       if (e.button === 0 && !playModeRef.current && !placementSceneRef.current && !editModeRef.current) {
+        const lightSelHit = findPlacedLightAtEvent(e);
+        if (lightSelHit) {
+          setSelectedNpcId(null);
+          setSelectedPropId(null);
+          if (selectedZoneIdRef.current) {
+            selectedZoneIdRef.current = null;
+            setSelectedZoneId(null);
+            refreshLinkHighlights();
+          }
+          const nextLightSel = selectedLightIdRef.current === lightSelHit.inst.id ? null : lightSelHit.inst.id;
+          selectedLightIdRef.current = nextLightSel;
+          setSelectedLightId(nextLightSel);
+          refreshLightVisualSelection();
+          playTactileSfx('click');
+          return;
+        }
         const zoneSelHit = findPlacedZoneAtEvent(e);
         if (zoneSelHit) {
           setSelectedNpcId(null);
           setSelectedPropId(null);
+          if (selectedLightIdRef.current) {
+            selectedLightIdRef.current = null;
+            setSelectedLightId(null);
+            refreshLightVisualSelection();
+          }
           const nextZoneSel = selectedZoneIdRef.current === zoneSelHit.inst.id ? null : zoneSelHit.inst.id;
           selectedZoneIdRef.current = nextZoneSel;
           setSelectedZoneId(nextZoneSel);
@@ -6004,6 +6395,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             setSelectedZoneId(null);
             refreshLinkHighlights();
           }
+          if (selectedLightIdRef.current) {
+            selectedLightIdRef.current = null;
+            setSelectedLightId(null);
+            refreshLightVisualSelection();
+          }
           setSelectedNpcId(prev => (prev === npcSelHit.inst.id ? null : npcSelHit.inst.id));
           playTactileSfx('click');
           return;
@@ -6016,6 +6412,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             setSelectedZoneId(null);
             refreshLinkHighlights();
           }
+          if (selectedLightIdRef.current) {
+            selectedLightIdRef.current = null;
+            setSelectedLightId(null);
+            refreshLightVisualSelection();
+          }
           setSelectedPropId(prev => (prev === propSelHit.inst.id ? null : propSelHit.inst.id));
           playTactileSfx('click');
           return;
@@ -6026,6 +6427,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           selectedZoneIdRef.current = null;
           setSelectedZoneId(null);
           refreshLinkHighlights();
+        }
+        if (selectedLightIdRef.current) {
+          selectedLightIdRef.current = null;
+          setSelectedLightId(null);
+          refreshLightVisualSelection();
         }
       }
 
@@ -6046,13 +6452,44 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         }
       }
 
-      // Placement Mode: left click places the chunk/prop/npc/zone, other interaction paused
+      // Placement Mode: left click places the chunk/prop/npc/zone/light, other interaction paused
       if (updateGhostForEvent(e)) {
         if (e.button === 0 && lastGhostCell) {
           const placement = placementSceneRef.current;
           if (placement && lastGhostValid) {
-            // Invisible portal or event trigger zone
-            if (placement.type === 'zone') {
+            // Freely placed 3D light source (lantern, torch, campfire, arcane, crystal)
+            if (placement.type === 'light') {
+              const carriedLight = placement.moveLightId ? lightMoveSession : null;
+              const kind: DungeonLightKind = placement.lightKind ?? 'lantern';
+              const instLight: PlacedLightInstance = carriedLight
+                ? {
+                    ...carriedLight.inst,
+                    worldX: Math.round(lastGhostCell.x * 1000) / 1000,
+                    worldZ: Math.round(lastGhostCell.z * 1000) / 1000,
+                  }
+                : createLightPlacementFromKind(
+                    makePlacementId(PLACEMENT_ID_PREFIX.light),
+                    kind,
+                    lastGhostCell.x,
+                    lastGhostCell.z,
+                    activeSectionRef.current,
+                    placement.lightConfig
+                  );
+              const nextLights = [...placedLightsRef.current.filter(l => l.id !== instLight.id), instLight];
+              placedLightsRef.current = nextLights;
+              setPlacedLights(nextLights);
+              lightMoveSession = null;
+              selectedLightIdRef.current = carriedLight ? null : instLight.id;
+              setSelectedLightId(carriedLight ? null : instLight.id);
+              mountLightInstance(instLight);
+              setItem(LIGHT_PLACEMENTS_KEY, nextLights).catch(err => console.warn('light placement save failed:', err));
+              placementSceneRef.current = null;
+              placementRequestSeqRef.current += 1;
+              setPlacementMode(null);
+              if (ghostGroupRef.current) ghostGroupRef.current.visible = false;
+              renderer.domElement.style.cursor = 'default';
+              playTactileSfx('success');
+            } else if (placement.type === 'zone') {
               const carriedZone = placement.moveZoneId ? zoneMoveSession : null;
               const kind: DungeonZoneKind = placement.zoneKind ?? 'portal';
               const instZone: PlacedZoneInstance = carriedZone
@@ -6410,7 +6847,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
     const handleResize = () => {
       if (!container || !rendererRef.current || !cameraRef.current) return;
-      rendererRef.current.setSize(container.clientWidth, container.clientHeight);
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      rendererRef.current.setSize(w, h);
+      composer.setSize(w, h);
+      bloomPass.setSize(w, h);
       applyCameraFrustum();
     };
 
@@ -6602,7 +7043,63 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         playerTorchLight.intensity = activeAtmosphere.definition.torchIntensity * flicker;
       }
 
-      renderer.render(scene, camera);
+      // Tick 1-draw-call atmospheric particles (pollen, fireflies, embers, spores)
+      atmosphereParticles.update(delta, elapsed, camTarget, activeAtmosphere);
+
+      // Update pooled dynamic PointLights for the nearest placed lights in the active section
+      const activeLights = selectNearestLightsForPool(
+        placedLightsRef.current,
+        activeSectionRef.current,
+        camTarget.x,
+        camTarget.z,
+        MAX_ACTIVE_PLACED_LIGHTS
+      );
+      const lightFloorY = getPickPlaneY();
+      for (let i = 0; i < placedLightPool.length; i++) {
+        const pl = placedLightPool[i];
+        const cfg = activeLights[i];
+        if (cfg) {
+          pl.visible = true;
+          pl.position.set(cfg.worldX, lightFloorY + cfg.heightY, cfg.worldZ);
+          pl.color.set(cfg.color);
+          pl.distance = cfg.distance;
+          pl.intensity = evaluateLightFlicker(
+            cfg.kind,
+            cfg.intensity,
+            cfg.flicker,
+            elapsed,
+            hashStringPhase(cfg.id)
+          );
+        } else if (pl.visible) {
+          pl.visible = false;
+          pl.intensity = 0;
+        }
+      }
+
+      // Sync visible light halo sprites with subtle flicker/pulse
+      if (placedLightsGroup.children.length > 0) {
+        for (const holder of placedLightsGroup.children) {
+          if (!holder.visible) continue;
+          const lid = holder.userData?.lightId as string | undefined;
+          const lCfg = lid ? placedLightsRef.current.find(item => item.id === lid) : undefined;
+          if (!lCfg || lCfg.flicker <= 0.01) continue;
+          const halo = holder.getObjectByName('LightHalo') as THREE.Sprite | undefined;
+          if (halo) {
+            const baseScale = (halo.userData?.baseScale as number) || 1.0;
+            const phase = (holder.userData?.phase as number) || 0;
+            const ratio =
+              evaluateLightFlicker(lCfg.kind, 1.0, lCfg.flicker, elapsed, phase);
+            const s = baseScale * (0.88 + ratio * 0.12);
+            halo.scale.set(s, s, 1);
+          }
+        }
+      }
+
+      if (activeAtmosphere.bloomStrength > 0.01) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
     };
 
     // -----------------------------------------------------------------------
@@ -6924,6 +7421,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         renderer.domElement.parentNode.removeChild(renderer.domElement);
       }
       applySectionAtmosphereRef.current = () => {};
+      removePlacedLightByIdRef.current = () => {};
+      startLightMoveByIdRef.current = () => {};
+      updateLightLiveVisualRef.current = () => {};
+      syncLightsGroupRef.current = () => {};
+      refreshLightVisualSelectionRef.current = () => {};
+      scene.remove(atmosphereParticles.points);
+      atmosphereParticles.dispose();
+      for (const child of placedLightsGroup.children) disposeObjectTree(child);
+      placedLightsGroupRef.current = null;
+      bloomPass.dispose();
+      composer.dispose();
       if (activeSkyTexture) {
         activeSkyTexture.dispose();
         activeSkyTexture = null;
@@ -7142,6 +7650,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const villageNpcPlacedCount = placedNpcs.filter(p => p.kind === 'npc' && !p.characterId).length;
   const portalZonePlacedCount = placedZones.filter(z => z.kind === 'portal').length;
   const eventZonePlacedCount = placedZones.filter(z => z.kind === 'event').length;
+  const activeSectionLights = placedLights.filter(l => (l.sectionId ?? 'root') === activeSection);
+  const lightPlacedCounts: Record<DungeonLightKind, number> = {
+    lantern: activeSectionLights.filter(l => l.kind === 'lantern').length,
+    torch: activeSectionLights.filter(l => l.kind === 'torch').length,
+    campfire: activeSectionLights.filter(l => l.kind === 'campfire').length,
+    arcane: activeSectionLights.filter(l => l.kind === 'arcane').length,
+    crystal: activeSectionLights.filter(l => l.kind === 'crystal').length,
+  };
   const portraitAssets = assets.filter(a => a.assetType !== 'model' && a.assetType !== 'audio' && a.category !== 'dungeon_3d' && !!a.fileUrl);
 
   const placeableCharacters = characters.filter(c => !!c.model3dSrc);
@@ -7601,7 +8117,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             </button>
             <button
               onClick={() => { toggleEditMode('move'); playTactileSfx('click'); }}
-              disabled={placedChunks.length === 0 && placedProps.length === 0 && placedNpcs.length === 0}
+              disabled={placedChunks.length === 0 && placedProps.length === 0 && placedNpcs.length === 0 && placedZones.length === 0 && placedLights.length === 0}
               className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
                 editMode === 'move'
                   ? 'bg-amber-600 text-white border-amber-400'
@@ -7612,7 +8128,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             </button>
             <button
               onClick={() => { toggleEditMode('delete'); playTactileSfx('click'); }}
-              disabled={placedChunks.length === 0 && placedProps.length === 0 && placedNpcs.length === 0}
+              disabled={placedChunks.length === 0 && placedProps.length === 0 && placedNpcs.length === 0 && placedZones.length === 0 && placedLights.length === 0}
               className={`px-2 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
                 editMode === 'delete'
                   ? 'bg-rose-600 text-white border-rose-400'
@@ -8520,6 +9036,31 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         </div>
       )}
 
+      {/* BUILDER: Placed 3D Light Source Quick Inspector */}
+      {!playMode && selectedLight && (
+        <DungeonLightInspector
+          light={selectedLight}
+          onUpdate={(patch) => updateSelectedLight(selectedLight.id, patch)}
+          onDuplicate={() => {
+            startLightPlacement(selectedLight.kind, {
+              color: selectedLight.color,
+              intensity: selectedLight.intensity,
+              distance: selectedLight.distance,
+              heightY: selectedLight.heightY,
+              flicker: selectedLight.flicker,
+              showGlow: selectedLight.showGlow,
+            });
+          }}
+          onMove={() => startLightMoveByIdRef.current(selectedLight.id)}
+          onDelete={removeSelectedLight}
+          onClose={() => {
+            selectedLightIdRef.current = null;
+            setSelectedLightId(null);
+            refreshLightVisualSelectionRef.current();
+          }}
+        />
+      )}
+
       {/* COLLAPSIBLE LEFT BUILDER SIDEBAR — builder only */}
       {!playMode && (
         <DungeonBuilderSidebar
@@ -8541,10 +9082,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           villageNpcPlacedCount={villageNpcPlacedCount}
           portalZonePlacedCount={portalZonePlacedCount}
           eventZonePlacedCount={eventZonePlacedCount}
+          lightPlacedCounts={lightPlacedCounts}
           onStartChunkPlacement={(type, entry) => { void startPlacement(type, entry); }}
           onStartVillageNpcPlacement={(entry) => { void startPlacement('npc', entry); }}
           onStartZonePlacement={(kind) => { startZonePlacement(kind); }}
           onClearZones={() => { void clearAllZones(); }}
+          onStartLightPlacement={(kind) => { startLightPlacement(kind); }}
+          onClearLights={() => { void clearAllLights(); }}
           onRemoveChunkEntry={(id, isProjectAsset) => { void removeChunkLibraryEntry(id, isProjectAsset); }}
           onRemoveVillageNpcEntry={(id, isProjectAsset) => { void removeVillageNpcEntry(id, isProjectAsset); }}
           onClearPlacementsOfType={(type) => { void clearPlacementsOfType(type); }}

@@ -3,13 +3,18 @@ import {
   ATMOSPHERE_PRESETS,
   ATMOSPHERE_PRESET_LIST,
   DEFAULT_ATMOSPHERE_PRESET,
+  LIGHT_PRESETS,
+  LIGHT_PRESET_LIST,
   computeOrthoFogRange,
   computeSunOffset,
   createAtmosphereFromPreset,
+  createLightPlacementFromKind,
+  evaluateLightFlicker,
   mergeStoredSections,
   patchAtmosphereValues,
   resetAtmospherePreset,
   resolveAtmosphere,
+  selectNearestLightsForPool,
   switchAtmospherePreset,
 } from '../utils/dungeonAtmosphere';
 
@@ -89,6 +94,54 @@ describe('dungeonAtmosphere', () => {
     expect(createAtmosphereFromPreset('torch_dungeon').playerTorch).toBe(true);
     expect(createAtmosphereFromPreset('moonlit_night').playerTorch).toBe(true);
     expect(createAtmosphereFromPreset('sunny_village').playerTorch).toBe(false);
+  });
+
+  it('resolves auto atmospheric particle styles per preset and clamps bloom/density cleanly', () => {
+    expect(resolveAtmosphere({ preset: 'sunny_village' }).resolvedParticleStyle).toBe('pollen');
+    expect(resolveAtmosphere({ preset: 'moonlit_night' }).resolvedParticleStyle).toBe('fireflies');
+    expect(resolveAtmosphere({ preset: 'torch_dungeon' }).resolvedParticleStyle).toBe('embers');
+    expect(resolveAtmosphere({ preset: 'misty_forest' }).resolvedParticleStyle).toBe('spores');
+    expect(resolveAtmosphere({ preset: 'studio_classic' }).resolvedParticleStyle).toBe('none');
+
+    // Switching studio_classic from 'none' to 'fireflies' automatically restores non-zero density
+    const enabledOnStudio = patchAtmosphereValues({ preset: 'studio_classic' }, {
+      particleStyle: 'fireflies',
+      bloomStrength: 1.5,
+    });
+    const resolved = resolveAtmosphere(enabledOnStudio);
+    expect(resolved.resolvedParticleStyle).toBe('fireflies');
+    expect(resolved.particleDensity).toBeGreaterThan(0);
+    expect(resolved.bloomStrength).toBe(1);
+  });
+
+  it('creates placeable lights from all 5 presets and pools nearest active-section lights safely', () => {
+    expect(LIGHT_PRESET_LIST).toHaveLength(5);
+    const lantern = createLightPlacementFromKind('lgt_1', 'lantern', 2.3456, -4.1234, 'root');
+    expect(lantern.worldX).toBe(2.346);
+    expect(lantern.worldZ).toBe(-4.123);
+    expect(lantern.color).toBe(LIGHT_PRESETS.lantern.color);
+    expect(lantern.showGlow).toBe(true);
+
+    const lights = [
+      createLightPlacementFromKind('far', 'torch', 40, 40, 'root'),
+      createLightPlacementFromKind('other_sec', 'arcane', 0, 0, 'sec_2'),
+      createLightPlacementFromKind('near', 'lantern', 1, 1, 'root'),
+      createLightPlacementFromKind('mid', 'campfire', 8, 2, 'root'),
+    ];
+    const pooled = selectNearestLightsForPool(lights, 'root', 0, 0, 2);
+    expect(pooled.map((l) => l.id)).toEqual(['near', 'mid']);
+  });
+
+  it('evaluates organic light flicker deterministically and stays bounded', () => {
+    expect(evaluateLightFlicker('torch', 10, 0, 3.2, 0)).toBe(10);
+    for (let t = 0; t < 10; t += 0.37) {
+      const fireVal = evaluateLightFlicker('campfire', 12, 0.8, t, 1.5);
+      const pulseVal = evaluateLightFlicker('arcane', 10, 0.6, t, 0.4);
+      expect(fireVal).toBeGreaterThan(5);
+      expect(fireVal).toBeLessThan(20);
+      expect(pulseVal).toBeGreaterThan(6);
+      expect(pulseVal).toBeLessThan(15);
+    }
   });
 
   it('computes sun offset vector preserving distance and positive elevation', () => {

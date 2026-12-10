@@ -462,6 +462,14 @@ export type DungeonAtmospherePresetId =
   | 'misty_forest'
   | 'studio_classic';
 
+export type DungeonParticleStyle =
+  | 'auto'
+  | 'none'
+  | 'pollen'
+  | 'fireflies'
+  | 'embers'
+  | 'spores';
+
 export interface DungeonAtmosphereValues {
   /** Renderer toneMappingExposure (0.4 - 1.8) */
   exposure?: number;
@@ -479,12 +487,43 @@ export interface DungeonAtmosphereValues {
   playerTorch?: boolean;
   /** Optional custom backdrop hex color (#rrggbb) overriding the preset sky gradient */
   customBgColor?: string;
+  /** Atmospheric floating particle style ('auto' follows the active preset) */
+  particleStyle?: DungeonParticleStyle;
+  /** Atmospheric particle density (0 - 1) */
+  particleDensity?: number;
+  /** Subtle HDR bloom glow strength (0 - 1) */
+  bloomStrength?: number;
 }
 
 export interface DungeonSectionAtmosphere extends DungeonAtmosphereValues {
   preset: DungeonAtmospherePresetId;
   /** Remembered user tweaks per preset so switching presets to compare never loses edits */
   presetOverrides?: Partial<Record<DungeonAtmospherePresetId, DungeonAtmosphereValues>>;
+}
+
+export type DungeonLightKind = 'lantern' | 'torch' | 'campfire' | 'arcane' | 'crystal';
+
+/** Freely placed 3D point light source (lantern, torch, campfire, magic glow) in a dungeon/village section */
+export interface DungeonLightPlacement {
+  id: string;
+  kind: DungeonLightKind;
+  sectionId?: string; // undefined = root section
+  worldX: number;
+  worldZ: number;
+  /** Height above floor plane in meters */
+  heightY: number;
+  /** Hex color (#rrggbb) */
+  color: string;
+  /** PointLight intensity (0.5 - 25) */
+  intensity: number;
+  /** Light attenuation distance in meters (2 - 24) */
+  distance: number;
+  /** Organic flicker / pulse amount (0 - 1) */
+  flicker: number;
+  /** Show visible glowing core + halo in play mode (false = hidden light tucked inside a 3D lamp/window) */
+  showGlow: boolean;
+  /** Optional custom name in editor */
+  label?: string;
 }
 
 export interface DungeonSection {
@@ -680,6 +719,7 @@ export interface DungeonProject {
   placedChunks: DungeonChunkPlacement[];
   placedProps?: DungeonPropPlacement[];
   placedZones?: DungeonZone[];
+  placedLights?: DungeonLightPlacement[];
   npcLibrary: DungeonNpcLibraryEntry[];
   placedNpcs: DungeonNpcPlacement[];
   /** Fixed / mandatory character IDs for this dungeon */
