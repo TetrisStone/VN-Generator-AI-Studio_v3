@@ -29,6 +29,7 @@ import { useAssetUrl } from './ui/useAssetUrl';
 import { getItem } from '../utils/db';
 import { mergeStoredSections } from '../utils/dungeonAtmosphere';
 import { CharacterModel3dAnimations } from './battle/CharacterModel3dAnimations';
+import { Rigby2dEditorSection } from './Rigby2dEditorSection';
 
 // Keys of the raw 3D dungeon sandbox (DungeonTestView) in the keyval store
 const DUNGEON_SANDBOX_KEYS = {
@@ -1601,6 +1602,9 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 )}
             </div>
 
+            {/* Live 2D Skeletal Rig (.rigby) for Visual Novel & Village Dialogues */}
+            <Rigby2dEditorSection character={character} onChange={onChange} />
+
             <div className="bg-gray-800 p-4 rounded border border-gray-700">
                 <h4 className="font-bold text-gray-400 mb-4 text-xs uppercase">Additional Emotions (Visual Novel)</h4>
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1659,6 +1663,14 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                         assets={assets}
                         imagePreset="sprite"
                         defaultPrompt={`${character.name}, worried expression, sweat drop, anxious, ${character.defaultDescription || ''}, anime visual novel style, high quality, white background`}
+                    />
+                    <ImageField 
+                        label="Pout" 
+                        value={character.emotions?.pout || null} 
+                        onChange={val => onChange({ emotions: { ...character.emotions, pout: val } })} 
+                        assets={assets}
+                        imagePreset="sprite"
+                        defaultPrompt={`${character.name}, pouting expression, puffed cheeks, slightly sulking, ${character.defaultDescription || ''}, anime visual novel style, high quality, white background`}
                     />
                     <ImageField 
                         label="Lustful" 

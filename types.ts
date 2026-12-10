@@ -185,6 +185,7 @@ export interface Character {
     sad?: string | null;
     shocked?: string | null;
     worried?: string | null;
+    pout?: string | null;
     lustful?: string | null;
   };
   mapSpriteSrc: string | null;
@@ -209,6 +210,13 @@ export interface Character {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+
+  // 2D Live Skeletal Rig (.rigby) for Visual Novel & Village Dialogues
+  rig2dSrc?: string | null;
+  rig2dScale?: number;
+  rig2dOffsetY?: number;
+  rig2dEmotionMap?: Partial<Record<CharacterEmotion, string>>;
+  rig2dTalkAnim?: string;
 }
 
 export interface Scene {
@@ -240,7 +248,7 @@ export interface Scene {
   relevantLocationIds?: string[];     // IDs aus WorldInfo.loreLocations
 }
 
-export type CharacterEmotion = 'idle' | 'happy' | 'angry' | 'thoughtful' | 'shy' | 'sad' | 'shocked' | 'worried' | 'lustful';
+export type CharacterEmotion = 'idle' | 'happy' | 'angry' | 'thoughtful' | 'shy' | 'sad' | 'shocked' | 'worried' | 'pout' | 'lustful';
 
 export interface ChatMessage {
   sender: 'user' | 'model' | 'system';

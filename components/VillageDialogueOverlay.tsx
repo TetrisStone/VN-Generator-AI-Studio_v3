@@ -12,7 +12,9 @@ import {
 import { generateGameTurn, GameTurnMode } from '../services/geminiService';
 import { buildVillageChatContext } from '../utils/dungeonEvents';
 import { parseDialogueSegments } from '../utils/vnStage';
+import { useDialogueTypewriter } from '../utils/useDialogueTypewriter';
 import { AsyncImage } from './ui/AsyncImage';
+import { RigbyCharacterCanvas } from './ui/RigbyCharacterCanvas';
 import {
   ChevronRight,
   Heart,
@@ -115,6 +117,17 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const historyScrollRef = useRef<HTMLDivElement>(null);
 
+  // Typewriter reveal state (drives Rigby2D Track-1 `talk` during new lines)
+  const [typingTarget, setTypingTarget] = useState<{ key: string; text: string } | null>(null);
+  const typewriter = useDialogueTypewriter({
+    targetKey: typingTarget?.key ?? null,
+    text: typingTarget?.text ?? '',
+  });
+  const isTypingRef = useRef(false);
+  const finishNowRef = useRef(typewriter.finishNow);
+  isTypingRef.current = typewriter.isTyping;
+  finishNowRef.current = typewriter.finishNow;
+
   // Reset state whenever the session target changes
   useEffect(() => {
     setBarkIndex(0);
@@ -123,6 +136,12 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
     setIsProcessing(false);
     setShowHistory(false);
     setLastError(null);
+    if (session.kind === 'bark') {
+      const firstLine = session.lines[0] || '';
+      setTypingTarget(firstLine ? { key: `bark_0_${Date.now()}`, text: firstLine } : null);
+    } else {
+      setTypingTarget(null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
@@ -159,12 +178,19 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
         if (e.key === ' ' || e.key === 'Enter' || e.key === 'e' || e.key === 'E') {
           e.preventDefault();
           e.stopPropagation();
+          if (isTypingRef.current) {
+            finishNowRef.current();
+            return;
+          }
           setBarkIndex(prev => {
             if (prev + 1 >= session.lines.length) {
               onClose();
               return prev;
             }
-            return prev + 1;
+            const nextIdx = prev + 1;
+            const nextLine = session.lines[nextIdx] || '';
+            setTypingTarget(nextLine ? { key: `bark_${nextIdx}_${Date.now()}`, text: nextLine } : null);
+            return nextIdx;
           });
         }
       }
@@ -198,6 +224,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
     if (session.kind !== 'ai_chat' || isProcessing) return;
     setIsProcessing(true);
     setLastError(null);
+    setTypingTarget(null);
 
     const nextHist =
       mode === 'player_input' && textInput.trim()
@@ -250,6 +277,14 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
       const updatedHist = [...nextHist, ...newMessages];
       setHistory(updatedHist);
       onHistoryChange?.(session.npc.id, updatedHist);
+
+      const newestModel = newMessages[newMessages.length - 1];
+      if (newestModel?.text) {
+        setTypingTarget({
+          key: `village_${newestModel.timestamp}_${newestModel.text.length}`,
+          text: newestModel.text,
+        });
+      }
 
       // Apply relationship updates for project characters with relationship system enabled
       if (aiResponse?.relationshipUpdates && aiResponse.relationshipUpdates.length > 0 && onCharacterUpdate) {
@@ -391,14 +426,30 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
       {/* Main RPG Dialogue Container */}
       <div className="pointer-events-auto w-full max-w-4xl relative flex items-end gap-3">
         {/* Character / NPC Portrait (slides in on the left of the RPG box) */}
-        {activePortraitSrc && (
+        {(liveCharacter?.rig2dSrc || activePortraitSrc) && (
           <div className="hidden sm:block w-36 md:w-44 shrink-0 self-end -mb-1 pointer-events-none select-none">
             <div className="relative rounded-2xl overflow-hidden border border-gray-700/80 bg-gray-950/85 shadow-2xl aspect-[3/4]">
-              <AsyncImage
-                src={activePortraitSrc}
-                alt={session.speakerName}
-                className="w-full h-full object-cover object-top"
-              />
+              {liveCharacter?.rig2dSrc ? (
+                <RigbyCharacterCanvas
+                  src={liveCharacter.rig2dSrc}
+                  emotion={currentEmotion}
+                  isTalking={typewriter.isTalking}
+                  emotionMap={liveCharacter.rig2dEmotionMap}
+                  talkAnim={liveCharacter.rig2dTalkAnim}
+                  scale={liveCharacter.rig2dScale ?? 1}
+                  offsetY={liveCharacter.rig2dOffsetY ?? 0}
+                  framing="bust"
+                  fallbackSrc={activePortraitSrc}
+                  alt={session.speakerName}
+                  className="w-full h-full"
+                />
+              ) : activePortraitSrc ? (
+                <AsyncImage
+                  src={activePortraitSrc}
+                  alt={session.speakerName}
+                  className="w-full h-full object-cover object-top"
+                />
+              ) : null}
               {session.kind === 'ai_chat' && currentEmotion !== 'idle' && (
                 <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-gray-200 capitalize border border-gray-700/70">
                   {currentEmotion}
@@ -496,13 +547,34 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
           {session.kind === 'bark' && (
             <div
               onClick={() => {
+                if (typewriter.isTyping) {
+                  typewriter.finishNow();
+                  return;
+                }
                 if (barkIndex + 1 >= session.lines.length) onClose();
-                else setBarkIndex(barkIndex + 1);
+                else {
+                  const nextIdx = barkIndex + 1;
+                  const nextLine = session.lines[nextIdx] || '';
+                  setBarkIndex(nextIdx);
+                  setTypingTarget(nextLine ? { key: `bark_${nextIdx}_${Date.now()}`, text: nextLine } : null);
+                }
               }}
               className="px-5 py-4 cursor-pointer select-none min-h-[88px] flex flex-col justify-between gap-3"
             >
               <p className="text-sm sm:text-base text-gray-100 leading-relaxed whitespace-pre-wrap">
-                {renderFormattedDialogue(session.lines[barkIndex] || '')}
+                {(() => {
+                  const raw = parseDialogueSegments(session.lines[barkIndex] || '');
+                  const segs = typewriter.isTyping ? typewriter.sliceSegments(raw) : raw;
+                  return segs.map((seg, idx) =>
+                    seg.type === 'action' ? (
+                      <span key={idx} className="italic text-gray-300/85 text-[0.94em]">
+                        *{seg.text}*
+                      </span>
+                    ) : (
+                      <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                    )
+                  );
+                })()}
               </p>
               <div className="flex items-center justify-between text-[11px] text-gray-400">
                 <span>Klick / Leertaste / E zum Fortfahren · ESC schließt</span>
@@ -542,7 +614,30 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
                     </button>
                   </div>
                 ) : lastModelMsg ? (
-                  <p className="whitespace-pre-wrap">{renderFormattedDialogue(lastModelMsg.text)}</p>
+                  <p
+                    onClick={() => {
+                      if (typewriter.isTyping) typewriter.finishNow();
+                    }}
+                    className={`whitespace-pre-wrap ${typewriter.isTyping ? 'cursor-pointer' : ''}`}
+                  >
+                    {(() => {
+                      const raw = parseDialogueSegments(lastModelMsg.text);
+                      const isTypingLatest =
+                        typewriter.isTyping &&
+                        !!typingTarget &&
+                        typingTarget.text === lastModelMsg.text;
+                      const segs = isTypingLatest ? typewriter.sliceSegments(raw) : raw;
+                      return segs.map((seg, idx) =>
+                        seg.type === 'action' ? (
+                          <span key={idx} className="italic text-gray-300/85 text-[0.94em]">
+                            *{seg.text}*
+                          </span>
+                        ) : (
+                          <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                        )
+                      );
+                    })()}
+                  </p>
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-gray-400 text-xs py-1">
                     <span className="flex items-center gap-1.5">

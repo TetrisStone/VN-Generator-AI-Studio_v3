@@ -304,7 +304,9 @@ export const optimizeAllExistingAssets = async (
   const knownIds = new Set(assets.map((a) => a.id));
   const { imagePresets, glbTargets } = await scanAllProjectReferences(knownIds);
 
-  const targets = assets.filter((a) => a.kind === 'image' || a.kind === 'model');
+  const targets = assets.filter(
+    (a) => a.kind === 'image' || (a.kind === 'model' && a.mime !== 'application/x-rigby+zip')
+  );
   let optimizedCount = 0;
   let skippedCount = 0;
   let failedCount = 0;

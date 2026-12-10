@@ -2,7 +2,7 @@
 import { Type, Schema } from "@google/genai";
 import { Scene, Character, ChatMessage, AIResponse, WorldInfo, Chapter, StoryLogEntry, SceneCharacterConfig, Faction, WorldLocation, AssetItem } from "../types";
 
-export const EMOTION_ENUM = ['idle', 'happy', 'angry', 'thoughtful', 'shy', 'sad', 'shocked', 'worried', 'lustful'] as const;
+export const EMOTION_ENUM = ['idle', 'happy', 'angry', 'thoughtful', 'shy', 'sad', 'shocked', 'worried', 'pout', 'lustful'] as const;
 
 const RESERVED_CHARACTER_ALIASES = new Set(['narrator', 'system', 'player', 'user']);
 

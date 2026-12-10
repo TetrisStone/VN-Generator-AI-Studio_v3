@@ -56,7 +56,7 @@ export const detectAssetKind = (mime: string): AssetKind => {
   const lower = (mime || '').toLowerCase();
   if (lower.startsWith('audio/')) return 'audio';
   if (lower.startsWith('video/')) return 'video';
-  if (lower.startsWith('model/') || lower === 'application/octet-stream') return 'model';
+  if (lower.startsWith('model/') || lower === 'application/octet-stream' || lower === 'application/x-rigby+zip') return 'model';
   return 'image';
 };
 
@@ -104,6 +104,7 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/avif': 'avif',
   'model/gltf-binary': 'glb',
   'model/gltf+json': 'gltf',
+  'application/x-rigby+zip': 'rigby',
   'audio/mpeg': 'mp3',
   'audio/mp3': 'mp3',
   'audio/wav': 'wav',
@@ -129,6 +130,7 @@ const EXT_TO_MIME: Record<string, string> = {
   avif: 'image/avif',
   glb: 'model/gltf-binary',
   gltf: 'model/gltf+json',
+  rigby: 'application/x-rigby+zip',
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
   ogg: 'audio/ogg',

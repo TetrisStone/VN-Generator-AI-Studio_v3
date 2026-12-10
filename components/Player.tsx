@@ -6,10 +6,12 @@ import { Button } from './ui/Button';
 import { ArrowLeft, RefreshCw, Send, Save, Map, CheckCircle, Play, MapPin, Heart, SkipForward, Target, Cpu, Sparkles, XCircle, Loader2, User, Image as ImageIcon, FastForward, RotateCcw } from 'lucide-react';
 import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
+import { RigbyCharacterCanvas } from './ui/RigbyCharacterCanvas';
 import { generateComfyImageBlob, prepareComfyWorkflow, getAvailableLoras, getAvailableCheckpoints } from '../services/comfyService';
 import { saveAsset } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
 import { computeStageLayout, parseDialogueSegments } from '../utils/vnStage';
+import { useDialogueTypewriter } from '../utils/useDialogueTypewriter';
 
 const KEY_MOMENT_THRESHOLD = 5;
 const COMFY_STANDARD_PROMPT = "masterpiece, best quality, score_9, anime, simple_background";
@@ -62,6 +64,18 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [isSaving, setIsSaving] = useState(false);
+
+  // Typewriter reveal state for newly arriving model dialogue (drives Rigby2D Track-1 `talk`)
+  const [typingTarget, setTypingTarget] = useState<{
+    key: string;
+    timestamp: number;
+    characterId?: string;
+    text: string;
+  } | null>(null);
+  const typewriter = useDialogueTypewriter({
+    targetKey: typingTarget?.key ?? null,
+    text: typingTarget?.text ?? '',
+  });
 
   const currentScene = scenes[state.currentSceneIndex];
   
@@ -210,7 +224,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [state.history]);
+  }, [state.history, typewriter.revealedCount]);
 
   // Initial greeting from System/Narrator and AI Lore Router when scene starts
   useEffect(() => {
@@ -220,6 +234,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
     setGoalReason(null);
     setPrefetchedLoreIds([]);
     setLastTurnError(null);
+    setTypingTarget(null);
 
     // Check for Intro Video
     if (state.history.length === 0 && currentScene.introVideoSrc) {
@@ -302,6 +317,7 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
   const runTurn = async (mode: GameTurnMode, input: string, baseHistory: ChatMessage[]) => {
     if (!currentScene) return;
     setLastTurnError(null);
+    setTypingTarget(null);
 
     try {
       const aiResponse = await generateGameTurn(
@@ -323,17 +339,18 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
         return;
       }
 
-      const validEmotions: CharacterEmotion[] = ['idle','happy','angry','thoughtful','shy','sad','shocked','worried','lustful'];
+      const validEmotions: CharacterEmotion[] = ['idle','happy','angry','thoughtful','shy','sad','shocked','worried','pout','lustful'];
       const safeEmotion = (e: string | undefined): CharacterEmotion | undefined =>
         e && validEmotions.includes(e as CharacterEmotion) ? (e as CharacterEmotion) : 'idle';
 
       const characterResponses = aiResponse?.characterResponses || [];
-      const newMessages: ChatMessage[] = characterResponses.map((resp: any) => ({
+      const msgBaseTime = Date.now();
+      const newMessages: ChatMessage[] = characterResponses.map((resp: any, idx: number) => ({
         sender: 'model',
         characterId: resp.characterId,
         emotion: safeEmotion(resp.emotion),
         text: resp.text,
-        timestamp: Date.now(),
+        timestamp: msgBaseTime + idx,
       }));
 
       setState(prev => ({
@@ -341,6 +358,16 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
         history: [...prev.history, ...newMessages],
         isProcessing: false,
       }));
+
+      const lastNewMsg = newMessages[newMessages.length - 1];
+      if (lastNewMsg && lastNewMsg.text) {
+        setTypingTarget({
+          key: `vn_${lastNewMsg.timestamp}_${lastNewMsg.characterId || 'narrator'}`,
+          timestamp: lastNewMsg.timestamp,
+          characterId: lastNewMsg.characterId,
+          text: lastNewMsg.text,
+        });
+      }
 
       // Handle Relationship Updates
       if (aiResponse?.relationshipUpdates && aiResponse.relationshipUpdates.length > 0 && onCharacterUpdate) {
@@ -824,13 +851,31 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                    opacity: isBackgroundChar ? 0.92 : 1,
                 }}
              >
-                {currentSrc && (
-                  <AsyncImage
-                    src={currentSrc}
-                    alt={char.name}
-                    className="max-h-[90vh] w-auto object-contain object-bottom drop-shadow-2xl"
-                  />
-                )}
+                 {char.rig2dSrc ? (
+                   <RigbyCharacterCanvas
+                     src={char.rig2dSrc}
+                     emotion={currentEmotion}
+                     isTalking={
+                       typewriter.isTalking &&
+                       !!typingTarget &&
+                       typingTarget.characterId === char.id
+                     }
+                     emotionMap={char.rig2dEmotionMap}
+                     talkAnim={char.rig2dTalkAnim}
+                     scale={char.rig2dScale ?? 1}
+                     offsetY={char.rig2dOffsetY ?? 0}
+                     framing="full"
+                     fallbackSrc={currentSrc}
+                     alt={char.name}
+                     className="h-[90vh] max-h-[90vh] w-auto drop-shadow-2xl"
+                   />
+                 ) : currentSrc ? (
+                   <AsyncImage
+                     src={currentSrc}
+                     alt={char.name}
+                     className="max-h-[90vh] w-auto object-contain object-bottom drop-shadow-2xl"
+                   />
+                 ) : null}
              </div>
            );
         })}
@@ -858,12 +903,24 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
         <div className="max-w-4xl mx-auto bg-transparent border border-white/40 rounded-xl shadow-2xl overflow-hidden flex flex-col h-[26vh] md:h-[26vh] pointer-events-auto">
           
           {/* Chat History */}
-          <div ref={scrollRef} className="flex-1 overflow-y-auto p-2 md:p-4 space-y-3 md:space-y-4">
+          <div
+            ref={scrollRef}
+            onClick={() => {
+              if (typewriter.isTyping) typewriter.finishNow();
+            }}
+            className="flex-1 overflow-y-auto p-2 md:p-4 space-y-3 md:space-y-4"
+          >
             {state.history.map((msg, i) => {
               const char = characters.find(c => c.id === msg.characterId);
               const isUser = msg.sender === 'user';
               const isSystem = msg.sender === 'system';
               const isNarrator = !isUser && !isSystem && (msg.characterId === 'narrator' || !char);
+              const isTypingThisMsg =
+                typewriter.isTyping &&
+                i === state.history.length - 1 &&
+                !!typingTarget &&
+                msg.timestamp === typingTarget.timestamp &&
+                msg.text === typingTarget.text;
               
               if (isSystem) return (
                 <div key={i} className="text-center my-2 md:my-3 px-4 md:px-8">
@@ -883,7 +940,8 @@ export const Player: React.FC<PlayerProps> = ({ scenes, characters, chapters, wo
                   if (char.isItalic) bubbleStyle.fontStyle = 'italic';
               }
 
-              const segments = parseDialogueSegments(msg.text, { parseThoughts: isUser });
+              const rawSegments = parseDialogueSegments(msg.text, { parseThoughts: isUser });
+              const segments = isTypingThisMsg ? typewriter.sliceSegments(rawSegments) : rawSegments;
 
               return (
                 <div key={i} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>

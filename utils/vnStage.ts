@@ -2,13 +2,15 @@ import { Character, ChatMessage, Scene } from '../types';
 
 export const MAX_STAGE_CHARACTERS = 3;
 
-export function hasPortraitImage(c: Pick<Character, 'imageSrc' | 'emotions'> | null | undefined): boolean {
+export function hasPortraitImage(
+  c: Pick<Character, 'imageSrc' | 'emotions' | 'rig2dSrc'> | null | undefined
+): boolean {
   if (!c) return false;
-  return !!c.imageSrc || !!(c.emotions && Object.values(c.emotions).some(v => !!v));
+  return !!c.rig2dSrc || !!c.imageSrc || !!(c.emotions && Object.values(c.emotions).some(v => !!v));
 }
 
 export function getMaxInitialStageNpcSlots(
-  playerCharacter: Pick<Character, 'showPlayerPortraitInScene' | 'imageSrc' | 'emotions'> | null | undefined,
+  playerCharacter: Pick<Character, 'showPlayerPortraitInScene' | 'imageSrc' | 'emotions' | 'rig2dSrc'> | null | undefined,
   maxSlots: number = MAX_STAGE_CHARACTERS
 ): number {
   const showPlayer = !!(playerCharacter && playerCharacter.showPlayerPortraitInScene && hasPortraitImage(playerCharacter));
