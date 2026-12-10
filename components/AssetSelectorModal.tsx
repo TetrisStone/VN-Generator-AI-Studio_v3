@@ -227,9 +227,12 @@ export const AssetSelectorModal: React.FC<AssetSelectorModalProps> = ({
                   }}
                   className="group relative bg-gray-950 border border-gray-800 hover:border-emerald-500 rounded-lg overflow-hidden cursor-pointer transition-all hover:shadow-lg flex flex-col"
                 >
-                  <div className="aspect-video w-full bg-gray-900 relative overflow-hidden flex items-center justify-center">
+                  <div className={`${categoryFilter === 'characters' ? 'aspect-[3/4]' : 'aspect-video'} w-full bg-gray-900 relative overflow-hidden flex items-center justify-center`}>
                     {asset.fileUrl ? (
-                      <AsyncImage src={asset.fileUrl} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+                      <AsyncImage
+                        src={asset.fileUrl}
+                        className={`w-full h-full object-cover ${asset.category === 'characters' ? 'object-top' : 'object-center'} group-hover:scale-105 transition-transform duration-300`}
+                      />
                     ) : (
                       <div className="text-xs text-gray-600 font-mono">No Image</div>
                     )}

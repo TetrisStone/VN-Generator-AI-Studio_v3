@@ -213,6 +213,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
   const [assetToDelete, setAssetToDelete] = useState<AssetItem | null>(null);
   const [showAiModal, setShowAiModal] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
 
   // AI Generation Form
   const [aiPrompt, setAiPrompt] = useState('');
@@ -274,92 +275,121 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     return inferDungeonAssetType(fileName);
   };
 
-  // Handle Manual Upload (Images, Audio, and 3D Dungeon GLB models)
+  // Handle Manual Upload (supports single or multi-file batch upload for Images, Audio, and 3D Dungeon GLB models)
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+
+    const files = Array.from(fileList).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    );
 
     setIsUploading(true);
+    setUploadProgress(files.length > 1 ? { done: 0, total: files.length } : null);
+    const createdAssets: AssetItem[] = [];
+    const failedFiles: string[] = [];
+
     try {
-      const isGlb = /\.(glb|gltf)$/i.test(file.name) || file.type === 'model/gltf-binary' || file.type === 'model/gltf+json';
-      const nameClean = file.name.replace(/\.[^/.]+$/, "");
+      const charAlignment = (alignmentFilter !== 'all' ? alignmentFilter : 'neutral') as 'gut' | 'neutral' | 'boese';
+      const charSpecies = (speciesFilter !== 'all' ? speciesFilter : 'mensch') as 'mensch' | 'furry' | 'anthro' | 'modifiziert';
+      const charGender = (genderFilter !== 'all' ? genderFilter : 'weiblich') as 'maennlich' | 'weiblich' | 'diverse';
+      const charArchetype = archetypeFilter !== 'all' ? archetypeFilter : 'buerger';
 
-      if (isGlb || subTab === 'dungeon_3d') {
-        if (!isGlb) {
-          alert('Bitte wähle eine .glb- oder .gltf-Datei für 3D-Dungeon-Teile.');
-          return;
-        }
-        const chunkType = inferChunkType(file.name);
-        let blob: Blob = file;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
         try {
-          const res = await optimizeGlbBlob(file, {
-            role: 'chunk',
-            maxTextureSize: 1024,
-            fileName: file.name,
-          });
-          if (res?.blob && res.blob.size > 0) blob = res.blob;
-        } catch {
-          // Fallback to raw GLB if worker optimization fails
+          const isGlb = /\.(glb|gltf)$/i.test(file.name) || file.type === 'model/gltf-binary' || file.type === 'model/gltf+json';
+          const nameClean = file.name.replace(/\.[^/.]+$/, "");
+
+          if (isGlb || subTab === 'dungeon_3d') {
+            if (!isGlb) {
+              failedFiles.push(`${file.name} (kein .glb/.gltf)`);
+              continue;
+            }
+            const chunkType = inferChunkType(file.name);
+            let blob: Blob = file;
+            try {
+              const res = await optimizeGlbBlob(file, {
+                role: 'chunk',
+                maxTextureSize: 1024,
+                fileName: file.name,
+              });
+              if (res?.blob && res.blob.size > 0) blob = res.blob;
+            } catch {
+              // Fallback to raw GLB if worker optimization fails
+            }
+            const assetId = `model3d_${crypto.randomUUID()}`;
+            await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
+
+            createdAssets.push({
+              id: assetId,
+              name: nameClean || 'Dungeon-Teil',
+              category: 'dungeon_3d',
+              fileUrl: assetId,
+              assetType: 'model',
+              dungeonChunkType: chunkType,
+              fileSize: blob.size,
+              createdAt: Date.now() + i,
+            });
+          } else {
+            const newId = crypto.randomUUID();
+            const assetKind = file.type.startsWith('audio/') ? 'audio' : 'image';
+            const category: AssetCategory = subTab === 'all' ? 'scene_bg' : subTab;
+
+            if (assetKind === 'image') {
+              const preset = category === 'characters' ? 'sprite' : 'background';
+              const res = await compressImage(file, preset);
+              await saveAsset(newId, res.blob, {
+                kind: 'image',
+                mime: res.mime,
+                width: res.width,
+                height: res.height,
+              });
+            } else {
+              await saveAsset(newId, file, { kind: 'audio' });
+            }
+
+            createdAssets.push({
+              id: newId,
+              name: nameClean || "Neues Asset",
+              category,
+              fileUrl: newId,
+              assetType: assetKind,
+              locationMeta: category !== 'characters' ? {
+                environment: (envFilter !== 'all' ? envFilter : 'indoor') as 'indoor' | 'outdoor' | 'dungeon',
+                tags: tagFilter !== 'all' ? [tagFilter] : []
+              } : undefined,
+              characterMeta: category === 'characters' ? {
+                alignment: charAlignment,
+                species: charSpecies,
+                gender: charGender,
+                archetype: charArchetype
+              } : undefined,
+              createdAt: Date.now() + i
+            });
+          }
+        } catch (fileErr) {
+          console.error(`Upload asset failed for ${file.name}:`, fileErr);
+          failedFiles.push(file.name);
+        } finally {
+          if (files.length > 1) {
+            setUploadProgress({ done: i + 1, total: files.length });
+          }
         }
-        const assetId = `model3d_${crypto.randomUUID()}`;
-        await saveAsset(assetId, blob, { kind: 'model', mime: 'model/gltf-binary' });
-
-        const newAsset: AssetItem = {
-          id: assetId,
-          name: nameClean || 'Dungeon-Teil',
-          category: 'dungeon_3d',
-          fileUrl: assetId,
-          assetType: 'model',
-          dungeonChunkType: chunkType,
-          fileSize: blob.size,
-          createdAt: Date.now(),
-        };
-        onUpdateAssets([newAsset, ...assets]);
-        return;
       }
 
-      const newId = crypto.randomUUID();
-      const assetKind = file.type.startsWith('audio/') ? 'audio' : 'image';
-      const category: AssetCategory = subTab === 'all' ? 'scene_bg' : subTab;
-
-      if (assetKind === 'image') {
-        const preset = category === 'characters' ? 'sprite' : 'background';
-        const res = await compressImage(file, preset);
-        await saveAsset(newId, res.blob, {
-          kind: 'image',
-          mime: res.mime,
-          width: res.width,
-          height: res.height,
-        });
-      } else {
-        await saveAsset(newId, file, { kind: 'audio' });
+      if (createdAssets.length > 0) {
+        onUpdateAssets([...createdAssets, ...assets]);
       }
-
-      const newAsset: AssetItem = {
-        id: newId,
-        name: nameClean || "Neues Asset",
-        category,
-        fileUrl: newId,
-        assetType: assetKind,
-        locationMeta: category !== 'characters' ? {
-          environment: 'indoor',
-          tags: []
-        } : undefined,
-        characterMeta: category === 'characters' ? {
-          alignment: 'neutral',
-          species: 'mensch',
-          gender: 'weiblich',
-          archetype: 'buerger'
-        } : undefined,
-        createdAt: Date.now()
-      };
-
-      onUpdateAssets([newAsset, ...assets]);
+      if (failedFiles.length > 0) {
+        alert(`${failedFiles.length} Datei(en) konnten nicht hochgeladen werden:\n${failedFiles.slice(0, 5).join('\n')}`);
+      }
     } catch (err) {
       console.error("Upload asset failed:", err);
       alert("Upload fehlgeschlagen.");
     } finally {
       setIsUploading(false);
+      setUploadProgress(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -592,6 +622,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
             <input
               type="file"
               ref={fileInputRef}
+              multiple
               onChange={handleUploadFile}
               accept={subTab === 'dungeon_3d' ? '.glb,.gltf' : 'image/*,audio/*,.glb,.gltf'}
               className="hidden"
@@ -618,7 +649,13 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               className="text-xs py-2 px-3 flex items-center gap-2"
             >
               {isUploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
-              <span>{subTab === 'dungeon_3d' ? '3D-GLB hochladen' : t('assets.upload')}</span>
+              <span>
+                {uploadProgress
+                  ? `Hochladen (${uploadProgress.done}/${uploadProgress.total})…`
+                  : subTab === 'dungeon_3d'
+                    ? '3D-GLB hochladen'
+                    : t('assets.upload')}
+              </span>
             </Button>
             {subTab !== 'dungeon_3d' && (
               <Button
@@ -859,7 +896,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 className="vn-item bg-gray-900 overflow-hidden flex flex-col justify-between shadow-lg transition-all group"
               >
                 {/* Preview Container */}
-                <div className="aspect-video w-full bg-gray-950 relative overflow-hidden flex items-center justify-center">
+                <div className={`${subTab === 'characters' ? 'aspect-[3/4]' : 'aspect-video'} w-full bg-gray-950 relative overflow-hidden flex items-center justify-center`}>
                   {isModel3d ? (
                     <div className={`w-full h-full flex flex-col items-center justify-center gap-1.5 ${
                       chunkType === 'floor'
@@ -889,7 +926,10 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       )}
                     </div>
                   ) : asset.fileUrl ? (
-                    <AsyncImage src={asset.fileUrl} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+                    <AsyncImage
+                      src={asset.fileUrl}
+                      className={`w-full h-full object-cover ${asset.category === 'characters' ? 'object-top' : 'object-center'} group-hover:scale-105 transition-transform duration-300`}
+                    />
                   ) : (
                     <div className="text-xs text-gray-600 font-mono">Kein Bild</div>
                   )}
