@@ -68,6 +68,7 @@ import {
 } from '../utils/dungeonEvents';
 import { pruneUnmountedChunks } from '../utils/dungeonCleanup';
 import {
+  cloneAtmosphere,
   computeOrthoFogRange,
   computeSunOffset,
   createSkyGradientTexture,
@@ -1684,7 +1685,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     onSaveProjectRef.current({
       sections: sectionsRef.current.map(s => ({
         ...s,
-        ...(s.atmosphere ? { atmosphere: { ...s.atmosphere } } : {}),
+        ...(s.atmosphere ? { atmosphere: cloneAtmosphere(s.atmosphere) } : {}),
       })),
       chunkLibrary: chunkLibraryRef.current,
       placedChunks: placedChunksRef.current,
@@ -2719,7 +2720,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const updateActiveSectionAtmosphere = useCallback((next: DungeonSectionAtmosphere) => {
     const secId = activeSectionRef.current;
     const updated = sectionsRef.current.map((s) =>
-      s.id === secId ? { ...s, atmosphere: { ...next } } : s
+      s.id === secId ? { ...s, atmosphere: cloneAtmosphere(next) } : s
     );
     sectionsRef.current = updated;
     setSections(updated);
@@ -2733,7 +2734,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const applyAtmosphereToAllSections = useCallback((next: DungeonSectionAtmosphere) => {
     const updated = sectionsRef.current.map((s) => ({
       ...s,
-      atmosphere: { ...next },
+      atmosphere: cloneAtmosphere(next),
     }));
     sectionsRef.current = updated;
     setSections(updated);
@@ -7710,7 +7711,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           groups.push({ label: comp.length > 1 ? `Radius-Gruppe (${comp.length})` : 'Einzelgegner', members: comp });
         }
         return (
-          <div className="absolute top-20 right-4 z-30 pointer-events-auto w-72 bg-gray-950/92 backdrop-blur-md border border-amber-500/50 rounded-xl p-3 shadow-2xl text-xs space-y-2">
+          <div className="absolute top-20 right-4 z-30 pointer-events-auto w-72 bg-gray-950/95 backdrop-blur-md border border-amber-500/50 rounded-xl p-3 shadow-2xl text-xs space-y-2">
             <div className="flex items-center justify-between border-b border-gray-800 pb-1.5">
               <span className="font-bold text-amber-300 flex items-center gap-1.5">
                 <Eye size={13} /> Balance-Vorschau ({secEnemies.length} Gegner)

@@ -354,7 +354,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
       {session.kind === 'ai_chat' && showHistory && history.length > 0 && (
         <div
           ref={historyScrollRef}
-          className="pointer-events-auto w-full max-w-4xl mb-2 max-h-56 overflow-y-auto bg-gray-950/92 backdrop-blur-md border border-gray-700/80 rounded-2xl p-3.5 shadow-2xl space-y-2 text-xs"
+          className="pointer-events-auto w-full max-w-4xl mb-2 max-h-56 overflow-y-auto bg-gray-950/95 backdrop-blur-md border border-gray-700/80 rounded-2xl p-3.5 shadow-2xl space-y-2 text-xs"
         >
           <div className="flex items-center justify-between border-b border-gray-800 pb-1.5 mb-1">
             <span className="font-bold uppercase tracking-wider text-gray-400 text-[10px]">

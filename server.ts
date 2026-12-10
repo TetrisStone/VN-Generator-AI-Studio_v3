@@ -198,7 +198,7 @@ async function startServer() {
     console.log("Serving static production assets from dist/ directory...");
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath) as any);
-    app.get("*", (req, res) => {
+    app.use((req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

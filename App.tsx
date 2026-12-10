@@ -458,7 +458,8 @@ const App: React.FC = () => {
                 console.error("IDB load project error", e);
             }
             if (!hasProjectData(data)) {
-                const lsProject = localStorage.getItem(PROJECT_STORAGE_KEY);
+                let lsProject: string | null = null;
+                try { lsProject = localStorage.getItem(PROJECT_STORAGE_KEY); } catch { /* blocked in sandboxed iframe */ }
                 const legacyData = await getItem<ProjectData>(PROJECT_STORAGE_KEY); // old keyval store
                 if (lsProject || legacyData) {
                     try { data = legacyData || JSON.parse(lsProject!); } catch (e) {}
@@ -480,7 +481,7 @@ const App: React.FC = () => {
                     setIsProcessing(false);
                 }
             }
-            await setItem('mediaExtracted', true);
+            try { await setItem('mediaExtracted', true); } catch { /* ignore storage restrictions */ }
         }
 
         const norm = normalizeData(data);
@@ -489,7 +490,7 @@ const App: React.FC = () => {
             entry.coverImageId = norm.worldInfo.projectMeta?.coverImageId ?? null;
             if (norm.worldInfo.projectMeta?.lastEdited) entry.updatedAt = norm.worldInfo.projectMeta.lastEdited;
             reg = { activeId: id, projects: [entry] };
-            await saveRegistry(reg);
+            try { await saveRegistry(reg); } catch { /* ignore storage restrictions */ }
         }
         registryRef.current = reg;
         setRegistry(reg);

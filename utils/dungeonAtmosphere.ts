@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type {
   DungeonAtmospherePresetId,
+  DungeonAtmosphereValues,
   DungeonSection,
   DungeonSectionAtmosphere,
 } from '../types';
@@ -263,7 +264,7 @@ export function resolveAtmosphere(
     preset: presetId,
     definition: def,
     exposure: typeof raw?.exposure === 'number' && Number.isFinite(raw.exposure)
-      ? clamp(raw.exposure, 0.5, 2.0)
+      ? clamp(raw.exposure, 0.35, 2.0)
       : d.exposure,
     sunAzimuth: typeof raw?.sunAzimuth === 'number' && Number.isFinite(raw.sunAzimuth)
       ? ((raw.sunAzimuth % 360) + 360) % 360
@@ -287,6 +288,37 @@ export function resolveAtmosphere(
   };
 }
 
+function extractValues(resolved: ResolvedDungeonAtmosphere): DungeonAtmosphereValues {
+  return {
+    exposure: resolved.exposure,
+    sunAzimuth: resolved.sunAzimuth,
+    sunElevation: resolved.sunElevation,
+    shadowsEnabled: resolved.shadowsEnabled,
+    envIntensity: resolved.envIntensity,
+    fogStrength: resolved.fogStrength,
+    playerTorch: resolved.playerTorch,
+    ...(resolved.customBgColor ? { customBgColor: resolved.customBgColor } : {}),
+  };
+}
+
+/** Deep-clone a DungeonSectionAtmosphere object including saved presetOverrides. */
+export function cloneAtmosphere(
+  raw: DungeonSectionAtmosphere
+): DungeonSectionAtmosphere {
+  const clonedOverrides: Partial<Record<DungeonAtmospherePresetId, DungeonAtmosphereValues>> = {};
+  if (raw.presetOverrides) {
+    for (const [k, v] of Object.entries(raw.presetOverrides)) {
+      if (v && k in ATMOSPHERE_PRESETS) {
+        clonedOverrides[k as DungeonAtmospherePresetId] = { ...v };
+      }
+    }
+  }
+  return {
+    ...raw,
+    ...(Object.keys(clonedOverrides).length > 0 ? { presetOverrides: clonedOverrides } : {}),
+  };
+}
+
 /** Build a clean DungeonSectionAtmosphere object initialized to a preset's defaults. */
 export function createAtmosphereFromPreset(
   preset: DungeonAtmospherePresetId
@@ -301,6 +333,86 @@ export function createAtmosphereFromPreset(
     envIntensity: d.envIntensity,
     fogStrength: d.fogStrength,
     playerTorch: d.playerTorch,
+  };
+}
+
+/**
+ * Apply slider/toggle edits to the active preset and remember them in presetOverrides
+ * so switching away to another preset and back restores the user's edits.
+ */
+export function patchAtmosphereValues(
+  current: DungeonSectionAtmosphere | null | undefined,
+  updates: Partial<DungeonAtmosphereValues>
+): DungeonSectionAtmosphere {
+  const resolved = resolveAtmosphere(current);
+  const nextValues: DungeonAtmosphereValues = {
+    ...extractValues(resolved),
+    ...updates,
+  };
+  if (!nextValues.customBgColor) {
+    delete nextValues.customBgColor;
+  }
+  const overrides: Partial<Record<DungeonAtmospherePresetId, DungeonAtmosphereValues>> = {
+    ...(current?.presetOverrides || {}),
+    [resolved.preset]: { ...nextValues },
+  };
+  return {
+    preset: resolved.preset,
+    ...nextValues,
+    presetOverrides: overrides,
+  };
+}
+
+/**
+ * Switch to another preset while preserving the current preset's customized values
+ * and restoring any previously customized values for the target preset.
+ */
+export function switchAtmospherePreset(
+  current: DungeonSectionAtmosphere | null | undefined,
+  nextPreset: DungeonAtmospherePresetId
+): DungeonSectionAtmosphere {
+  const resolvedCurrent = resolveAtmosphere(current);
+  const overrides: Partial<Record<DungeonAtmospherePresetId, DungeonAtmosphereValues>> = {
+    ...(current?.presetOverrides || {}),
+    [resolvedCurrent.preset]: extractValues(resolvedCurrent),
+  };
+
+  const savedForNext = overrides[nextPreset];
+  const baseForNext = createAtmosphereFromPreset(nextPreset);
+  const mergedNext: DungeonAtmosphereValues = savedForNext
+    ? { ...baseForNext, ...savedForNext }
+    : baseForNext;
+  if (!mergedNext.customBgColor) {
+    delete mergedNext.customBgColor;
+  }
+
+  return {
+    preset: nextPreset,
+    exposure: mergedNext.exposure,
+    sunAzimuth: mergedNext.sunAzimuth,
+    sunElevation: mergedNext.sunElevation,
+    shadowsEnabled: mergedNext.shadowsEnabled,
+    envIntensity: mergedNext.envIntensity,
+    fogStrength: mergedNext.fogStrength,
+    playerTorch: mergedNext.playerTorch,
+    ...(mergedNext.customBgColor ? { customBgColor: mergedNext.customBgColor } : {}),
+    presetOverrides: overrides,
+  };
+}
+
+/** Reset ONLY the currently active preset back to factory defaults (keeping other presets' overrides). */
+export function resetAtmospherePreset(
+  current: DungeonSectionAtmosphere | null | undefined
+): DungeonSectionAtmosphere {
+  const resolved = resolveAtmosphere(current);
+  const base = createAtmosphereFromPreset(resolved.preset);
+  const nextOverrides: Partial<Record<DungeonAtmospherePresetId, DungeonAtmosphereValues>> = {
+    ...(current?.presetOverrides || {}),
+  };
+  delete nextOverrides[resolved.preset];
+  return {
+    ...base,
+    ...(Object.keys(nextOverrides).length > 0 ? { presetOverrides: nextOverrides } : {}),
   };
 }
 
@@ -352,14 +464,14 @@ export function mergeStoredSections(
   const rootSection: DungeonSection = {
     id: 'root',
     name: storedRoot?.name?.trim() || 'Abschnitt 1',
-    ...(storedRoot?.atmosphere ? { atmosphere: { ...storedRoot.atmosphere } } : {}),
+    ...(storedRoot?.atmosphere ? { atmosphere: cloneAtmosphere(storedRoot.atmosphere) } : {}),
   };
   const rest = storedSections
     .filter((s) => s && s.id && s.id !== 'root')
     .map((s) => ({
       id: s.id,
       name: s.name || s.id,
-      ...(s.atmosphere ? { atmosphere: { ...s.atmosphere } } : {}),
+      ...(s.atmosphere ? { atmosphere: cloneAtmosphere(s.atmosphere) } : {}),
     }));
   return [rootSection, ...rest];
 }

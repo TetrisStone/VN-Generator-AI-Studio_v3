@@ -462,9 +462,8 @@ export type DungeonAtmospherePresetId =
   | 'misty_forest'
   | 'studio_classic';
 
-export interface DungeonSectionAtmosphere {
-  preset: DungeonAtmospherePresetId;
-  /** Renderer toneMappingExposure (0.6 - 1.8) */
+export interface DungeonAtmosphereValues {
+  /** Renderer toneMappingExposure (0.4 - 1.8) */
   exposure?: number;
   /** Sun / key light azimuth angle in degrees (0 - 360) */
   sunAzimuth?: number;
@@ -480,6 +479,12 @@ export interface DungeonSectionAtmosphere {
   playerTorch?: boolean;
   /** Optional custom backdrop hex color (#rrggbb) overriding the preset sky gradient */
   customBgColor?: string;
+}
+
+export interface DungeonSectionAtmosphere extends DungeonAtmosphereValues {
+  preset: DungeonAtmospherePresetId;
+  /** Remembered user tweaks per preset so switching presets to compare never loses edits */
+  presetOverrides?: Partial<Record<DungeonAtmospherePresetId, DungeonAtmosphereValues>>;
 }
 
 export interface DungeonSection {

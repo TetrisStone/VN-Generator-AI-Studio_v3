@@ -348,7 +348,7 @@ export const DungeonBuilderSidebar: React.FC<DungeonBuilderSidebarProps> = ({
 
   return (
     <aside
-      className="absolute top-16 bottom-4 left-3 z-20 w-[276px] max-w-[calc(100vw-1.5rem)] pointer-events-auto flex flex-col bg-gray-950/92 backdrop-blur-md border border-gray-800 rounded-2xl shadow-2xl overflow-hidden"
+      className="absolute top-16 bottom-4 left-3 z-20 w-[276px] max-w-[calc(100vw-1.5rem)] pointer-events-auto flex flex-col bg-gray-950/95 backdrop-blur-md border border-gray-800 rounded-2xl shadow-2xl overflow-hidden"
     >
       {/* Header */}
       <div className="px-3 py-2.5 border-b border-gray-800 bg-gray-900/90 flex items-center justify-between">

@@ -1,10 +1,17 @@
 import React from 'react';
-import { Flame, RotateCcw, Sun, X, CopyCheck, CloudFog, Sparkles } from 'lucide-react';
-import type { DungeonAtmospherePresetId, DungeonSectionAtmosphere } from '../types';
+import { Flame, RotateCcw, Sun, X, CopyCheck, CloudFog, Sparkles, Check } from 'lucide-react';
+import type {
+  DungeonAtmospherePresetId,
+  DungeonAtmosphereValues,
+  DungeonSectionAtmosphere,
+} from '../types';
 import {
   ATMOSPHERE_PRESET_LIST,
-  createAtmosphereFromPreset,
+  cloneAtmosphere,
+  patchAtmosphereValues,
+  resetAtmospherePreset,
   resolveAtmosphere,
+  switchAtmospherePreset,
 } from '../utils/dungeonAtmosphere';
 
 interface DungeonAtmospherePanelProps {
@@ -26,51 +33,52 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
 }) => {
   const resolved = resolveAtmosphere(atmosphere);
 
-  const patch = (updates: Partial<DungeonSectionAtmosphere>) => {
-    const next: DungeonSectionAtmosphere = {
-      preset: resolved.preset,
-      exposure: resolved.exposure,
-      sunAzimuth: resolved.sunAzimuth,
-      sunElevation: resolved.sunElevation,
-      shadowsEnabled: resolved.shadowsEnabled,
-      envIntensity: resolved.envIntensity,
-      fogStrength: resolved.fogStrength,
-      playerTorch: resolved.playerTorch,
-      ...(resolved.customBgColor ? { customBgColor: resolved.customBgColor } : {}),
-      ...updates,
-    };
-    if (!next.customBgColor) {
-      delete next.customBgColor;
-    }
-    onChange(next);
+  const patch = (updates: Partial<DungeonAtmosphereValues>) => {
+    onChange(patchAtmosphereValues(atmosphere, updates));
   };
 
   const selectPreset = (presetId: DungeonAtmospherePresetId) => {
-    onChange(createAtmosphereFromPreset(presetId));
+    if (presetId === resolved.preset) return;
+    onChange(switchAtmospherePreset(atmosphere, presetId));
   };
+
+  const resetCurrentPreset = () => {
+    onChange(resetAtmospherePreset(atmosphere));
+  };
+
+  const currentForCopy = (): DungeonSectionAtmosphere =>
+    atmosphere
+      ? cloneAtmosphere(atmosphere)
+      : patchAtmosphereValues(undefined, {});
 
   return (
     <div
-      className="absolute top-20 right-4 z-30 pointer-events-auto w-80 bg-gray-950/92 backdrop-blur-md border border-amber-500/45 rounded-xl p-3.5 shadow-2xl text-xs space-y-3 max-h-[calc(100vh-6.5rem)] overflow-y-auto"
+      className="absolute top-20 right-4 z-30 pointer-events-auto w-80 bg-gray-950/95 backdrop-blur-md border border-amber-500/50 rounded-xl p-3.5 shadow-2xl text-xs space-y-3 max-h-[calc(100vh-6.5rem)] overflow-y-auto"
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-gray-800 pb-2">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Sun size={14} className="text-amber-300 shrink-0" />
-          <span className="font-bold text-amber-200 truncate">Licht &amp; Ambiente</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-300 border border-gray-700 truncate max-w-[105px]">
-            {sectionName}
-          </span>
+      <div className="space-y-1 border-b border-gray-800 pb-2">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Sun size={14} className="text-amber-300 shrink-0" />
+            <span className="font-bold text-amber-200 truncate">Licht &amp; Ambiente</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-200 border border-gray-700 truncate max-w-[105px]">
+              {sectionName}
+            </span>
+          </div>
+          <button
+            onClick={onClose}
+            className="text-gray-400 hover:text-white p-0.5 rounded transition-colors"
+            title="Schließen"
+          >
+            <X size={14} />
+          </button>
         </div>
-        <button
-          onClick={onClose}
-          className="text-gray-400 hover:text-white p-0.5 rounded transition-colors"
-          title="Schließen"
-        >
-          <X size={14} />
-        </button>
+        <div className="flex items-center gap-1 text-[10px] text-emerald-300/90">
+          <Check size={11} className="shrink-0" />
+          <span className="truncate">Speichert automatisch nur für „{sectionName}“</span>
+        </div>
       </div>
 
       {/* Presets */}
@@ -81,6 +89,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         <div className="grid grid-cols-2 gap-1.5">
           {ATMOSPHERE_PRESET_LIST.map((preset) => {
             const active = resolved.preset === preset.id;
+            const hasCustom = Boolean(atmosphere?.presetOverrides?.[preset.id]);
             return (
               <button
                 key={preset.id}
@@ -90,14 +99,20 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
                 className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border text-left transition-all ${
                   active
                     ? 'bg-amber-500/20 border-amber-400 text-amber-100 shadow-sm'
-                    : 'bg-gray-900/80 border-gray-800 text-gray-300 hover:bg-gray-800/90 hover:border-gray-700 hover:text-white'
+                    : 'bg-gray-900/90 border-gray-800 text-gray-300 hover:bg-gray-800 hover:border-gray-700 hover:text-white'
                 }`}
               >
                 <span
                   className="w-4 h-4 rounded-full shrink-0 border border-white/25 shadow-inner"
                   style={{ background: preset.swatchGradient }}
                 />
-                <span className="text-[11px] font-semibold truncate">{preset.label}</span>
+                <span className="text-[11px] font-semibold truncate flex-1">{preset.label}</span>
+                {hasCustom && !active && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                    title="Eigene Anpassungen gemerkt"
+                  />
+                )}
               </button>
             );
           })}
@@ -112,12 +127,12 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         {/* Exposure */}
         <label className="block space-y-1">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-gray-300 font-medium">Helligkeit (Exposure)</span>
-            <span className="font-mono text-amber-300">{resolved.exposure.toFixed(2)}</span>
+            <span className="text-gray-200 font-medium">Helligkeit (Exposure)</span>
+            <span className="font-mono text-amber-300">{Math.round(resolved.exposure * 100)}%</span>
           </div>
           <input
             type="range"
-            min={0.6}
+            min={0.4}
             max={1.8}
             step={0.02}
             value={resolved.exposure}
@@ -129,7 +144,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         {/* Sun Azimuth */}
         <label className="block space-y-1">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-gray-300 font-medium">Sonnen-Richtung</span>
+            <span className="text-gray-200 font-medium">Sonnen-Richtung</span>
             <span className="font-mono text-amber-300">{Math.round(resolved.sunAzimuth)}°</span>
           </div>
           <input
@@ -146,7 +161,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         {/* Sun Elevation */}
         <label className="block space-y-1">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-gray-300 font-medium">Sonnen-Höhe (Schattenlänge)</span>
+            <span className="text-gray-200 font-medium">Sonnen-Höhe (Schattenlänge)</span>
             <span className="font-mono text-amber-300">{Math.round(resolved.sunElevation)}°</span>
           </div>
           <input
@@ -163,7 +178,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         {/* IBL Environment Reflections */}
         <label className="block space-y-1">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-gray-300 font-medium flex items-center gap-1">
+            <span className="text-gray-200 font-medium flex items-center gap-1">
               <Sparkles size={11} className="text-sky-300" /> Umgebungsglanz (IBL)
             </span>
             <span className="font-mono text-sky-300">{Math.round(resolved.envIntensity * 100)}%</span>
@@ -182,7 +197,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         {/* Fog */}
         <label className="block space-y-1">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-gray-300 font-medium flex items-center gap-1">
+            <span className="text-gray-200 font-medium flex items-center gap-1">
               <CloudFog size={11} className="text-emerald-300" /> Distanz-Nebel
             </span>
             <span className="font-mono text-emerald-300">{Math.round(resolved.fogStrength * 100)}%</span>
@@ -232,7 +247,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
 
       {/* Optional custom backdrop color */}
       <div className="flex items-center justify-between gap-2 border-t border-gray-800 pt-2.5">
-        <span className="text-[11px] text-gray-300 font-medium">Hintergrund</span>
+        <span className="text-[11px] text-gray-200 font-medium">Hintergrund</span>
         <div className="flex items-center gap-1.5">
           <input
             type="color"
@@ -251,7 +266,7 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
               Himmel-Verlauf
             </button>
           ) : (
-            <span className="text-[10px] text-gray-500">Himmel-Verlauf</span>
+            <span className="text-[10px] text-gray-400">Himmel-Verlauf</span>
           )}
         </div>
       </div>
@@ -260,9 +275,9 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
       <div className="flex items-center justify-between gap-2 border-t border-gray-800 pt-2.5">
         <button
           type="button"
-          onClick={() => selectPreset(resolved.preset)}
+          onClick={resetCurrentPreset}
           className="px-2 py-1 rounded-lg bg-gray-900 hover:bg-gray-800 text-gray-300 hover:text-white border border-gray-700 text-[11px] flex items-center gap-1 transition-colors"
-          title="Regler auf Standardwerte des aktuellen Presets zurücksetzen"
+          title="Aktuelles Preset auf Standardwerte zurücksetzen"
         >
           <RotateCcw size={11} /> Zurücksetzen
         </button>
@@ -270,21 +285,9 @@ export const DungeonAtmospherePanel: React.FC<DungeonAtmospherePanelProps> = ({
         {sectionCount > 1 && (
           <button
             type="button"
-            onClick={() =>
-              onApplyToAllSections({
-                preset: resolved.preset,
-                exposure: resolved.exposure,
-                sunAzimuth: resolved.sunAzimuth,
-                sunElevation: resolved.sunElevation,
-                shadowsEnabled: resolved.shadowsEnabled,
-                envIntensity: resolved.envIntensity,
-                fogStrength: resolved.fogStrength,
-                playerTorch: resolved.playerTorch,
-                ...(resolved.customBgColor ? { customBgColor: resolved.customBgColor } : {}),
-              })
-            }
-            className="px-2 py-1 rounded-lg bg-emerald-900/50 hover:bg-emerald-800/70 text-emerald-200 border border-emerald-600/50 text-[11px] font-semibold flex items-center gap-1 transition-colors"
-            title="Aktuelle Licht- & Ambiente-Einstellung auf alle Abschnitte dieses Dungeons kopieren"
+            onClick={() => onApplyToAllSections(currentForCopy())}
+            className="px-2 py-1 rounded-lg bg-gray-900 hover:bg-emerald-900/60 text-emerald-300 border border-emerald-700/60 text-[11px] font-medium flex items-center gap-1 transition-colors"
+            title="Optional: Aktuelle Einstellung auf alle Abschnitte kopieren (sonst hat jeder Abschnitt sein eigenes Licht)"
           >
             <CopyCheck size={11} /> Auf alle ({sectionCount})
           </button>
