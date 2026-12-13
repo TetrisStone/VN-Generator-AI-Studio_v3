@@ -16,25 +16,18 @@ import { initCompanionState, applyCompanionSceneEffects, sanitizePartyIds } from
 import { isScenePlayable } from './utils/dungeonEvents';
 import { getItem, setItem } from './utils/db';
 import {
-  dataUrlToBlob,
-  detectAssetKind,
-  extensionToMime,
-  getAssetBlob,
-  getAssetRecord,
   getAssetUrl,
   initStoragePersistence,
   listAssetIds,
-  mimeToExtension,
   releaseAssetUrl,
-  saveAsset,
 } from './utils/assetStore';
 import {
   LEGACY_PROJECT_ID, ProjectData, ProjectRegistry, saveGameKey, loadRegistry, saveRegistry, createEntry,
-  loadProjectFields, saveProjectFields, deleteProjectFields, hasProjectData, collectMediaRefs, mediaRefsOf, pruneUnusedMedia
+  loadProjectFields, saveProjectFields, deleteProjectFields, hasProjectData, collectMediaRefs, pruneUnusedMedia
 } from './utils/projects';
+import { buildProjectExportZip, importProjectArchive } from './utils/projectArchive';
 import { Dialog } from './components/ui/Dialog';
 import { useI18n, translate } from './utils/i18n';
-import JSZip from 'jszip';
 import { generateSceneSummary } from './services/geminiService';
 import { Loader2, AlertTriangle, X } from 'lucide-react';
 import { extractImagesFromProject } from './utils/migrateImages';
@@ -541,32 +534,7 @@ const App: React.FC = () => {
     setIsProcessing(true);
     try {
       const data = { worldInfo, chapters, characters, enemies, scenes, maps, dungeonProjects, assets };
-      // Only media that this project actually references (the shared store may hold other projects' files)
-      const ownMedia = await mediaRefsOf(data);
-      
-      const zip = new JSZip();
-      zip.file("project.json", JSON.stringify(data, null, 2), { compression: 'DEFLATE' });
-
-      if (includeMedia) {
-        const assetsFolder = zip.folder("assets");
-        if (assetsFolder) {
-          const assetIds = Array.from(ownMedia);
-          for (const id of assetIds) {
-            const rec = await getAssetRecord(id);
-            if (rec?.blob) {
-              const ext = mimeToExtension(rec.mime, rec.kind);
-              assetsFolder.file(`${id}.${ext}`, rec.blob, { compression: 'STORE' });
-              continue;
-            }
-            const fallbackBlob = await getAssetBlob(id);
-            if (fallbackBlob) {
-              const mime = fallbackBlob.type || 'application/octet-stream';
-              const ext = mimeToExtension(mime, detectAssetKind(mime));
-              assetsFolder.file(`${id}.${ext}`, fallbackBlob, { compression: 'STORE' });
-            }
-          }
-        }
-      }
+      const { zip } = await buildProjectExportZip(data, includeMedia);
 
       const blob = await zip.generateAsync({ type: 'blob' });
       const href = URL.createObjectURL(blob);
@@ -628,96 +596,8 @@ const App: React.FC = () => {
       reader.readAsText(file);
   };
 
-  const parseProjectFile = async (file: File): Promise<any> => {
-      let data: any = null;
-
-      if (file.name.endsWith('.zip')) {
-        const zip = new JSZip();
-        const unzipped = await zip.loadAsync(file);
-        
-        // Extract project.json
-        const projectFile = unzipped.file("project.json");
-        if (!projectFile) throw new Error("project.json not found in ZIP.");
-        const content = await projectFile.async("text");
-        data = JSON.parse(content);
-
-        // Collect media entries and import them directly as Blobs in bounded batches
-        const mediaEntries: Array<{ filename: string; zipObj: JSZip.JSZipObject }> = [];
-        for (const zipPath of Object.keys(unzipped.files)) {
-          const zipObj = unzipped.files[zipPath];
-          if (zipObj.dir) continue;
-          const filename = zipPath.split('/').pop();
-          if (!filename || filename === 'project.json') continue;
-          mediaEntries.push({ filename, zipObj });
-        }
-
-        const IMPORT_BATCH_SIZE = 12;
-        let mediaCount = 0;
-
-        for (let i = 0; i < mediaEntries.length; i += IMPORT_BATCH_SIZE) {
-          const batch = mediaEntries.slice(i, i + IMPORT_BATCH_SIZE);
-          await Promise.all(
-            batch.map(async ({ filename, zipObj }) => {
-              try {
-                if (filename.endsWith('.txt')) {
-                  const id = filename.slice(0, -4);
-                  const text = (await zipObj.async("text")).trim();
-                  if (text.length > 0) {
-                    const blob = text.startsWith('data:')
-                      ? dataUrlToBlob(text)
-                      : new Blob([text], { type: 'text/plain' });
-                    await saveAsset(id, blob);
-                    mediaCount++;
-                  }
-                } else if (filename.includes('___') && filename.endsWith('.bin')) {
-                  const baseName = filename.slice(0, -4);
-                  const sepIdx = baseName.indexOf('___');
-                  if (sepIdx > 0) {
-                    const id = baseName.slice(0, sepIdx);
-                    const mimeType = baseName.slice(sepIdx + 3).replace('_', '/');
-                    const rawBlob = await zipObj.async("blob");
-                    if (rawBlob && rawBlob.size > 0) {
-                      await saveAsset(id, new Blob([rawBlob], { type: mimeType }), {
-                        mime: mimeType,
-                        kind: detectAssetKind(mimeType),
-                      });
-                      mediaCount++;
-                    }
-                  }
-                } else {
-                  const extMatch = filename.match(/\.(webp|png|jpg|jpeg|gif|svg|avif|glb|gltf|mp3|wav|ogg|m4a|flac|mp4|webm|mov)$/i);
-                  if (extMatch) {
-                    const ext = extMatch[1].toLowerCase();
-                    const id = filename.slice(0, filename.lastIndexOf('.'));
-                    const mimeType = extensionToMime(ext);
-                    const rawBlob = await zipObj.async("blob");
-                    if (rawBlob && rawBlob.size > 0) {
-                      await saveAsset(id, new Blob([rawBlob], { type: mimeType }), {
-                        mime: mimeType,
-                        kind: detectAssetKind(mimeType),
-                      });
-                      mediaCount++;
-                    }
-                  }
-                }
-              } catch (err) {
-                console.error("Error importing media file:", filename, err);
-              }
-            })
-          );
-        }
-
-        console.log(`Successfully imported ${mediaCount} media files into IndexedDB assets store.`);
-      } else {
-        // Fallback for legacy JSON imports
-        const content = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = (e) => resolve(e.target?.result as string);
-          reader.onerror = reject;
-          reader.readAsText(file);
-        });
-        data = JSON.parse(content);
-      }
+  const parseProjectFile = async (file: File): Promise<ProjectData> => {
+    const { data } = await importProjectArchive(file, file.name);
     return data;
   };
 

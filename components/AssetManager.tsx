@@ -6,7 +6,7 @@ import { useI18n } from '../utils/i18n';
 import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
 import { AudioPreviewButton } from './ui/AudioPreviewButton';
-import { saveAsset, deleteAsset } from '../utils/assetStore';
+import { saveAsset, deleteAsset, inferMimeFromFileName } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
 import { optimizeGlbBlob, formatBytes } from '../utils/optimizeGlb';
 import { generateComfyImageBlob, prepareComfyWorkflow } from '../services/comfyService';
@@ -326,7 +326,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               continue;
             }
             const newId = crypto.randomUUID();
-            await saveAsset(newId, file, { kind: 'video', mime: file.type || 'video/mp4' });
+            await saveAsset(newId, file, { kind: 'video', mime: file.type || inferMimeFromFileName(file.name, 'video/mp4') });
             createdAssets.push({
               id: newId,
               name: nameClean || 'Video',
@@ -343,7 +343,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               continue;
             }
             const newId = crypto.randomUUID();
-            await saveAsset(newId, file, { kind: 'audio', mime: file.type || 'audio/mpeg' });
+            await saveAsset(newId, file, { kind: 'audio', mime: file.type || inferMimeFromFileName(file.name, 'audio/mpeg') });
             createdAssets.push({
               id: newId,
               name: nameClean || 'Musik-Titel',

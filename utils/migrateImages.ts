@@ -1,7 +1,7 @@
 import { dataUrlToBlob, detectAssetKind, saveAsset } from './assetStore';
 
 const isBase64Media = (str: unknown): str is string => {
-    return typeof str === 'string' && /^data:(image|video|audio|model|application\/octet-stream)[;/,]/i.test(str);
+    return typeof str === 'string' && /^data:(image|video|audio|model|application\/octet-stream|application\/x-rigby\+zip)[;/,]/i.test(str);
 };
 
 export const extractImagesFromProject = async (data: any): Promise<any> => {

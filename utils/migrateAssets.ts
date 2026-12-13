@@ -34,7 +34,7 @@ export interface MigrationResult {
 const yieldToMain = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 const isEmbeddedAssetDataUrl = (v: unknown): v is string =>
-  typeof v === 'string' && /^data:(image|audio|video|model|application\/octet-stream)[;/,]/i.test(v);
+  typeof v === 'string' && /^data:(image|audio|video|model|application\/octet-stream|application\/x-rigby\+zip)[;/,]/i.test(v);
 
 export const runAssetMigrationV1 = async (
   onProgress?: (progress: MigrationProgress) => void

@@ -130,6 +130,11 @@ export const scanAllProjectReferences = async (
         if (n?.assetId) markGlb(n.assetId, 'character', 1024);
       }
     }
+    if (Array.isArray(dp.placedNpcs)) {
+      for (const npc of dp.placedNpcs) {
+        markPreset(npc?.npcPortraitSrc, 'sprite');
+      }
+    }
   };
 
   const inspectProject = (data: ProjectData) => {
@@ -175,6 +180,12 @@ export const scanAllProjectReferences = async (
       }
       if (c?.model3dSrc) {
         markGlb(c.model3dSrc, 'character', c.importance !== 'side' ? 2048 : 1024);
+      }
+    }
+    for (const e of data.enemies ?? []) {
+      markPreset(e?.portraitSrc, 'sprite');
+      if (e?.model3dSrc) {
+        markGlb(e.model3dSrc, 'character', 1024);
       }
     }
     for (const a of data.assets ?? []) {

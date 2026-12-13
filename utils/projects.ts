@@ -1,5 +1,6 @@
 import { getItem, setItem, getProjectItem, setProjectItem, deleteProjectItem, deleteItem } from './db';
-import { listAssetIds, deleteAsset } from './assetStore';
+import { deleteAsset } from './assetStore';
+import { listImageIds } from './imageStorage';
 
 /**
  * Multi-project storage
@@ -121,9 +122,9 @@ export const collectMediaRefs = (data: unknown, knownIds: Set<string>, into: Set
   return into;
 };
 
-/** Media ids used by the given in-memory project data */
+/** Media ids used by the given in-memory project data (checks both assets and legacy images stores) */
 export const mediaRefsOf = async (data: ProjectData): Promise<Set<string>> => {
-  const known = new Set(await listAssetIds());
+  const known = new Set(await listImageIds());
   return collectMediaRefs(data, known);
 };
 

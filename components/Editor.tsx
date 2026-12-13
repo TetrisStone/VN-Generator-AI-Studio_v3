@@ -30,7 +30,7 @@ import { AssetSelectorModal } from './AssetSelectorModal';
 import { SceneJsonImportModal } from './SceneJsonImportModal';
 import { serializeSceneForExport } from '../utils/sceneImport';
 
-import { saveAsset } from '../utils/assetStore';
+import { saveAsset, inferMimeFromFileName } from '../utils/assetStore';
 import { compressImage, ImagePreset } from '../utils/compressImage';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
 import { useAssetUrl } from './ui/useAssetUrl';
@@ -411,7 +411,7 @@ const VideoField: React.FC<VideoFieldProps> = ({ label, value, onChange, assets 
             }
             try {
                 const newId = crypto.randomUUID();
-                await saveAsset(newId, file, { kind: 'video', mime: file.type || 'video/mp4' });
+                await saveAsset(newId, file, { kind: 'video', mime: file.type || inferMimeFromFileName(file.name, 'video/mp4') });
                 const cleanName = file.name.replace(/\.[^/.]+$/, '') || 'Video';
                 if (onAddAsset) {
                     onAddAsset({
@@ -553,7 +553,7 @@ const AudioField: React.FC<AudioFieldProps> = ({ label, value, onChange, assets 
             }
             try {
                 const newId = crypto.randomUUID();
-                await saveAsset(newId, file, { kind: 'audio', mime: file.type || 'audio/mpeg' });
+                await saveAsset(newId, file, { kind: 'audio', mime: file.type || inferMimeFromFileName(file.name, 'audio/mpeg') });
                 const cleanName = file.name.replace(/\.[^/.]+$/, "") || 'Musik-Titel';
                 if (onAddAsset) {
                     onAddAsset({

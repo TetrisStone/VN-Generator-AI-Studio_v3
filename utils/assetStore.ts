@@ -66,6 +66,12 @@ export const isGlbBytes = (buf: ArrayBuffer): boolean => {
   return view[0] === 0x67 && view[1] === 0x6c && view[2] === 0x54 && view[3] === 0x46; // "glTF"
 };
 
+export const isZipBytes = (buf: ArrayBuffer): boolean => {
+  if (buf.byteLength < 4) return false;
+  const view = new Uint8Array(buf, 0, 4);
+  return view[0] === 0x50 && view[1] === 0x4b && (view[2] === 0x03 || view[2] === 0x05 || view[2] === 0x07); // "PK.."
+};
+
 export const dataUrlToBlob = (dataUrl: string): Blob => {
   if (!dataUrl || typeof dataUrl !== 'string') {
     throw new Error('Invalid data URL');
@@ -114,10 +120,17 @@ const MIME_TO_EXT: Record<string, string> = {
   'audio/mp4': 'm4a',
   'audio/x-m4a': 'm4a',
   'audio/flac': 'flac',
-  'audio/webm': 'webm',
+  'audio/x-flac': 'flac',
+  'audio/aac': 'aac',
+  'audio/x-aac': 'aac',
+  'audio/opus': 'opus',
+  'audio/webm': 'weba',
   'video/mp4': 'mp4',
+  'video/x-m4v': 'm4v',
   'video/webm': 'webm',
   'video/quicktime': 'mov',
+  'video/x-matroska': 'mkv',
+  'video/ogg': 'ogv',
 };
 
 const EXT_TO_MIME: Record<string, string> = {
@@ -136,9 +149,15 @@ const EXT_TO_MIME: Record<string, string> = {
   ogg: 'audio/ogg',
   m4a: 'audio/mp4',
   flac: 'audio/flac',
+  aac: 'audio/aac',
+  opus: 'audio/opus',
+  weba: 'audio/webm',
   mp4: 'video/mp4',
+  m4v: 'video/x-m4v',
   webm: 'video/webm',
   mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  ogv: 'video/ogg',
 };
 
 export const mimeToExtension = (mime: string, kind?: AssetKind): string => {
@@ -156,6 +175,22 @@ export const extensionToMime = (ext: string): string => {
   return EXT_TO_MIME[clean] || 'application/octet-stream';
 };
 
+export const isSupportedAssetExtension = (ext: string): boolean => {
+  const clean = (ext || '').replace(/^\./, '').toLowerCase();
+  return Object.prototype.hasOwnProperty.call(EXT_TO_MIME, clean);
+};
+
+export const inferMimeFromFileName = (fileName: string, fallback: string): string => {
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx !== -1 && dotIdx < fileName.length - 1) {
+    const ext = fileName.slice(dotIdx + 1).toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(EXT_TO_MIME, ext)) {
+      return EXT_TO_MIME[ext];
+    }
+  }
+  return fallback;
+};
+
 const bumpEpoch = (id: string): number => {
   const next = (writeEpoch.get(id) ?? 0) + 1;
   writeEpoch.set(id, next);
@@ -169,6 +204,7 @@ export const saveAsset = async (id: string, blob: Blob, meta?: AssetMeta): Promi
     try {
       const head = await blob.slice(0, 4).arrayBuffer();
       if (isGlbBytes(head)) mime = 'model/gltf-binary';
+      else if (id.startsWith('rig2d_') && isZipBytes(head)) mime = 'application/x-rigby+zip';
     } catch {
       // keep fallback mime
     }
