@@ -309,12 +309,12 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                                         ...props.worldInfo,
                                                         openaiReasoningEffort: 'off',
                                                         openaiTemperature: 0.7,
-                                                        openaiPresencePenalty: 1.5,
+                                                        openaiPresencePenalty: 0.5,
                                                         openaiMinP: 0.01,
                                                         openaiMaxTokens: 4096,
                                                     })}
                                                     className="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/60"
-                                                    title="Schneller RPG-Dialog-Modus (Thinking aus, Anti-Loop)"
+                                                    title="Schneller RPG-Dialog-Modus (Thinking aus, moderate Presence Penalty)"
                                                 >
                                                     Qwen 4 RP (Schnell)
                                                 </button>
@@ -323,13 +323,13 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                                     onClick={() => props.onUpdateWorldInfo({
                                                         ...props.worldInfo,
                                                         openaiReasoningEffort: 'low',
-                                                        openaiTemperature: 1.0,
-                                                        openaiPresencePenalty: 0.5,
+                                                        openaiTemperature: 0.9,
+                                                        openaiPresencePenalty: 0.4,
                                                         openaiMinP: 0.01,
                                                         openaiMaxTokens: 8192,
                                                     })}
                                                     className="px-2 py-0.5 rounded bg-sky-950/70 hover:bg-sky-900 text-sky-300 border border-sky-700/60"
-                                                    title="Kurzes Nachdenken für maximale Figuren-Logik & Kohärenz"
+                                                    title="Empfohlen: Kurzes Nachdenken für beste Figuren-Logik & Kurzzeitgedächtnis"
                                                 >
                                                     Qwen 4 Logik (Low-Think)
                                                 </button>
@@ -366,14 +366,14 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                             </div>
                                             <div>
                                                 <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">
-                                                    Presence Penalty ({(props.worldInfo.openaiPresencePenalty ?? 1.5).toFixed(2)})
+                                                    Presence Penalty ({(props.worldInfo.openaiPresencePenalty ?? 0.5).toFixed(2)})
                                                 </label>
                                                 <input
                                                     type="range"
                                                     min="0"
                                                     max="2.0"
                                                     step="0.1"
-                                                    value={props.worldInfo.openaiPresencePenalty ?? 1.5}
+                                                    value={props.worldInfo.openaiPresencePenalty ?? 0.5}
                                                     onChange={e => props.onUpdateWorldInfo({ ...props.worldInfo, openaiPresencePenalty: parseFloat(e.target.value) })}
                                                     className="w-full accent-amber-500 mt-1.5"
                                                 />
@@ -393,7 +393,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (viewProps) => {
                                             </div>
                                         </div>
                                         <p className="text-[10px] text-gray-500">
-                                            Tipp für Qwen 4: Bei <code className="text-gray-300">Presence Penalty = 1.5</code> &amp; <code className="text-gray-300">min_p = 0.01</code> werden Wiederholungsschleifen vermieden. Bei lokalem Server gilt automatisch ein 3-Minuten-Timeout.
+                                            Tipp für Qwen 4: <code className="text-gray-300">Presence Penalty 0.3–0.6</code> hält Dialoge abwechslungsreich, ohne Fakten aus den letzten Zügen zu verdrängen. Für beste Figuren-Logik <strong className="text-sky-300">Qwen 4 Logik (Low-Think)</strong> wählen.
                                         </p>
                                     </div>
                                 )}

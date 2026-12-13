@@ -908,30 +908,126 @@ export function validateAndSanitizeGameTurnResponse(
   };
 }
 
+export interface OpenAiChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+/**
+ * Builds proper multi-turn OpenAI/llama.cpp chat messages so chat-tuned models
+ * (like Qwen 4) keep full short-term memory across turns, avoid paraphrased
+ * repetition, and let llama-server cache the static system prompt prefix.
+ */
+export function buildOpenAiTurnMessages(params: {
+  systemPrompt: string;
+  schema: Schema;
+  history: ReadonlyArray<ChatMessage>;
+  allCharacters: ReadonlyArray<Pick<Character, 'id' | 'name'>>;
+  aliasMap: CharacterAliasMap;
+  playerDisplayLabel: string;
+  sceneDescription?: string;
+  turnDirectiveBlock: string;
+  maxHistoryMessages?: number;
+}): OpenAiChatMessage[] {
+  const {
+    systemPrompt,
+    schema,
+    history,
+    allCharacters,
+    aliasMap,
+    playerDisplayLabel,
+    sceneDescription,
+    turnDirectiveBlock,
+    maxHistoryMessages = 60,
+  } = params;
+
+  const systemContent =
+    `${systemPrompt.trim()}\n\nCRITICAL: You must output strictly valid JSON matching this schema:\n${JSON.stringify(schema, null, 2)}`;
+
+  const messages: OpenAiChatMessage[] = [{ role: 'system', content: systemContent }];
+  const sliced = history.slice(-maxHistoryMessages);
+  const trimmedSceneDesc = (sceneDescription || '').trim();
+
+  const pushMessage = (role: 'user' | 'assistant', content: string) => {
+    const clean = content.trim();
+    if (!clean) return;
+    const prev = messages[messages.length - 1];
+    if (role === 'assistant' && prev.role === 'system') {
+      // Chat templates (e.g. Qwen 4) expect a user turn before the first assistant turn
+      messages.push({ role: 'user', content: '[Szene beginnt]' });
+    } else if (role === 'assistant' && prev.role === 'assistant') {
+      // Keep strict user/assistant alternation across consecutive NPC "continue" turns
+      messages.push({ role: 'user', content: `(${playerDisplayLabel} hört schweigend zu.)` });
+    } else if (role === 'user' && prev.role === 'user') {
+      prev.content = `${prev.content}\n\n${clean}`;
+      return;
+    }
+    messages.push({ role, content: clean });
+  };
+
+  for (const msg of sliced) {
+    if (!msg?.text?.trim()) continue;
+    if (msg.sender === 'system') {
+      // Scene intro is already in systemPrompt; skip exact duplicate to avoid resetting context
+      if (trimmedSceneDesc && msg.text.trim() === trimmedSceneDesc) continue;
+      pushMessage('user', `[Szenen-Ereignis]: ${msg.text.trim()}`);
+      continue;
+    }
+    if (msg.sender === 'user') {
+      pushMessage('user', `${playerDisplayLabel}: ${msg.text.trim()}`);
+      continue;
+    }
+    // Model / NPC / Narrator response formatted in the exact JSON output shape
+    const isNarrator = !msg.characterId || msg.characterId === 'narrator' || msg.characterId === 'system';
+    const speaker = !isNarrator ? allCharacters.find(c => c.id === msg.characterId) : undefined;
+    const speakerAlias = speaker ? (aliasMap.idToAlias.get(speaker.id) || speaker.id) : 'narrator';
+    const assistantJson = JSON.stringify({
+      characterResponse: {
+        characterId: speakerAlias,
+        emotion: msg.emotion || 'idle',
+        text: msg.text.trim(),
+      },
+      sceneGoalReached: false,
+    });
+    pushMessage('assistant', assistantJson);
+  }
+
+  // Final user turn with the active player input / continuation directive
+  pushMessage('user', turnDirectiveBlock.trim());
+  return messages;
+}
+
 async function callLLM(
     worldInfo: WorldInfo | undefined,
     prompt: string,
     schema: Schema,
     defaultGeminiModel: string,
-    useStrictFormat: boolean = false
+    useStrictFormat: boolean = false,
+    openAiMessages?: OpenAiChatMessage[]
 ) {
     const isOllama = worldInfo?.llmProvider === 'ollama';
     const isOpenai = worldInfo?.llmProvider === 'openai';
 
-    const fetchResponse = async (currentPrompt: string) => {
+    const fetchResponse = async (currentPrompt: string, currentMessages?: OpenAiChatMessage[]) => {
         if (isOpenai) {
             const config = resolveOpenAiConfig(worldInfo);
-            const promptWithSchema = currentPrompt + '\n\nCRITICAL: You must output strictly valid JSON matching this schema:\n' + JSON.stringify(schema, null, 2);
             const samplingOpts = buildOpenAiSamplingOptions(worldInfo, config, 2048);
+            const messagesToSend: OpenAiChatMessage[] =
+                currentMessages && currentMessages.length > 0
+                    ? currentMessages
+                    : [
+                        { role: 'system', content: 'You are a helpful assistant. Respond strictly in JSON format.' },
+                        {
+                            role: 'user',
+                            content: currentPrompt + '\n\nCRITICAL: You must output strictly valid JSON matching this schema:\n' + JSON.stringify(schema, null, 2),
+                        },
+                    ];
 
             const data = await callOpenAiChatCompletion(
                 config,
                 {
                     model: config.model,
-                    messages: [
-                        { role: 'system', content: 'You are a helpful assistant. Respond strictly in JSON format.' },
-                        { role: 'user', content: promptWithSchema }
-                    ],
+                    messages: messagesToSend,
                     response_format: { type: 'json_object' },
                     ...samplingOpts,
                 },
@@ -1034,7 +1130,7 @@ async function callLLM(
     // --- PARSE ATTEMPT 1 ---
     let responseData;
     try {
-        responseData = await fetchResponse(prompt);
+        responseData = await fetchResponse(prompt, openAiMessages);
     } catch (networkErr: any) {
         // Direct network or HTTP error from server/Ollama -> rethrow immediately
         throw networkErr;
@@ -1073,8 +1169,20 @@ ${firstErrorMsg}
 
 Your previous response was not valid JSON. Respond ONLY with the corrected JSON object, without explanations, without markdown.`;
 
+    const retryMessages: OpenAiChatMessage[] | undefined =
+        openAiMessages && openAiMessages.length > 0
+            ? [
+                ...openAiMessages,
+                { role: 'assistant', content: firstRawText || '{}' },
+                {
+                    role: 'user',
+                    content: `PARSING ERROR: ${firstErrorMsg}\nYour previous response was not valid JSON. Respond ONLY with the corrected JSON object, without explanations and without markdown.`,
+                },
+            ]
+            : undefined;
+
     try {
-        const retryResponseData = await fetchResponse(retryPrompt);
+        const retryResponseData = await fetchResponse(retryPrompt, retryMessages);
         let retryRawText = "";
         if (retryResponseData.parsedJson !== undefined) {
             if (typeof retryResponseData.parsedJson === 'object' && retryResponseData.parsedJson !== null) {
@@ -1804,19 +1912,22 @@ export const generateGameTurn = async (
     6. PLAYER INPUT CONVENTIONS (SPEECH vs. ACTION vs. SILENT THOUGHTS): In the player's input and chat history, plain text is spoken ALOUD (NPCs hear it), text inside *asterisks* is a VISIBLE physical action/gesture (NPCs can see it), and text inside (parentheses) is a SILENT INTERNAL THOUGHT of the player. NPCs CANNOT hear, read, or sense text inside (parentheses) and MUST NEVER reply to, quote, or acknowledge unspoken thoughts in (parentheses).
     7. CHECK RELATIONSHIP TRIGGERS: If the relationship system is active for a character, evaluate the player's spoken words or visible actions (NEVER silent thoughts in parentheses) against the triggers and output 'relationshipUpdates' in the JSON response when applicable.
     8. EVALUATE SCENE GOAL / WIN CONDITION: Check if the Scene Goal has been accomplished or satisfied by the player and set "sceneGoalReached": true (with "sceneTransitionReason") accordingly.
-    9. GROUND TRUTH: The CURRENT SITUATION block at the end of this prompt is the ground truth. If any information conflicts, the CURRENT SITUATION block wins.
+    9. CONTINUITY & GROUND TRUTH: The chronological conversation history is the authoritative current state of the scene. Every action, movement, revelation, agreement, or emotional shift that happened in earlier turns remains true and remembered by all present NPCs. The initial scene description above only describes how the scene STARTED — NEVER reset the situation back to the opening description.
     10. NO DOUBLE QUOTES IN TEXT: Do not use double quotation marks (") inside "text" fields. Format direct speech using German quotation marks » « or single quotes (or plain spoken text without quotation marks).
+    11. NO REPETITION – ADVANCE THE SCENE: Carefully read ALL previous turns in the conversation history before responding. NEVER repeat questions, arguments, explanations, warnings, or gestures that were already expressed earlier in this scene — not even paraphrased in different words. Always acknowledge what has already happened and move the dialogue or action genuinely forward.
   `;
 
-  // 2. Format History for Gemini
-  const recentHistory = history.slice(-10).map(msg => {
-    if (msg.sender === 'user') return `${playerDisplayLabel}: ${msg.text}`;
-    if (msg.sender === 'system') return `[Scene Intro]: ${msg.text}`;
-    if (msg.characterId === 'narrator') return `Narrator: ${msg.text}`;
+  // 2. Format History (keep up to 60 turns so long scenes never lose earlier context)
+  const MAX_SCENE_HISTORY = 60;
+  const recentHistory = history.slice(-MAX_SCENE_HISTORY).map((msg, idx) => {
+    const turnTag = `#${idx + 1}`;
+    if (msg.sender === 'user') return `${turnTag} ${playerDisplayLabel}: ${msg.text}`;
+    if (msg.sender === 'system') return `${turnTag} [Scene Intro]: ${msg.text}`;
+    if (msg.characterId === 'narrator') return `${turnTag} Narrator: ${msg.text}`;
     const speaker = allCharacters.find(c => c.id === msg.characterId);
-    if (!speaker) return `Narrator: ${msg.text}`;
+    if (!speaker) return `${turnTag} Narrator: ${msg.text}`;
     const alias = aliasMap.idToAlias.get(speaker.id);
-    return alias ? `${speaker.name} [id="${alias}"]: ${msg.text}` : `${speaker.name}: ${msg.text}`;
+    return alias ? `${turnTag} ${speaker.name} [id="${alias}"]: ${msg.text}` : `${turnTag} ${speaker.name}: ${msg.text}`;
   }).join('\n');
 
   const locationSummary = scene.description 
@@ -1827,29 +1938,31 @@ export const generateGameTurn = async (
     .join(', ');
   const sceneGoalText = (scene.goal && scene.goal.trim().length > 0) ? scene.goal : 'Open roleplay, no fixed goal';
 
-  const currentSituationBlock = `CURRENT SITUATION (most important – always respect this):
+  const sceneOverviewBlock = `SCENE OPENING SNAPSHOT (initial setup — later events in the conversation history supersede this):
     - Location: ${scene.locationName || 'Unknown Location'} – ${locationSummary}
     ${playerChar?.name?.trim() ? `- Player character: ${playerChar.name.trim()}\n    ` : ''}- NPCs present: ${charactersPresentText || 'None'}
-    - Last speaker: ${lastSpeaker.label}
     - Scene goal: ${sceneGoalText}`;
 
   const turnDirectiveBlock = turnMode === 'continue'
     ? (lastSpeaker.kind === 'npc' && promptCharacters.length > 1
-        ? `SCENE CONTINUATION (${playerDisplayLabel} listens silently):
-    The player stays quiet and observes. Pick ONE present NPC — preferably someone OTHER than ${lastSpeaker.name} — to react directly to ${lastSpeaker.name}'s last statement (agreeing, contradicting, teasing, interrupting, or asking a follow-up). Only let ${lastSpeaker.name} speak again if nobody else would plausibly respond. Do NOT invent dialogue or actions for the player.`
-        : `SCENE CONTINUATION (${playerDisplayLabel} listens silently):
-    The player stays quiet and observes. Let ONE present NPC speak directly to advance the scene naturally. Do NOT invent dialogue or actions for the player.`)
+        ? `SCENE CONTINUATION (${playerDisplayLabel} listens silently; last speaker was ${lastSpeaker.label}):
+    The player stays quiet and observes. Pick ONE present NPC — preferably someone OTHER than ${lastSpeaker.name} — to react directly to ${lastSpeaker.name}'s last statement and the preceding turns (agreeing, contradicting, teasing, interrupting, or asking a new follow-up without repeating earlier points). Only let ${lastSpeaker.name} speak again if nobody else would plausibly respond. Do NOT invent dialogue or actions for the player.`
+        : `SCENE CONTINUATION (${playerDisplayLabel} listens silently; last speaker was ${lastSpeaker.label}):
+    The player stays quiet and observes. Let ONE present NPC speak directly to advance the scene naturally without repeating earlier points. Do NOT invent dialogue or actions for the player.`)
     : `CURRENT PLAYER INPUT (${playerDisplayLabel}):
     "${currentInput}"
-    (Reminder: plain text = spoken aloud, *asterisks* = visible action, (parentheses) = SILENT internal thought that NPCs CANNOT hear.)`;
+    (Reminder: plain text = spoken aloud, *asterisks* = visible action, (parentheses) = SILENT internal thought that NPCs CANNOT hear. Build on the full conversation above and do not repeat earlier points.)`;
 
+  // Put scene overview BEFORE the chat history so the conversation history stays directly above the active turn
   const fullPrompt = `
     ${systemPrompt}
 
-    RECENT CHAT HISTORY:
-    ${recentHistory}
+    ${sceneOverviewBlock}
 
-    ${currentSituationBlock}
+    CONVERSATION HISTORY SO FAR (chronological – authoritative current state of the scene):
+    ${recentHistory || '(Scene just started)'}
+
+    LAST SPEAKER: ${lastSpeaker.label}
 
     ${turnDirectiveBlock}
   `;
@@ -1858,18 +1971,53 @@ export const generateGameTurn = async (
 
   try {
     const responseSchema = buildResponseSchema(activeAliasIds, { allowNarrator });
+    const openAiMessages = worldInfo?.llmProvider === 'openai'
+      ? buildOpenAiTurnMessages({
+          systemPrompt: `${systemPrompt}\n\n${sceneOverviewBlock}`,
+          schema: responseSchema,
+          history,
+          allCharacters,
+          aliasMap,
+          playerDisplayLabel,
+          sceneDescription: scene.description,
+          turnDirectiveBlock,
+          maxHistoryMessages: MAX_SCENE_HISTORY,
+        })
+      : undefined;
 
-    const { json, tokenStats } = await callLLM(worldInfo, fullPrompt, responseSchema, "gemini-3.6-flash", false);
+    const { json, tokenStats } = await callLLM(
+      worldInfo,
+      fullPrompt,
+      responseSchema,
+      "gemini-3.6-flash",
+      false,
+      openAiMessages
+    );
     
     let validated = validateAndSanitizeGameTurnResponse(json, activeCharacterIds, aliasMap, { allowNarrator });
 
     if (!validated) {
       console.warn("generateGameTurn: Empty, disallowed narrator, or hallucinated characterResponse. Executing 1 re-prompt...");
-      const rePromptText = allowNarrator
-        ? `${fullPrompt}\n\nYour previous response contained no valid dialogue. Respond with a valid "characterResponse" object containing a valid characterId and non-empty text.`
-        : `${fullPrompt}\n\nYour previous response was invalid or used 'narrator' when an NPC must speak. Respond with a valid "characterResponse" object using one of these NPC IDs: ${activeAliasIds.join(', ')}.`;
+      const rePromptNotice = allowNarrator
+        ? `Your previous response contained no valid dialogue. Respond with a valid "characterResponse" object containing a valid characterId and non-empty text.`
+        : `Your previous response was invalid or used 'narrator' when an NPC must speak. Respond with a valid "characterResponse" object using one of these NPC IDs: ${activeAliasIds.join(', ')}.`;
+      const rePromptText = `${fullPrompt}\n\n${rePromptNotice}`;
+      const retryOpenAiMessages: OpenAiChatMessage[] | undefined = openAiMessages
+        ? [
+            ...openAiMessages,
+            { role: 'assistant', content: JSON.stringify(json ?? {}) },
+            { role: 'user', content: rePromptNotice },
+          ]
+        : undefined;
       
-      const retryResult = await callLLM(worldInfo, rePromptText, responseSchema, "gemini-3.6-flash", false);
+      const retryResult = await callLLM(
+        worldInfo,
+        rePromptText,
+        responseSchema,
+        "gemini-3.6-flash",
+        false,
+        retryOpenAiMessages
+      );
       validated = validateAndSanitizeGameTurnResponse(retryResult.json, activeCharacterIds, aliasMap, { allowNarrator });
 
       if (validated) {

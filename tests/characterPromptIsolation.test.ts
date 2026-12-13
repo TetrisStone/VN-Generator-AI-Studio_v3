@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { StoryLogEntry } from '../types';
 import {
+  buildOpenAiTurnMessages,
   createCharacterAliasMap,
   fetchWithTimeout,
   formatActiveCharactersPrompt,
@@ -262,5 +263,42 @@ describe('Character alias mapping and prompt isolation', () => {
     const okFetch: typeof fetch = async () => new Response('{"ok":true}', { status: 200 });
     const res = await fetchWithTimeout('http://localhost:11434/api/generate', { method: 'POST' }, 1000, okFetch);
     expect(res.ok).toBe(true);
+  });
+
+  it('builds strictly alternating multi-turn OpenAI/llama.cpp messages with full scene history', () => {
+    const chars = [
+      { id: 'u1', name: 'Elara' },
+      { id: 'u2', name: 'Marcus' },
+    ];
+    const aliasMap = createCharacterAliasMap(chars);
+    const msgs = buildOpenAiTurnMessages({
+      systemPrompt: 'SYSTEM WORLD & RULES',
+      schema: { type: 'OBJECT' as any, properties: {} },
+      sceneDescription: 'Ihr steht im Gasthaus.',
+      allCharacters: chars,
+      aliasMap,
+      playerDisplayLabel: 'Spark (Player)',
+      history: [
+        { sender: 'system', text: 'Ihr steht im Gasthaus.', timestamp: 1 },
+        { sender: 'user', text: 'Ich lege den Schlüssel auf den Tisch.', timestamp: 2 },
+        { sender: 'model', characterId: 'u1', emotion: 'shocked', text: 'Woher hast du den?', timestamp: 3 },
+        { sender: 'model', characterId: 'u2', emotion: 'thoughtful', text: 'Das ist der alte Kellerschlüssel.', timestamp: 4 },
+      ],
+      turnDirectiveBlock: 'CURRENT PLAYER INPUT (Spark (Player)):\n"Ich habe ihn im Brunnen gefunden."',
+    });
+
+    expect(msgs[0].role).toBe('system');
+    expect(msgs[0].content).toContain('SYSTEM WORLD & RULES');
+    expect(msgs[0].content).toContain('strictly valid JSON');
+    // Strict alternation after system: user -> assistant -> user (inserted between consecutive NPCs) -> assistant -> user
+    expect(msgs.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'user', 'assistant', 'user']);
+    expect(msgs[1].content).toContain('Ich lege den Schlüssel auf den Tisch.');
+    expect(JSON.parse(msgs[2].content).characterResponse).toEqual({
+      characterId: 'elara',
+      emotion: 'shocked',
+      text: 'Woher hast du den?',
+    });
+    expect(JSON.parse(msgs[4].content).characterResponse.characterId).toBe('marcus');
+    expect(msgs[5].content).toContain('Ich habe ihn im Brunnen gefunden.');
   });
 });
