@@ -8,7 +8,7 @@ import type {
 } from '../types';
 
 export type DungeonInteractionAction =
-  | { kind: 'story_scene'; sceneId: string }
+  | { kind: 'story_scene'; sceneId: string; inWorld?: boolean }
   | {
       kind: 'bark';
       speakerName: string;
@@ -24,6 +24,10 @@ export type DungeonInteractionAction =
       speakerRole?: string;
       speakerColor?: string;
       portraitSrc?: string | null;
+    }
+  | {
+      kind: 'zone_ai_chat';
+      zone: DungeonZone;
     }
   | { kind: 'none' };
 
@@ -191,7 +195,7 @@ export function resolvePropInteraction(
   return { kind: 'none' };
 }
 
-/** Resolve an event zone trigger (active story scene first, then optional once-per-visit bark). */
+/** Resolve an event zone trigger (active story scene first, then optional once-per-visit AI chat or bark). */
 export function resolveZoneEvent(
   zone: DungeonZone,
   scenes: Scene[],
@@ -204,16 +208,23 @@ export function resolveZoneEvent(
   if (zone.sceneId) {
     const sc = scenes.find(s => s.id === zone.sceneId);
     if (isScenePlayable(sc, scenes, rpgState)) {
-      return { kind: 'story_scene', sceneId: sc!.id };
+      return { kind: 'story_scene', sceneId: sc!.id, inWorld: !!zone.sceneInWorld };
     }
   }
 
+  const once = zone.eventOncePerVisit !== false;
+  if (once && triggeredBarkZoneIds?.has(zone.id)) {
+    return { kind: 'none' };
+  }
+
   const lines = normalizeDialogueLines(zone.barkLines);
-  if (lines.length > 0) {
-    const once = zone.eventOncePerVisit !== false;
-    if (once && triggeredBarkZoneIds?.has(zone.id)) {
-      return { kind: 'none' };
-    }
+  const dialogueMode = zone.eventDialogueMode ?? (lines.length > 0 ? 'bark' : 'none');
+
+  if (dialogueMode === 'ai_chat') {
+    return { kind: 'zone_ai_chat', zone };
+  }
+
+  if (dialogueMode === 'bark' && lines.length > 0) {
     const char = zone.barkCharacterId
       ? characters.find(c => c.id === zone.barkCharacterId)
       : undefined;
@@ -221,7 +232,7 @@ export function resolveZoneEvent(
       kind: 'bark',
       speakerName: zone.barkSpeakerName?.trim() || char?.name || zone.label?.trim() || 'Hinweis',
       speakerColor: char?.rpgColor || '#fbbf24',
-      portraitSrc: char?.imageSrc ?? null,
+      portraitSrc: char?.imageSrc ?? zone.barkPortraitSrc ?? null,
       lines,
     };
   }
@@ -303,3 +314,147 @@ export function buildVillageChatContext(params: {
     activeCharacterId: syntheticId,
   };
 }
+
+export interface ZoneChatContextResult {
+  scene: Scene;
+  characters: Character[];
+  primaryCharacterId: string;
+  headerTitle: string;
+  isStoryScene: boolean;
+}
+
+/**
+ * Builds the `generateGameTurn()` context for an in-world Dungeon Event Zone AI conversation:
+ * - Either wraps an existing story `Scene` (`sceneInWorld === true`) so it plays directly over the 3D view
+ * - Or creates a synthetic multi-character / party / custom-NPC conversation bound to the Event Zone.
+ */
+export function buildZoneChatContext(params: {
+  zone?: DungeonZone;
+  existingScene?: Scene;
+  allCharacters: Character[];
+  activePartyCharacterIds?: string[];
+  dungeonName: string;
+  sectionName: string;
+}): ZoneChatContextResult {
+  const {
+    zone,
+    existingScene,
+    allCharacters,
+    activePartyCharacterIds = [],
+    dungeonName,
+    sectionName,
+  } = params;
+
+  const locationLabel = sectionName && sectionName !== dungeonName
+    ? `${dungeonName} — ${sectionName}`
+    : dungeonName || 'Dungeon';
+
+  if (existingScene) {
+    const firstCharId =
+      existingScene.characters.find(c => !allCharacters.find(ch => ch.id === c.characterId)?.isPlayer)?.characterId ??
+      existingScene.characters[0]?.characterId ??
+      '';
+    return {
+      scene: {
+        ...existingScene,
+        locationName: existingScene.locationName || locationLabel,
+      },
+      characters: allCharacters,
+      primaryCharacterId: firstCharId,
+      headerTitle: existingScene.name || locationLabel,
+      isStoryScene: true,
+    };
+  }
+
+  const mode = zone?.aiParticipantMode ?? 'party';
+  const situation =
+    zone?.aiSituation?.trim() ||
+    `Die Gruppe steht in ${locationLabel}${zone?.label ? ` (${zone.label})` : ''} und unterhält sich direkt vor Ort.`;
+  const hasExplicitGoal = !!zone?.aiGoal?.trim();
+  const baseDirectives = [
+    'Dies ist ein direktes In-World-Gespräch direkt in der 3D-Dungeon-Ansicht (kein Ortswechsel). Antworte prägnant, atmosphärisch und im Charakter (1–3 Sätze pro Sprecher).',
+    zone?.aiInstructions?.trim() || '',
+    hasExplicitGoal ? '' : 'Setze sceneGoalReached immer auf false.',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (mode === 'custom_npc') {
+    const syntheticId = `zone_npc_${zone?.id || 'event'}`;
+    const npcName = zone?.barkSpeakerName?.trim() || zone?.label?.trim() || 'Fremder';
+    const npcRole = zone?.aiNpcRole?.trim();
+    const syntheticChar: Character = {
+      id: syntheticId,
+      name: npcName,
+      defaultDescription: [npcRole ? `Rolle: ${npcRole}.` : '', situation].filter(Boolean).join(' '),
+      aiInstructions: zone?.aiInstructions?.trim() || undefined,
+      rpgColor: '#38bdf8',
+      imageSrc: zone?.barkPortraitSrc ?? null,
+      mapSpriteSrc: null,
+    };
+    const scene: Scene = {
+      id: `zone_chat_${zone?.id || 'event'}`,
+      name: zone?.label?.trim() || `Gespräch mit ${npcName}`,
+      locationName: locationLabel,
+      backgroundSrc: null,
+      description: situation,
+      aiInstructions: baseDirectives,
+      goal: zone?.aiGoal?.trim() || 'Freies Gespräch vor Ort ohne festen Szenenabschluss.',
+      characters: [{ characterId: syntheticId, roleInScene: npcRole || 'Begegnung vor Ort', startOnStage: true }],
+    };
+    return {
+      scene,
+      characters: [...allCharacters, syntheticChar],
+      primaryCharacterId: syntheticId,
+      headerTitle: npcName,
+      isStoryScene: false,
+    };
+  }
+
+  let participantIds: string[] = [];
+  if (mode === 'selected') {
+    participantIds = (zone?.aiCharacterIds ?? []).filter(id => allCharacters.some(c => c.id === id));
+  } else {
+    // 'party': active living party members (excluding protagonist if player is controlled by user)
+    participantIds = activePartyCharacterIds.filter(id => {
+      const ch = allCharacters.find(c => c.id === id);
+      return !!ch && !ch.isPlayer;
+    });
+  }
+
+  // Fallback if no participants matched (e.g. solo player or unset selection)
+  if (participantIds.length === 0) {
+    const fallbackChars = allCharacters.filter(c => !c.isPlayer).slice(0, 2);
+    participantIds = fallbackChars.map(c => c.id);
+  }
+
+  const primaryCharacterId = participantIds[0] || '';
+  const participantNames = participantIds
+    .map(id => allCharacters.find(c => c.id === id)?.name)
+    .filter(Boolean)
+    .join(', ');
+
+  const scene: Scene = {
+    id: `zone_chat_${zone?.id || 'event'}`,
+    name: zone?.label?.trim() || `Ereignis in ${locationLabel}`,
+    locationName: locationLabel,
+    backgroundSrc: null,
+    description: situation,
+    aiInstructions: baseDirectives,
+    goal: zone?.aiGoal?.trim() || 'Freies Gespräch im Dungeon ohne festen Szenenabschluss.',
+    characters: participantIds.map(id => ({
+      characterId: id,
+      roleInScene: `Begleiter vor Ort (${locationLabel})`,
+      startOnStage: true,
+    })),
+  };
+
+  return {
+    scene,
+    characters: allCharacters,
+    primaryCharacterId,
+    headerTitle: zone?.label?.trim() || participantNames || locationLabel,
+    isStoryScene: false,
+  };
+}
+

@@ -651,6 +651,27 @@ export interface DungeonPropPlacement {
   label?: string;
 }
 
+export type DungeonTrapTargetMode = 'leader' | 'random' | 'specific' | 'all';
+export type DungeonTrapOutcome = 'none' | 'defeat_run' | 'companion_unavailable' | 'companion_leave';
+
+export interface DungeonZoneTrapConfig {
+  /** Consequence applied to the hit party member(s) after the trap triggers */
+  outcome: DungeonTrapOutcome;
+  /** Who gets hit: current leader (front), random alive member, specific character, or whole party */
+  targetMode: DungeonTrapTargetMode;
+  /** Target character id when targetMode === 'specific' */
+  targetCharacterId?: string;
+  /** Optional narrative/death reason shown in HUD and Companion menu */
+  reason?: string;
+  /** Optional multi-select pool of trap videos matched against the hit character's victim videos */
+  trapVideos?: string[];
+  /** When true, Spark cannot automatically revive a hero defeated by this trap during the run */
+  preventSparkRevive?: boolean;
+}
+
+export type DungeonZoneDialogueMode = 'none' | 'bark' | 'ai_chat';
+export type DungeonZoneAiParticipants = 'party' | 'selected' | 'custom_npc';
+
 /** One freely placed invisible collider volume for section portals or location-based story events */
 export interface DungeonZone {
   id: string;
@@ -679,15 +700,35 @@ export interface DungeonZone {
   pairColorIndex?: number;
   /** For kind === 'event': optional VN story scene launched when playable */
   sceneId?: string;
+  /** When true, play the linked story scene directly in the 3D dungeon overlay instead of switching to full VN view */
+  sceneInWorld?: boolean;
   /** For kind === 'event': optional video asset played when this event zone triggers */
   videoSrc?: string | null;
+  /** For kind === 'event': optional trap/consequence config (hit target, video matching, defeat/companion removal) */
+  trapConfig?: DungeonZoneTrapConfig;
+  /** For kind === 'event': direct in-world dialogue mode ('none' | 'bark' | 'ai_chat') */
+  eventDialogueMode?: DungeonZoneDialogueMode;
   /** For kind === 'event': optional 1..N in-world bark lines shown when no active story scene triggers */
   barkLines?: string[];
-  /** Optional speaker name for event zone barks */
+  /** Optional speaker name for event zone barks or custom_npc AI chat */
   barkSpeakerName?: string;
   /** Optional project character id for portrait display during event zone barks */
   barkCharacterId?: string;
-  /** For bark-only event zones: trigger only once per village/dungeon visit (default true) */
+  /** Optional image asset URL/ID for custom event NPC portrait in barks or custom_npc AI chat */
+  barkPortraitSrc?: string | null;
+  /** For eventDialogueMode === 'ai_chat': who participates in the in-world AI conversation */
+  aiParticipantMode?: DungeonZoneAiParticipants;
+  /** For aiParticipantMode === 'selected': 1..N project character IDs participating */
+  aiCharacterIds?: string[];
+  /** For aiParticipantMode === 'custom_npc': role label of the standalone event NPC */
+  aiNpcRole?: string;
+  /** For eventDialogueMode === 'ai_chat': short situation description shown to the AI */
+  aiSituation?: string;
+  /** For eventDialogueMode === 'ai_chat': optional director/roleplay instructions */
+  aiInstructions?: string;
+  /** For eventDialogueMode === 'ai_chat': optional conversation goal */
+  aiGoal?: string;
+  /** For event zones: trigger only once per village/dungeon visit (default true) */
   eventOncePerVisit?: boolean;
 }
 

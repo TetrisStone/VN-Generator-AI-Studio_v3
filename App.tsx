@@ -1353,6 +1353,55 @@ const App: React.FC = () => {
                     return next;
                   });
                 }}
+                onCompanionStateChange={(characterId, action, reason) => {
+                  setRpgState(prev => {
+                    const compUpdate = applyCompanionSceneEffects(
+                      prev,
+                      [{ type: 'companion', targetId: characterId, action, reason }],
+                      characters
+                    );
+                    const next: RPGState = {
+                      ...prev,
+                      companions: compUpdate.companions,
+                      defaultPartyIds: compUpdate.defaultPartyIds,
+                    };
+                    handleSaveGameInternal(next, null).catch(err => console.warn('companion trap state save failed:', err));
+                    return next;
+                  });
+                }}
+                onInWorldSceneComplete={(sceneId) => {
+                  const sc = scenes.find(s => s.id === sceneId);
+                  if (!sc) return;
+                  setRpgState(prev => {
+                    const completedSceneIds = prev.completedSceneIds.includes(sceneId)
+                      ? prev.completedSceneIds
+                      : [...prev.completedSceneIds, sceneId];
+                    const unlockedIds = [...prev.unlockedIds];
+                    const hiddenIds = [...prev.hiddenIds];
+                    for (const eff of sc.effects ?? []) {
+                      if (eff.type === 'companion') continue;
+                      const action = eff.action || 'unlock';
+                      if (action === 'unlock') {
+                        if (!unlockedIds.includes(eff.targetId)) unlockedIds.push(eff.targetId);
+                        const hIdx = hiddenIds.indexOf(eff.targetId);
+                        if (hIdx > -1) hiddenIds.splice(hIdx, 1);
+                      } else if (action === 'lock') {
+                        if (!hiddenIds.includes(eff.targetId)) hiddenIds.push(eff.targetId);
+                      }
+                    }
+                    const compUpdate = applyCompanionSceneEffects(prev, sc.effects, characters);
+                    const next: RPGState = {
+                      ...prev,
+                      completedSceneIds,
+                      unlockedIds,
+                      hiddenIds,
+                      companions: compUpdate.companions,
+                      defaultPartyIds: compUpdate.defaultPartyIds,
+                    };
+                    handleSaveGameInternal(next, null).catch(err => console.warn('in-world scene save failed:', err));
+                    return next;
+                  });
+                }}
                 onSceneStart={(sceneId, returnPoint) => {
                   const sc = scenes.find(s => s.id === sceneId);
                   if (sc) {

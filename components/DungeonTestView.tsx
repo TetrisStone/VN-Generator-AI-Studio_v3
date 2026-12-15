@@ -21,7 +21,9 @@ import {
   DungeonStructuralChunkType, DungeonNpcPlacement, DungeonNpcDialogueMode, DungeonNpcSceneTriggerMode,
   DungeonNpcBehaviorMode, DungeonNpcPatrolLoop, DungeonNpcPatrolWaypoint,
   DungeonSection, DungeonSectionAtmosphere, DungeonLightKind, DungeonLightPlacement,
-  DungeonZone, DungeonZoneKind, DungeonZoneTriggerMode, DungeonReturnPoint
+  DungeonZone, DungeonZoneKind, DungeonZoneTriggerMode, DungeonReturnPoint,
+  DungeonTrapOutcome, DungeonTrapTargetMode, DungeonZoneTrapConfig,
+  DungeonZoneDialogueMode, DungeonZoneAiParticipants
 } from '../types';
 import { isPassivePartyMember } from '../utils/companions';
 import { getItem, setItem as setKeyvalItem } from '../utils/db';
@@ -74,6 +76,13 @@ import {
   type NpcRuntimeState,
   type ResolvedNpcExploreClips,
 } from '../utils/dungeonNpcBehavior';
+import {
+  computePostTrapParty,
+  isZoneTrapActive,
+  pickTrapVictims,
+  resolveTrapVideo,
+  rosterEntryKey,
+} from '../utils/dungeonTraps';
 import { getVideoAssetRating, inferDungeonAssetType, resolveVideoAssetName } from '../utils/assetUtils';
 import {
   checkWalkInZones,
@@ -88,6 +97,7 @@ import {
   type PortalEndpoint,
 } from '../utils/dungeonZones';
 import {
+  buildZoneChatContext,
   isScenePlayable,
   normalizeDialogueLines,
   resolveNpcIdentity,
@@ -148,6 +158,10 @@ interface DungeonTestViewProps {
   /** Battle: persistent enemy state (RPGState.dungeonEnemyState) */
   enemyState?: EnemyStateMap;
   onEnemyStateChange?: (patch: EnemyStateMap) => void;
+  /** Trap consequence: permanently mark a companion unavailable or removed from the party */
+  onCompanionStateChange?: (characterId: string, action: 'unavailable' | 'leave', reason?: string) => void;
+  /** In-world Story Scene (`sceneInWorld`) completed its goal without leaving the 3D dungeon view */
+  onInWorldSceneComplete?: (sceneId: string, history: ChatMessage[]) => void;
   /** Fired whenever a dungeon battle starts or ends (e.g., to switch BGM) */
   onBattleActiveChange?: (active: boolean) => void;
 }
@@ -903,6 +917,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   onSceneStart,
   enemyState,
   onEnemyStateChange,
+  onCompanionStateChange,
+  onInWorldSceneComplete,
   onBattleActiveChange,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -988,6 +1004,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const sparkKraftRef = useRef<number | undefined>(undefined);
   const sparkDrainKraftRef = useRef<number | undefined>(undefined);
   const defeatedHeroIdsRef = useRef<Set<string>>(new Set());
+  /** Heroes defeated by a trap with `preventSparkRevive` stay defeated even if Spark revives others after battle */
+  const trapUnrevivableIdsRef = useRef<Set<string>>(new Set());
   const [sparkRunHud, setSparkRunHud] = useState<{
     kraft: number;
     drainKraft: number;
@@ -995,10 +1013,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     defeatedCount: number;
   } | null>(null);
   const [zoneVideoPickerZoneId, setZoneVideoPickerZoneId] = useState<string | null>(null);
+  const [zoneTrapVideosPickerZoneId, setZoneTrapVideosPickerZoneId] = useState<string | null>(null);
   const [activeEventVideo, setActiveEventVideo] = useState<{ src: string; onAfter?: () => void } | null>(null);
+  const triggerEventZoneRef = useRef<(ez: PlacedZoneInstance) => boolean>(() => false);
+  const swapLeaderModelRef = useRef<(charId: string | undefined) => Promise<void>>(async () => {});
   const onEnemyStateChangeRef = useRef(onEnemyStateChange);
   useEffect(() => {
     onEnemyStateChangeRef.current = onEnemyStateChange;
+  });
+  const onCompanionStateChangeRef = useRef(onCompanionStateChange);
+  useEffect(() => {
+    onCompanionStateChangeRef.current = onCompanionStateChange;
+  });
+  const onInWorldSceneCompleteRef = useRef(onInWorldSceneComplete);
+  useEffect(() => {
+    onInWorldSceneCompleteRef.current = onInWorldSceneComplete;
   });
   const onBattleActiveChangeRef = useRef(onBattleActiveChange);
   onBattleActiveChangeRef.current = onBattleActiveChange;
@@ -1177,8 +1206,27 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     if (!battleRef.current?.active) {
       for (const z of placedZonesRef.current) {
         if ((z.sectionId ?? 'root') !== sect) continue;
-        if (z.kind !== 'portal' || !z.portalId) continue;
         if (z.triggerMode !== 'interact' && z.triggerMode !== 'both') continue;
+        if (z.kind === 'portal') {
+          if (!z.portalId) continue;
+        } else if (z.kind === 'event') {
+          const spentOnce = z.eventOncePerVisit !== false && triggeredBarkZoneIdsRef.current.has(z.id);
+          const action = resolveZoneEvent(
+            z,
+            scenesRef.current,
+            charactersRef.current,
+            rpgStateRef.current,
+            triggeredBarkZoneIdsRef.current
+          );
+          const hasVideo =
+            !spentOnce &&
+            ((!!z.videoSrc && isVideoAssetPlayable(z.videoSrc, assetsRef.current)) ||
+              (z.trapConfig?.trapVideos ?? []).some(v => isVideoAssetPlayable(v, assetsRef.current)));
+          const hasTrap = !spentOnce && isZoneTrapActive(z);
+          if (action.kind === 'none' && !hasVideo && !hasTrap) continue;
+        } else {
+          continue;
+        }
         const surfDistMeters = getZoneSurfaceDistanceMeters(px, pz, z);
         const surfDistTiles = surfDistMeters / BLENDER_TILE_SIZE;
         if (surfDistTiles <= 1.15 && surfDistTiles < bestZoneTileDist) {
@@ -1188,7 +1236,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
     }
 
-    // Pick closest candidate among NPC, Prop, and Portal Zone
+    // Pick closest candidate among NPC, Prop, and Portal/Event Zone
     const minDist = Math.min(bestNpcD, bestPropTileDist, bestZoneTileDist);
     if (bestNpc && bestNpcD === minDist) {
       const hasStoryEvent = bestNpc.kind !== 'enemy' && resolvePlayableSceneForNpc(bestNpc, scenesRef.current, rpgStateRef.current) !== null;
@@ -1209,12 +1257,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     }
 
     if (bestZone && bestZoneTileDist === minDist) {
-      const name = bestZone.label?.trim() || 'Eingang';
-      interactTargetRef.current = { id: bestZone.id, kind: 'portal_zone' };
+      const isEventZone = bestZone.kind === 'event';
+      const kind = isEventZone ? 'event_zone' : 'portal_zone';
+      const name = bestZone.label?.trim() || (isEventZone ? 'Untersuchen' : 'Eingang');
+      const hasStoryEvent =
+        isEventZone &&
+        !!bestZone.sceneId &&
+        isScenePlayable(scenesRef.current.find(s => s.id === bestZone!.sceneId), scenesRef.current, rpgStateRef.current);
+      interactTargetRef.current = { id: bestZone.id, kind };
       setInteractTargetLabel(prev =>
-        prev && prev.id === bestZone!.id && prev.name === name
+        prev && prev.id === bestZone!.id && prev.kind === kind && prev.name === name && prev.hasStoryEvent === hasStoryEvent
           ? prev
-          : { id: bestZone!.id, kind: 'portal_zone', name }
+          : { id: bestZone!.id, kind, name, hasStoryEvent }
       );
       return;
     }
@@ -1510,11 +1564,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     launchStorySceneRef.current = launchStoryScene;
   }, [launchStoryScene]);
 
-  // The figure, interactive building/prop, or portal zone currently close enough to interact with
-  const interactTargetRef = useRef<{ id: string; kind: NpcKind | DungeonPropKind | 'portal_zone'; sceneId?: string } | null>(null);
+  // The figure, interactive building/prop, or portal/event zone currently close enough to interact with
+  const interactTargetRef = useRef<{ id: string; kind: NpcKind | DungeonPropKind | 'portal_zone' | 'event_zone'; sceneId?: string } | null>(null);
   const [interactTargetLabel, setInteractTargetLabel] = useState<{
     id: string;
-    kind: NpcKind | DungeonPropKind | 'portal_zone';
+    kind: NpcKind | DungeonPropKind | 'portal_zone' | 'event_zone';
     name: string;
     hasStoryEvent?: boolean;
   } | null>(null);
@@ -1577,6 +1631,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
       if (t.kind === 'portal_zone') {
         doorArrivalRef.current(t.id);
+        return;
+      }
+      if (t.kind === 'event_zone') {
+        const ez = placedZonesRef.current.find(z => z.id === t.id && z.kind === 'event');
+        if (ez) {
+          triggerEventZoneRef.current(ez);
+          updateInteractableRef.current();
+        }
         return;
       }
       if (t.kind === 'npc') {
@@ -3825,9 +3887,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     beginDoorWalkRef.current = beginDoorWalk;
   }, [beginDoorWalk]);
 
-  // Walk to an invisible portal zone with the mouse. On arrival, traverse through it.
+  // Walk to an invisible portal OR interactive event zone with the mouse. On arrival, traverse/trigger it.
   const beginZoneWalk = useCallback((zone: PlacedZoneInstance): boolean => {
-    if (zone.kind !== 'portal') return false;
+    if (zone.kind !== 'portal' && zone.kind !== 'event') return false;
+    if (zone.kind === 'event' && !playModeRef.current) return false;
     if (!characterRootRef.current && !playModeRef.current) {
       pendingPortalTileRef.current = null;
       playTactileSfx('click');
@@ -3872,8 +3935,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     beginZoneWalkRef.current = beginZoneWalk;
   }, [beginZoneWalk]);
 
-  // Spawn into the section the paired door OR portal zone leads to
+  // Spawn into the section the paired door OR portal zone leads to (or trigger an interactive event zone)
   const transitionThroughDoor = useCallback((sourceId: string) => {
+    const eventZone = placedZonesRef.current.find(z => z.id === sourceId && z.kind === 'event');
+    if (eventZone) {
+      triggerEventZoneRef.current(eventZone);
+      updateInteractableRef.current();
+      return;
+    }
     const endpoint = findPortalEndpoint(sourceId, placedChunksRef.current, placedZonesRef.current);
     if (!endpoint) return;
     const sourceObj = endpoint.kind === 'door' ? endpoint.door : endpoint.zone;
@@ -4373,6 +4442,54 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         characterRootRef.current = fallback;
       } else {
         characterRootRef.current = null;
+      }
+    };
+
+    swapLeaderModelRef.current = async (charId: string | undefined) => {
+      if (disposed) return;
+      const char = charId ? charactersRef.current.find(c => c.id === charId) : undefined;
+      if (!char?.model3dSrc) return;
+      try {
+        const buffer = await loadGlbArrayBuffer(char.model3dSrc);
+        if (disposed || !buffer) return;
+        const loader = createGLTFLoader();
+        await new Promise<void>((resolve) => {
+          loader.parse(
+            buffer,
+            '',
+            (gltf) => {
+              if (!disposed) {
+                const liveConfig: DungeonBaseGLB = {
+                  fileName: `${char.name}.glb`,
+                  characterId: char.id,
+                  ...(char.model3dSrc!.startsWith('data:')
+                    ? { dataBase64: char.model3dSrc! }
+                    : { assetId: char.model3dSrc! }),
+                  scale: char.model3dScale,
+                  offsetY: char.model3dOffsetY,
+                  rotationY: char.model3dRotationY,
+                  idleClipName: char.model3dClips?.idle,
+                  runClipName: char.model3dClips?.run,
+                  model3dClips: char.model3dClips,
+                  model3dImpactTimes: char.model3dImpactTimes,
+                  model3dAbilityAnims: char.model3dAbilityAnims,
+                };
+                baseDataCharRef.current = liveConfig;
+                mountGLBModelRef.current(gltf, {
+                  scale: char.model3dScale,
+                  offsetY: char.model3dOffsetY,
+                  rotationY: char.model3dRotationY,
+                  idleClipName: char.model3dClips?.idle,
+                  runClipName: char.model3dClips?.run,
+                });
+              }
+              resolve();
+            },
+            () => resolve()
+          );
+        });
+      } catch (err) {
+        console.warn('Failed to swap leader 3D model after trap:', err);
       }
     };
 
@@ -6754,14 +6871,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         }
       }
 
-      // Click on an interactive portal zone or 3D door of the active section: walk there and step through
+      // Click on an interactive portal zone, interactive event zone, or 3D door of the active section
       if (e.button === 0 && !placementSceneRef.current && !editModeRef.current) {
         const zoneWalkHit = findPlacedZoneAtEvent(e);
         if (
           zoneWalkHit &&
-          zoneWalkHit.inst.kind === 'portal' &&
           (zoneWalkHit.inst.sectionId ?? 'root') === activeSectionRef.current &&
-          (zoneWalkHit.inst.triggerMode === 'interact' || zoneWalkHit.inst.triggerMode === 'both')
+          (zoneWalkHit.inst.triggerMode === 'interact' || zoneWalkHit.inst.triggerMode === 'both') &&
+          (zoneWalkHit.inst.kind === 'portal' || (zoneWalkHit.inst.kind === 'event' && playModeRef.current))
         ) {
           if (beginZoneWalkRef.current(zoneWalkHit.inst)) return;
         }
@@ -7208,6 +7325,183 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
     };
 
+    // Execute a single Event Zone (used by both automatic walk_in and manual interact / click)
+    const triggerEventZone = (ez: PlacedZoneInstance): boolean => {
+      if (!playModeRef.current || ez.kind !== 'event') return false;
+      const spentOnce = ez.eventOncePerVisit !== false && triggeredBarkZoneIdsRef.current.has(ez.id);
+      const action = resolveZoneEvent(
+        ez,
+        scenesRef.current,
+        charactersRef.current,
+        rpgStateRef.current,
+        triggeredBarkZoneIdsRef.current
+      );
+
+      const hasTrap = !spentOnce && isZoneTrapActive(ez);
+      const party = partyRef.current;
+      const victims =
+        hasTrap && party && ez.trapConfig
+          ? pickTrapVictims(party.roster, defeatedHeroIdsRef.current, ez.trapConfig)
+          : [];
+      const primaryVictimChar = victims[0]?.characterId
+        ? charactersRef.current.find(c => c.id === victims[0].characterId)
+        : undefined;
+
+      const resolvedVideo = !spentOnce
+        ? resolveTrapVideo(ez, primaryVictimChar, assetsRef.current)
+        : { videoSrc: null, matchedCharacter: false };
+
+      if (!resolvedVideo.videoSrc && victims.length === 0 && action.kind === 'none') {
+        return false;
+      }
+
+      suppressedZoneIdsRef.current.add(ez.id);
+      if (ez.eventOncePerVisit !== false) {
+        triggeredBarkZoneIdsRef.current.add(ez.id);
+      }
+      targetWorldPosRef.current = null;
+      moveQueueRef.current = [];
+      setAnimState('IDLE');
+      updateMovementAnimationRef.current(false);
+
+      const getLivingPartyCharIds = (): string[] => {
+        const p = partyRef.current;
+        if (!p) return partyCharacterIdsRef.current ?? [];
+        return p.roster
+          .filter(e => !defeatedHeroIdsRef.current.has(rosterEntryKey(e)))
+          .map(e => e.characterId)
+          .filter((id): id is string => !!id);
+      };
+
+      const applyTrapAndFollowUp = () => {
+        // 1. Apply trap consequence if configured and living victim(s) were hit
+        if (hasTrap && party && ez.trapConfig && victims.length > 0) {
+          const post = computePostTrapParty(party.roster, defeatedHeroIdsRef.current, victims);
+          defeatedHeroIdsRef.current = post.nextDefeatedIds;
+
+          const permanentOutcome =
+            ez.trapConfig.outcome === 'companion_unavailable' ||
+            ez.trapConfig.outcome === 'companion_leave';
+          if (ez.trapConfig.preventSparkRevive || permanentOutcome) {
+            for (const v of victims) {
+              trapUnrevivableIdsRef.current.add(rosterEntryKey(v));
+            }
+          }
+
+          // Hide defeated follower 3D figures immediately
+          for (const f of party.followers) {
+            if (!f.pendingModel) {
+              const key = rosterEntryKey(f.entry);
+              f.root.visible = !defeatedHeroIdsRef.current.has(key);
+            }
+          }
+
+          setSparkRunHud(prev =>
+            prev ? { ...prev, defeatedCount: defeatedHeroIdsRef.current.size } : prev
+          );
+
+          if (permanentOutcome) {
+            const compAction = ez.trapConfig.outcome === 'companion_unavailable' ? 'unavailable' : 'leave';
+            const reason = ez.trapConfig.reason?.trim() || `Falle im Dungeon (${ez.label?.trim() || 'Ereignis'})`;
+            for (const v of victims) {
+              if (v.characterId) {
+                onCompanionStateChangeRef.current?.(v.characterId, compAction, reason);
+              }
+            }
+          }
+
+          const victimNames = victims.map(v => v.name).join(', ');
+          const reasonSuffix = ez.trapConfig.reason?.trim() ? ` — ${ez.trapConfig.reason.trim()}` : '';
+
+          if (post.partyWiped) {
+            showPortalHint(
+              `${victimNames} wurde von der Falle überwältigt — keine aktiven Gefährten mehr übrig. Rückzug …`
+            );
+            setTimeout(() => {
+              if (!disposed) onExitRef.current();
+            }, 2200);
+            return;
+          }
+
+          if (post.leaderFell && post.nextLeaderEntry) {
+            const promoted = party.promoteLeader(rosterEntryKey(post.nextLeaderEntry));
+            if (promoted) {
+              void swapLeaderModelRef.current(promoted.characterId);
+              showPortalHint(
+                `${victimNames} ist ausgefallen${reasonSuffix}. ${promoted.name} übernimmt die Führung (INI ${promoted.stats.ini})!`
+              );
+            }
+          } else {
+            showPortalHint(
+              `${victimNames} wurde von der Falle getroffen und fällt aus${reasonSuffix}.`
+            );
+          }
+        }
+
+        // 2. Follow-up story scene, in-world AI conversation, or fixed bark
+        if (action.kind === 'story_scene') {
+          if (action.inWorld) {
+            const sc = scenesRef.current.find(s => s.id === action.sceneId);
+            if (sc) {
+              setActiveDialogue({
+                kind: 'zone_ai_chat',
+                sessionId: `inworld_scene_${sc.id}`,
+                existingScene: sc,
+                activePartyCharacterIds: getLivingPartyCharIds(),
+                speakerName: sc.name || ez.label?.trim() || 'Szene',
+                autoStart: true,
+              });
+              return;
+            }
+          }
+          launchStorySceneRef.current(action.sceneId);
+          return;
+        }
+
+        if (action.kind === 'zone_ai_chat') {
+          const livingIds = getLivingPartyCharIds();
+          const secName = sectionsRef.current.find(s => s.id === activeSectionRef.current)?.name || '';
+          const zCtx = buildZoneChatContext({
+            zone: ez,
+            allCharacters: charactersRef.current,
+            activePartyCharacterIds: livingIds,
+            dungeonName: dungeonProjectRef.current?.name || 'Dungeon',
+            sectionName: secName,
+          });
+          setActiveDialogue({
+            kind: 'zone_ai_chat',
+            sessionId: `zone_${ez.id}`,
+            zone: ez,
+            activePartyCharacterIds: livingIds,
+            speakerName: zCtx.headerTitle,
+            speakerRole: ez.aiNpcRole?.trim() || undefined,
+            portraitSrc: ez.barkPortraitSrc ?? null,
+            autoStart: true,
+          });
+          return;
+        }
+
+        if (action.kind === 'bark') {
+          setActiveDialogue({
+            kind: 'bark',
+            speakerName: action.speakerName,
+            speakerColor: action.speakerColor,
+            portraitSrc: action.portraitSrc,
+            lines: action.lines,
+          });
+        }
+      };
+
+      if (resolvedVideo.videoSrc) {
+        setActiveEventVideo({ src: resolvedVideo.videoSrc, onAfter: applyTrapAndFollowUp });
+        return true;
+      }
+
+      applyTrapAndFollowUp();
+      return true;
+    };
+    triggerEventZoneRef.current = triggerEventZone;
+
     // Evaluate invisible walk-in portals & event trigger zones at the current tile
     const checkWalkInZoneTriggers = (): boolean => {
       if (battleRef.current?.active || activeDialogueRef.current) return false;
@@ -7234,72 +7528,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
       if (playModeRef.current && eventZones.length > 0) {
         for (const ez of eventZones) {
-          const action = resolveZoneEvent(
-            ez,
-            scenesRef.current,
-            charactersRef.current,
-            rpgStateRef.current,
-            triggeredBarkZoneIdsRef.current
-          );
-          const canPlayZoneVideo =
-            !!ez.videoSrc &&
-            isVideoAssetPlayable(ez.videoSrc, assetsRef.current) &&
-            !(ez.eventOncePerVisit !== false && triggeredBarkZoneIdsRef.current.has(ez.id));
-
-          const triggerFollowUp = () => {
-            if (action.kind === 'story_scene') {
-              launchStorySceneRef.current(action.sceneId);
-            } else if (action.kind === 'bark') {
-              setActiveDialogue({
-                kind: 'bark',
-                speakerName: action.speakerName,
-                speakerColor: action.speakerColor,
-                portraitSrc: action.portraitSrc,
-                lines: action.lines,
-              });
-            }
-          };
-
-          if (canPlayZoneVideo) {
-            suppressedZoneIdsRef.current.add(ez.id);
-            if (ez.eventOncePerVisit !== false) {
-              triggeredBarkZoneIdsRef.current.add(ez.id);
-            }
-            targetWorldPosRef.current = null;
-            moveQueueRef.current = [];
-            setAnimState('IDLE');
-            updateMovementAnimationRef.current(false);
-            setActiveEventVideo({ src: ez.videoSrc!, onAfter: triggerFollowUp });
-            return true;
-          }
-
-          if (action.kind === 'story_scene') {
-            suppressedZoneIdsRef.current.add(ez.id);
-            targetWorldPosRef.current = null;
-            moveQueueRef.current = [];
-            setAnimState('IDLE');
-            updateMovementAnimationRef.current(false);
-            launchStorySceneRef.current(action.sceneId);
-            return true;
-          }
-          if (action.kind === 'bark') {
-            suppressedZoneIdsRef.current.add(ez.id);
-            if (ez.eventOncePerVisit !== false) {
-              triggeredBarkZoneIdsRef.current.add(ez.id);
-            }
-            targetWorldPosRef.current = null;
-            moveQueueRef.current = [];
-            setAnimState('IDLE');
-            updateMovementAnimationRef.current(false);
-            setActiveDialogue({
-              kind: 'bark',
-              speakerName: action.speakerName,
-              speakerColor: action.speakerColor,
-              portraitSrc: action.portraitSrc,
-              lines: action.lines,
-            });
-            return true;
-          }
+          if (triggerEventZone(ez)) return true;
         }
       }
       return false;
@@ -7712,13 +7941,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         persistPartyState: (post) => {
           sparkKraftRef.current = post.sparkKraft;
           sparkDrainKraftRef.current = post.sparkDrainKraft;
-          defeatedHeroIdsRef.current = new Set(post.defeatedHeroIds);
+          const mergedDefeated = new Set(post.defeatedHeroIds);
+          for (const id of trapUnrevivableIdsRef.current) mergedDefeated.add(id);
+          defeatedHeroIdsRef.current = mergedDefeated;
           if (sparkMaxKraft > 0 && post.sparkKraft !== undefined) {
             setSparkRunHud({
               kraft: post.sparkKraft,
               drainKraft: post.sparkDrainKraft ?? sparkMaxKraft,
               maxKraft: sparkMaxKraft,
-              defeatedCount: post.defeatedHeroIds.length,
+              defeatedCount: mergedDefeated.size,
             });
           }
           // Hide unrevived follower models during exploration; restore revived followers
@@ -9001,7 +9232,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             <span className="text-sm font-semibold text-white tracking-wide">
               {interactTargetLabel.kind === 'enemy' ? 'Kämpfen'
                 : interactTargetLabel.kind === 'portal_zone' || interactTargetLabel.kind === 'building' ? 'Betreten'
-                : interactTargetLabel.kind === 'prop' ? 'Untersuchen'
+                : interactTargetLabel.kind === 'prop' || interactTargetLabel.kind === 'event_zone' ? 'Untersuchen'
                 : 'Sprechen'} — {interactTargetLabel.name}
             </span>
             {interactTargetLabel.hasStoryEvent && (
@@ -9019,7 +9250,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         </div>
       )}
 
-      {/* PLAY MODE: In-World RPG Dialogue Overlay (Bark 1..N & Free AI Chat directly in the 3D view) */}
+      {/* PLAY MODE: In-World RPG Dialogue Overlay (Bark 1..N, NPC AI Chat, Zone AI Chat & In-World Story Scenes) */}
       {playMode && activeDialogue && !battleUi.active && (
         <VillageDialogueOverlay
           session={activeDialogue}
@@ -9032,12 +9263,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           initialHistory={
             activeDialogue.kind === 'ai_chat'
               ? (villageChatHistoryRef.current[activeDialogue.npc.id] || [])
-              : undefined
+              : activeDialogue.kind === 'zone_ai_chat'
+                ? (villageChatHistoryRef.current[activeDialogue.sessionId] || [])
+                : undefined
           }
-          onHistoryChange={(npcId, hist) => {
-            villageChatHistoryRef.current[npcId] = hist;
+          onHistoryChange={(sessionKey, hist) => {
+            villageChatHistoryRef.current[sessionKey] = hist;
           }}
           onCharacterUpdate={onCharacterUpdate}
+          onSceneComplete={(sceneId, hist) => {
+            onInWorldSceneCompleteRef.current?.(sceneId, hist);
+            refreshStoryMarkersRef.current();
+          }}
           onClose={() => setActiveDialogue(null)}
         />
       )}
@@ -9956,85 +10193,376 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                       </button>
                     )}
                   </>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2 flex-1">
-                    <select
-                      value={selectedZone.sceneId ?? ''}
-                      onChange={(e) => updateSelectedZone(selectedZone.id, { sceneId: e.target.value || undefined })}
-                      className="px-2 py-1 rounded-lg bg-gray-800 border border-amber-700/60 text-amber-100 text-xs font-semibold max-w-[200px]"
-                      title="Echte Story-Szene (VN), die beim Betreten startet, sobald sie spielbar ist"
-                    >
-                      <option value="">— Keine Story-Szene —</option>
-                      {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                    </select>
+                ) : (() => {
+                  const trap: DungeonZoneTrapConfig = selectedZone.trapConfig ?? {
+                    outcome: 'none',
+                    targetMode: 'leader',
+                  };
+                  const trapVideos = trap.trapVideos ?? [];
+                  const updateTrap = (patch: Partial<DungeonZoneTrapConfig>) => {
+                    const nextTrap: DungeonZoneTrapConfig = { ...trap, ...patch };
+                    updateSelectedZone(selectedZone.id, { trapConfig: nextTrap });
+                  };
+                  const dialogueMode: DungeonZoneDialogueMode =
+                    selectedZone.eventDialogueMode ??
+                    ((selectedZone.barkLines && selectedZone.barkLines.length > 0) ? 'bark' : 'none');
+                  const aiPartMode: DungeonZoneAiParticipants = selectedZone.aiParticipantMode ?? 'party';
+                  const aiCharIds = selectedZone.aiCharacterIds ?? [];
 
-                    {/* Optional Event-Video from Video Assets */}
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setZoneVideoPickerZoneId(selectedZone.id)}
-                        className={`px-2 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1 max-w-[190px] transition-colors ${
-                          selectedZone.videoSrc
-                            ? 'bg-rose-950/75 border-rose-600/70 text-rose-100 hover:bg-rose-900'
-                            : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
-                        }`}
-                        title={
-                          selectedZone.videoSrc
-                            ? `Event-Video: ${resolveVideoAssetName(selectedZone.videoSrc, assets)} (${getVideoAssetRating(selectedZone.videoSrc, assets)})`
-                            : 'Optionales Video aus den Assets bei diesem Dungeon-Event abspielen'
-                        }
-                      >
-                        <Film size={12} className="shrink-0" />
-                        <span className="truncate">
-                          {selectedZone.videoSrc ? resolveVideoAssetName(selectedZone.videoSrc, assets) : 'Event-Video'}
-                        </span>
-                      </button>
-                      {selectedZone.videoSrc && (
-                        <button
-                          type="button"
-                          onClick={() => updateSelectedZone(selectedZone.id, { videoSrc: null })}
-                          className="p-1 rounded bg-red-950/60 hover:bg-red-800 text-red-300 hover:text-white border border-red-800/50"
-                          title="Event-Video entfernen"
+                  return (
+                    <div className="w-full space-y-2">
+                      {/* Event trigger mode & once-per-visit */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={selectedZone.triggerMode}
+                          onChange={(e) =>
+                            updateSelectedZone(selectedZone.id, {
+                              triggerMode: e.target.value as DungeonZoneTriggerMode,
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-gray-800 border border-amber-700/60 text-amber-100 text-xs font-semibold"
+                          title="Automatisch beim Drüberlaufen (z. B. Bodenfalle) oder Interaktion per E / Klick (z. B. Hebel, Truhe/Mimic)"
                         >
-                          <X size={11} />
-                        </button>
-                      )}
+                          <option value="walk_in">Auslöser: Automatisch (Drüberlaufen)</option>
+                          <option value="interact">Auslöser: Interagieren (E / Klick · Hebel, Truhe)</option>
+                          <option value="both">Auslöser: Beides (Drüberlaufen &amp; E)</option>
+                        </select>
+
+                        <label className="flex items-center gap-1 text-[11px] text-gray-300 cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={selectedZone.eventOncePerVisit !== false}
+                            onChange={(e) => updateSelectedZone(selectedZone.id, { eventOncePerVisit: e.target.checked })}
+                            className="accent-amber-500"
+                          />
+                          <span>1× pro Besuch</span>
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {/* Card 1: Video & Trap / Party Consequences */}
+                        <div className="bg-gray-950/75 border border-gray-800 rounded-xl p-2.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-rose-300 flex items-center gap-1">
+                              <Skull size={11} />
+                              <span>Video &amp; Falle / Konsequenz</span>
+                            </span>
+                            <select
+                              value={trap.outcome}
+                              onChange={(e) => updateTrap({ outcome: e.target.value as DungeonTrapOutcome })}
+                              className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-rose-200 text-[11px] font-semibold"
+                              title="Was passiert mit getroffenen Charakteren nach dem Auslösen?"
+                            >
+                              <option value="none">Keine Falle</option>
+                              <option value="defeat_run">Im Dungeon ausgefallen</option>
+                              <option value="companion_unavailable">Dauerhaft ausgefallen / Tot</option>
+                              <option value="companion_leave">Verlässt Gruppe dauerhaft</option>
+                            </select>
+                          </div>
+
+                          {/* Fixed video + optional multi-select character victim video pool */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setZoneVideoPickerZoneId(selectedZone.id)}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 max-w-[175px] transition-colors ${
+                                  selectedZone.videoSrc
+                                    ? 'bg-rose-950/75 border-rose-600/70 text-rose-100 hover:bg-rose-900'
+                                    : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
+                                }`}
+                                title={
+                                  selectedZone.videoSrc
+                                    ? `Event-Video: ${resolveVideoAssetName(selectedZone.videoSrc, assets)} (${getVideoAssetRating(selectedZone.videoSrc, assets)})`
+                                    : 'Festes Video (oder Fallback-Video) für dieses Event wählen'
+                                }
+                              >
+                                <Film size={11} className="shrink-0" />
+                                <span className="truncate">
+                                  {selectedZone.videoSrc ? resolveVideoAssetName(selectedZone.videoSrc, assets) : 'Festes Video'}
+                                </span>
+                              </button>
+                              {selectedZone.videoSrc && (
+                                <button
+                                  type="button"
+                                  onClick={() => updateSelectedZone(selectedZone.id, { videoSrc: null })}
+                                  className="p-1 rounded bg-red-950/60 hover:bg-red-800 text-red-300 hover:text-white border border-red-800/50"
+                                  title="Festes Video entfernen"
+                                >
+                                  <X size={10} />
+                                </button>
+                              )}
+                            </div>
+
+                            {trap.outcome !== 'none' && (
+                              <button
+                                type="button"
+                                onClick={() => setZoneTrapVideosPickerZoneId(selectedZone.id)}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                                  trapVideos.length > 0
+                                    ? 'bg-fuchsia-950/75 border-fuchsia-600/70 text-fuchsia-100 hover:bg-fuchsia-900'
+                                    : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
+                                }`}
+                                title="Mehrfachauswahl an Fallen-Videos — wird automatisch mit den Opfer-Videos des getroffenen Charakters gematcht"
+                              >
+                                <Film size={11} className="shrink-0" />
+                                <span>
+                                  Opfer-Videos{trapVideos.length > 0 ? ` (${trapVideos.length})` : ''}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+
+                          {trap.outcome !== 'none' && (
+                            <div className="space-y-1.5 pt-1 border-t border-gray-800/80">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[10px] text-gray-400">Ziel:</span>
+                                <select
+                                  value={trap.targetMode}
+                                  onChange={(e) => updateTrap({ targetMode: e.target.value as DungeonTrapTargetMode })}
+                                  className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] font-semibold"
+                                >
+                                  <option value="leader">Vorhut (Anführer)</option>
+                                  <option value="random">Zufälliges Mitglied</option>
+                                  <option value="specific">Bestimmter Charakter</option>
+                                  <option value="all">Ganze Gruppe</option>
+                                </select>
+
+                                {trap.targetMode === 'specific' && (
+                                  <select
+                                    value={trap.targetCharacterId ?? ''}
+                                    onChange={(e) => updateTrap({ targetCharacterId: e.target.value || undefined })}
+                                    className="px-2 py-0.5 rounded-lg bg-gray-900 border border-rose-700/60 text-rose-100 text-[11px] max-w-[140px]"
+                                  >
+                                    <option value="">— Charakter —</option>
+                                    {characters.map(c => (
+                                      <option key={c.id} value={c.id}>{c.name}</option>
+                                    ))}
+                                  </select>
+                                )}
+
+                                {trap.outcome === 'defeat_run' && (
+                                  <label className="flex items-center gap-1 text-[10px] text-gray-300 cursor-pointer ml-auto">
+                                    <input
+                                      type="checkbox"
+                                      checked={!!trap.preventSparkRevive}
+                                      onChange={(e) => updateTrap({ preventSparkRevive: e.target.checked })}
+                                      className="accent-rose-500"
+                                    />
+                                    <span>Kein Spark-Revive</span>
+                                  </label>
+                                )}
+                              </div>
+
+                              <input
+                                type="text"
+                                value={trap.reason ?? ''}
+                                onChange={(e) => updateTrap({ reason: e.target.value || undefined })}
+                                placeholder="Grund / Meldung (z. B. Von Giftfalle überwältigt)..."
+                                className="w-full px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 focus:border-rose-500 text-white text-[11px] outline-none"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Card 2: Story Scene (VN or In-World) & Direct In-World Dialogue / AI Chat */}
+                        <div className="bg-gray-950/75 border border-gray-800 rounded-xl p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1">
+                              <MessageSquare size={11} />
+                              <span>Gespräch / Szene</span>
+                            </span>
+                            <select
+                              value={dialogueMode}
+                              onChange={(e) =>
+                                updateSelectedZone(selectedZone.id, {
+                                  eventDialogueMode: e.target.value as DungeonZoneDialogueMode,
+                                })
+                              }
+                              className="ml-auto px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-cyan-200 text-[11px] font-semibold"
+                            >
+                              <option value="none">In-World: Aus</option>
+                              <option value="bark">In-World: Fester Text (Bark)</option>
+                              <option value="ai_chat">In-World: KI-Gespräch (3D-View)</option>
+                            </select>
+                          </div>
+
+                          {/* Optional Story Scene + Play In-World toggle */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <select
+                              value={selectedZone.sceneId ?? ''}
+                              onChange={(e) => updateSelectedZone(selectedZone.id, { sceneId: e.target.value || undefined })}
+                              className="flex-1 min-w-[140px] px-2 py-1 rounded-lg bg-gray-900 border border-amber-700/60 text-amber-100 text-[11px] font-semibold"
+                              title="Optionale Story-Szene, die ausgelöst wird, sobald sie spielbar ist"
+                            >
+                              <option value="">— Keine Story-Szene —</option>
+                              {scenes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                            </select>
+                            {selectedZone.sceneId && (
+                              <label
+                                className="flex items-center gap-1 text-[10px] text-amber-200 cursor-pointer shrink-0 bg-amber-950/50 border border-amber-700/50 rounded-lg px-2 py-1"
+                                title="Spielt die Szene direkt im Overlay über der 3D-Dungeon-Ansicht ab (kein VN-Hintergrundwechsel)"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={!!selectedZone.sceneInWorld}
+                                  onChange={(e) => updateSelectedZone(selectedZone.id, { sceneInWorld: e.target.checked })}
+                                  className="accent-amber-500"
+                                />
+                                <span>In 3D-View</span>
+                              </label>
+                            )}
+                          </div>
+
+                          {/* Bark controls */}
+                          {dialogueMode === 'bark' && (
+                            <div className="space-y-1.5 pt-1 border-t border-gray-800/80">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <select
+                                  value={selectedZone.barkCharacterId ?? ''}
+                                  onChange={(e) => updateSelectedZone(selectedZone.id, { barkCharacterId: e.target.value || undefined })}
+                                  className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[140px]"
+                                  title="Optionaler Projekt-Charakter als Sprecher"
+                                >
+                                  <option value="">— Freier Sprecher —</option>
+                                  {characters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                                </select>
+                                {!selectedZone.barkCharacterId && (
+                                  <>
+                                    <input
+                                      type="text"
+                                      value={selectedZone.barkSpeakerName ?? ''}
+                                      onChange={(e) => updateSelectedZone(selectedZone.id, { barkSpeakerName: e.target.value || undefined })}
+                                      placeholder="Sprecher-Name..."
+                                      className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-white text-[11px] w-28 outline-none"
+                                    />
+                                    <select
+                                      value={selectedZone.barkPortraitSrc ?? ''}
+                                      onChange={(e) => updateSelectedZone(selectedZone.id, { barkPortraitSrc: e.target.value || null })}
+                                      className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[130px]"
+                                      title="Optionales Portrait aus den Assets"
+                                    >
+                                      <option value="">— Kein Portrait —</option>
+                                      {portraitAssets.map(a => (
+                                        <option key={a.id} value={a.fileUrl || ''}>{a.name}</option>
+                                      ))}
+                                    </select>
+                                  </>
+                                )}
+                              </div>
+                              <input
+                                type="text"
+                                value={(selectedZone.barkLines || []).join(' | ')}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  updateSelectedZone(selectedZone.id, {
+                                    barkLines: raw.trim() ? raw.split('|').map(s => s.trim()) : undefined,
+                                  });
+                                }}
+                                placeholder="Textzeilen (| trennt Schritte)..."
+                                className="w-full px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 focus:border-cyan-500 text-white text-[11px] outline-none"
+                              />
+                            </div>
+                          )}
+
+                          {/* In-World AI Chat controls */}
+                          {dialogueMode === 'ai_chat' && (
+                            <div className="space-y-1.5 pt-1 border-t border-gray-800/80">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[10px] text-gray-400">Sprecher:</span>
+                                <select
+                                  value={aiPartMode}
+                                  onChange={(e) =>
+                                    updateSelectedZone(selectedZone.id, {
+                                      aiParticipantMode: e.target.value as DungeonZoneAiParticipants,
+                                    })
+                                  }
+                                  className="px-2 py-0.5 rounded-lg bg-gray-900 border border-cyan-700/60 text-cyan-100 text-[11px] font-semibold"
+                                >
+                                  <option value="party">Aktive Dungeon-Gruppe</option>
+                                  <option value="selected">Ausgewählte Charaktere</option>
+                                  <option value="custom_npc">Freier NPC (mit Portrait)</option>
+                                </select>
+                              </div>
+
+                              {aiPartMode === 'selected' && (
+                                <div className="flex flex-wrap gap-1">
+                                  {characters.filter(c => !c.isPlayer).map(c => {
+                                    const picked = aiCharIds.includes(c.id);
+                                    return (
+                                      <button
+                                        key={c.id}
+                                        type="button"
+                                        onClick={() => {
+                                          const nextIds = picked
+                                            ? aiCharIds.filter(id => id !== c.id)
+                                            : [...aiCharIds, c.id];
+                                          updateSelectedZone(selectedZone.id, { aiCharacterIds: nextIds });
+                                        }}
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${
+                                          picked
+                                            ? 'bg-cyan-700/80 border-cyan-400 text-white'
+                                            : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-white'
+                                        }`}
+                                      >
+                                        {c.name}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              {aiPartMode === 'custom_npc' && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={selectedZone.barkSpeakerName ?? ''}
+                                    onChange={(e) => updateSelectedZone(selectedZone.id, { barkSpeakerName: e.target.value || undefined })}
+                                    placeholder="NPC-Name..."
+                                    className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-white text-[11px] w-28 outline-none"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={selectedZone.aiNpcRole ?? ''}
+                                    onChange={(e) => updateSelectedZone(selectedZone.id, { aiNpcRole: e.target.value || undefined })}
+                                    placeholder="Rolle (z. B. Geist)"
+                                    className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-white text-[11px] w-28 outline-none"
+                                  />
+                                  <select
+                                    value={selectedZone.barkPortraitSrc ?? ''}
+                                    onChange={(e) => updateSelectedZone(selectedZone.id, { barkPortraitSrc: e.target.value || null })}
+                                    className="px-2 py-0.5 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[140px]"
+                                    title="Portrait für diesen Event-NPC"
+                                  >
+                                    <option value="">— Kein Portrait —</option>
+                                    {portraitAssets.map(a => (
+                                      <option key={a.id} value={a.fileUrl || ''}>{a.name}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+
+                              <input
+                                type="text"
+                                value={selectedZone.aiSituation ?? ''}
+                                onChange={(e) => updateSelectedZone(selectedZone.id, { aiSituation: e.target.value || undefined })}
+                                placeholder="Situation (z. B. Vor euch leuchtet ein alter Schrein...)"
+                                className="w-full px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 focus:border-cyan-500 text-white text-[11px] outline-none"
+                              />
+                              <input
+                                type="text"
+                                value={selectedZone.aiInstructions ?? ''}
+                                onChange={(e) => updateSelectedZone(selectedZone.id, { aiInstructions: e.target.value || undefined })}
+                                placeholder="KI-Anweisung / Tonfall (optional)..."
+                                className="w-full px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 focus:border-cyan-500 text-white text-[11px] outline-none"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
                     </div>
-
-                    <select
-                      value={selectedZone.barkCharacterId ?? ''}
-                      onChange={(e) => updateSelectedZone(selectedZone.id, { barkCharacterId: e.target.value || undefined })}
-                      className="px-2 py-1 rounded-lg bg-gray-800 border border-gray-700 text-gray-200 text-xs max-w-[150px]"
-                      title="Optionaler Sprecher-Charakter für In-World-Bark"
-                    >
-                      <option value="">— Bark-Sprecher —</option>
-                      {characters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                    </select>
-
-                    <input
-                      type="text"
-                      value={(selectedZone.barkLines || []).join(' | ')}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        updateSelectedZone(selectedZone.id, {
-                          barkLines: raw.trim() ? raw.split('|').map(s => s.trim()) : undefined,
-                        });
-                      }}
-                      placeholder="In-World-Bark beim Betreten (| trennt Schritte)..."
-                      className="flex-1 min-w-[180px] px-2.5 py-1 rounded-lg bg-gray-950 border border-gray-700 focus:border-amber-500 text-white text-xs outline-none"
-                    />
-
-                    <label className="flex items-center gap-1 text-[11px] text-gray-300 cursor-pointer shrink-0">
-                      <input
-                        type="checkbox"
-                        checked={selectedZone.eventOncePerVisit !== false}
-                        onChange={(e) => updateSelectedZone(selectedZone.id, { eventOncePerVisit: e.target.checked })}
-                        className="accent-amber-500"
-                      />
-                      <span>1× pro Besuch</span>
-                    </label>
-                  </div>
-                )}
+                  );
+                })()}
 
                 <div className="flex items-center gap-1.5 ml-auto">
                   <button
@@ -10268,6 +10796,42 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           onClose={() => setZoneVideoPickerZoneId(null)}
         />
       )}
+
+      {/* Event Zone Multi-Select Trap Victim Video Pool Modal */}
+      {zoneTrapVideosPickerZoneId && (() => {
+        const targetZone = placedZones.find(z => z.id === zoneTrapVideosPickerZoneId);
+        if (!targetZone) return null;
+        const currentTrap: DungeonZoneTrapConfig = targetZone.trapConfig ?? {
+          outcome: 'defeat_run',
+          targetMode: 'leader',
+        };
+        const currentRefs = currentTrap.trapVideos ?? [];
+        const toggleRef = (ref: string) => {
+          const exists = currentRefs.includes(ref);
+          const nextRefs = exists
+            ? currentRefs.filter(r => r !== ref)
+            : [...currentRefs, ref];
+          updateSelectedZone(targetZone.id, {
+            trapConfig: { ...currentTrap, trapVideos: nextRefs },
+          });
+        };
+        return (
+          <AssetSelectorModal
+            assets={assets}
+            categoryFilter="video"
+            multiSelect
+            selectedRefs={currentRefs}
+            title="Fallen-Opfer-Videos wählen (Mehrfachauswahl · Charakter-Matching)"
+            onSelect={(asset) => {
+              if (asset.fileUrl) toggleRef(asset.fileUrl);
+            }}
+            onToggleSelect={(asset) => {
+              if (asset.fileUrl) toggleRef(asset.fileUrl);
+            }}
+            onClose={() => setZoneTrapVideosPickerZoneId(null)}
+          />
+        );
+      })()}
 
       {/* Fullscreen Dungeon Event Video Overlay */}
       {activeEventVideo && (

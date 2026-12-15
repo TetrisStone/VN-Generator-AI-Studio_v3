@@ -245,6 +245,35 @@ export class Party {
   }
 
   /**
+   * Promotes a surviving follower (identified by `characterId ?? id`) to `roster[0]`
+   * when the current leader is taken out by a dungeon trap.
+   * Removes the promoted follower's duplicate 3D figure from the follower chain because
+   * the main player root in DungeonTestView takes over rendering the new leader.
+   */
+  promoteLeader(nextLeaderKey: string): RosterEntry | null {
+    const nextIdx = this.roster.findIndex(
+      (e, idx) => idx > 0 && (e.characterId ?? e.id) === nextLeaderKey
+    );
+    if (nextIdx === -1) return null;
+
+    const prevLeader = this.roster[0];
+    const nextLeader = this.roster[nextIdx];
+    this.roster[0] = nextLeader;
+    this.roster[nextIdx] = prevLeader;
+
+    const folIdx = this.followers.findIndex(
+      f => (f.entry.characterId ?? f.entry.id) === nextLeaderKey
+    );
+    if (folIdx !== -1) {
+      const [promotedFol] = this.followers.splice(folIdx, 1);
+      promotedFol.animator.dispose();
+      this.group.remove(promotedFol.root);
+    }
+
+    return nextLeader;
+  }
+
+  /**
    * Builds a contiguous, wall-safe chain of `count` tiles behind the leader.
    * Prefers existing trail tiles, then extends as a single connected chain away
    * from `lastMoveDir` (falling back to BFS only in tight dead-ends).

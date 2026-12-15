@@ -171,7 +171,11 @@ export function getVideoAssetUsages(
   }
   for (const d of dungeons) {
     for (const z of d.placedZones ?? []) {
-      if (z.kind === 'event' && z.videoSrc && refs.has(z.videoSrc)) {
+      const hasZoneVideo =
+        z.kind === 'event' &&
+        ((z.videoSrc && refs.has(z.videoSrc)) ||
+          (z.trapConfig?.trapVideos ?? []).some(r => refs.has(r)));
+      if (hasZoneVideo) {
         usages.push(`Dungeon-Event: ${d.name || 'Dungeon'}`);
         break;
       }
@@ -268,7 +272,12 @@ export function getEffectiveAssignment(
       };
     }
     const matchedDungeon = dungeons.find(d =>
-      (d.placedZones ?? []).some(z => z.kind === 'event' && z.videoSrc && (z.videoSrc === fileUrl || z.videoSrc === id))
+      (d.placedZones ?? []).some(
+        z =>
+          z.kind === 'event' &&
+          ((z.videoSrc && (z.videoSrc === fileUrl || z.videoSrc === id)) ||
+            (z.trapConfig?.trapVideos ?? []).some(r => r === fileUrl || r === id))
+      )
     );
     if (matchedDungeon) {
       return {

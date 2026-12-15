@@ -5,17 +5,20 @@ import {
   CharacterEmotion,
   ChatMessage,
   DungeonNpcPlacement,
+  DungeonZone,
   RelationshipKeyMoment,
+  Scene,
   StoryLogEntry,
   WorldInfo,
 } from '../types';
 import { generateGameTurn, GameTurnMode } from '../services/geminiService';
-import { buildVillageChatContext } from '../utils/dungeonEvents';
+import { buildVillageChatContext, buildZoneChatContext } from '../utils/dungeonEvents';
 import { parseDialogueSegments } from '../utils/vnStage';
 import { useDialogueTypewriter } from '../utils/useDialogueTypewriter';
 import { AsyncImage } from './ui/AsyncImage';
 import { RigbyCharacterCanvas } from './ui/RigbyCharacterCanvas';
 import {
+  Check,
   ChevronRight,
   Heart,
   History,
@@ -45,6 +48,18 @@ export type VillageDialogueSession =
       speakerRole?: string;
       speakerColor?: string;
       portraitSrc?: string | null;
+    }
+  | {
+      kind: 'zone_ai_chat';
+      sessionId: string;
+      zone?: DungeonZone;
+      existingScene?: Scene;
+      activePartyCharacterIds?: string[];
+      speakerName: string;
+      speakerRole?: string;
+      speakerColor?: string;
+      portraitSrc?: string | null;
+      autoStart?: boolean;
     };
 
 export interface VillageDialogueOverlayProps {
@@ -55,10 +70,12 @@ export interface VillageDialogueOverlayProps {
   storyLog?: StoryLogEntry[];
   dungeonName: string;
   sectionName: string;
-  /** Per-NPC chat history persisted for the duration of the village visit */
+  /** Per-NPC or per-zone chat history persisted for the duration of the dungeon visit */
   initialHistory?: ChatMessage[];
-  onHistoryChange?: (npcId: string, history: ChatMessage[]) => void;
+  onHistoryChange?: (sessionKey: string, history: ChatMessage[]) => void;
   onCharacterUpdate?: (updatedChar: Character) => void;
+  /** Fired when an in-world Story Scene (`sceneInWorld`) finishes its goal */
+  onSceneComplete?: (sceneId: string, history: ChatMessage[]) => void;
   onClose: () => void;
 }
 
@@ -94,13 +111,24 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
   initialHistory = [],
   onHistoryChange,
   onCharacterUpdate,
+  onSceneComplete,
   onClose,
 }) => {
+  const isAiChat = session.kind === 'ai_chat' || session.kind === 'zone_ai_chat';
+  const sessionKey =
+    session.kind === 'ai_chat'
+      ? session.npc.id
+      : session.kind === 'zone_ai_chat'
+        ? session.sessionId
+        : 'bark';
+
   // Bark mode state
   const [barkIndex, setBarkIndex] = useState(0);
 
-  // AI chat mode state
+  // AI chat mode state (supports single-NPC and multi-speaker zone/in-world scenes)
   const [history, setHistory] = useState<ChatMessage[]>(initialHistory);
+  const [pendingReplies, setPendingReplies] = useState<ChatMessage[]>([]);
+  const [goalReached, setGoalReached] = useState(false);
   const [userInput, setUserInput] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -116,6 +144,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
 
   const inputRef = useRef<HTMLInputElement>(null);
   const historyScrollRef = useRef<HTMLDivElement>(null);
+  const autoStartedKeyRef = useRef<string | null>(null);
 
   // Typewriter reveal state (drives Rigby2D Track-1 `talk` during new lines)
   const [typingTarget, setTypingTarget] = useState<{ key: string; text: string } | null>(null);
@@ -132,6 +161,8 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
   useEffect(() => {
     setBarkIndex(0);
     setHistory(initialHistory);
+    setPendingReplies([]);
+    setGoalReached(false);
     setUserInput('');
     setIsProcessing(false);
     setShowHistory(false);
@@ -146,10 +177,10 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
   }, [session]);
 
   useEffect(() => {
-    if (session.kind === 'ai_chat' && !isProcessing) {
+    if (isAiChat && !isProcessing && pendingReplies.length === 0) {
       inputRef.current?.focus();
     }
-  }, [session, isProcessing]);
+  }, [session, isAiChat, isProcessing, pendingReplies.length]);
 
   useEffect(() => {
     if (showHistory && historyScrollRef.current) {
@@ -164,6 +195,24 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
       setNotifications(prev => prev.filter(n => n.id !== id));
     }, 4500);
   };
+
+  const advancePendingReply = () => {
+    if (pendingReplies.length === 0) return false;
+    const [nextMsg, ...rest] = pendingReplies;
+    const updated = [...history, nextMsg];
+    setHistory(updated);
+    setPendingReplies(rest);
+    onHistoryChange?.(sessionKey, updated);
+    if (nextMsg.text) {
+      setTypingTarget({
+        key: `village_${nextMsg.timestamp}_${updated.length}`,
+        text: nextMsg.text,
+      });
+    }
+    return true;
+  };
+  const advancePendingRef = useRef(advancePendingReply);
+  advancePendingRef.current = advancePendingReply;
 
   // Keyboard handling inside the overlay
   useEffect(() => {
@@ -193,38 +242,78 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
             return nextIdx;
           });
         }
+      } else if (pendingReplies.length > 0) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && (e.key === ' ' || e.key === 'Enter')) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (isTypingRef.current) finishNowRef.current();
+          else advancePendingRef.current();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [session, onClose]);
+  }, [session, onClose, pendingReplies.length]);
 
-  // Live project character lookup (reflects relationship updates immediately)
-  const liveCharacter =
-    session.kind === 'ai_chat' && session.npc.characterId
-      ? characters.find(c => c.id === session.npc.characterId) ?? session.character
-      : undefined;
-
-  // Latest NPC message & emotion for portrait switching
+  // Latest NPC/character message & emotion for dynamic portrait + speaker switching
   const lastModelMsg = [...history].reverse().find(m => m.sender === 'model');
   const currentEmotion: CharacterEmotion = lastModelMsg?.emotion || 'idle';
 
+  const activeSpeakerCharacter: Character | undefined = (() => {
+    if (session.kind === 'ai_chat') {
+      if (session.npc.characterId) {
+        return characters.find(c => c.id === session.npc.characterId) ?? session.character;
+      }
+      return undefined;
+    }
+    if (session.kind === 'zone_ai_chat') {
+      if (lastModelMsg?.characterId) {
+        const found = characters.find(c => c.id === lastModelMsg.characterId);
+        if (found) return found;
+      }
+      if (session.existingScene) {
+        const firstId = session.existingScene.characters.find(
+          sc => !characters.find(c => c.id === sc.characterId)?.isPlayer
+        )?.characterId;
+        if (firstId) return characters.find(c => c.id === firstId);
+      }
+      if (session.zone?.aiParticipantMode === 'selected' && session.zone.aiCharacterIds?.length) {
+        return characters.find(c => c.id === session.zone!.aiCharacterIds![0]);
+      }
+      if (session.zone?.aiParticipantMode !== 'custom_npc' && session.activePartyCharacterIds?.length) {
+        const firstComp = session.activePartyCharacterIds
+          .map(id => characters.find(c => c.id === id))
+          .find(c => !!c && !c.isPlayer);
+        if (firstComp) return firstComp;
+      }
+    }
+    return undefined;
+  })();
+
+  const activeSpeakerName =
+    activeSpeakerCharacter?.name || session.speakerName;
+
+  const activeSpeakerColor =
+    activeSpeakerCharacter?.rpgColor || session.speakerColor || '#38bdf8';
+
   const activePortraitSrc = (() => {
     if (session.kind === 'bark') return session.portraitSrc ?? null;
-    if (liveCharacter) {
-      if (currentEmotion !== 'idle' && liveCharacter.emotions?.[currentEmotion]) {
-        return liveCharacter.emotions[currentEmotion] ?? liveCharacter.imageSrc;
+    if (activeSpeakerCharacter) {
+      if (currentEmotion !== 'idle' && activeSpeakerCharacter.emotions?.[currentEmotion]) {
+        return activeSpeakerCharacter.emotions[currentEmotion] ?? activeSpeakerCharacter.imageSrc;
       }
-      return liveCharacter.imageSrc ?? null;
+      return activeSpeakerCharacter.imageSrc ?? null;
     }
     return session.portraitSrc ?? null;
   })();
 
   const sendTurn = async (mode: GameTurnMode, textInput: string, baseHist: ChatMessage[]) => {
-    if (session.kind !== 'ai_chat' || isProcessing) return;
+    if (!isAiChat || isProcessing) return;
     setIsProcessing(true);
     setLastError(null);
     setTypingTarget(null);
+    setPendingReplies([]);
 
     const nextHist =
       mode === 'player_input' && textInput.trim()
@@ -232,16 +321,37 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
         : [...baseHist];
 
     setHistory(nextHist);
-    onHistoryChange?.(session.npc.id, nextHist);
+    onHistoryChange?.(sessionKey, nextHist);
 
     try {
-      const ctx = buildVillageChatContext({
-        npc: session.npc,
-        allCharacters: characters,
-        dungeonName,
-        sectionName,
-        fallbackName: session.speakerName,
-      });
+      const ctx =
+        session.kind === 'ai_chat'
+          ? buildVillageChatContext({
+              npc: session.npc,
+              allCharacters: characters,
+              dungeonName,
+              sectionName,
+              fallbackName: session.speakerName,
+            })
+          : (() => {
+              const zCtx = buildZoneChatContext({
+                zone: session.zone,
+                existingScene: session.existingScene,
+                allCharacters: characters,
+                activePartyCharacterIds: session.activePartyCharacterIds,
+                dungeonName,
+                sectionName,
+              });
+              return {
+                scene: zCtx.scene,
+                characters: zCtx.characters,
+                activeCharacterId: zCtx.primaryCharacterId,
+              };
+            })();
+
+      const activeChapter =
+        (ctx.scene.chapterId ? chapters.find(ch => ch.id === ctx.scene.chapterId) : undefined) ??
+        chapters[0];
 
       const aiResponse = await generateGameTurn(
         mode === 'player_input' ? textInput.trim() : '',
@@ -249,7 +359,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
         ctx.scene,
         ctx.characters,
         worldInfo,
-        chapters[0],
+        activeChapter,
         storyLog,
         undefined,
         mode
@@ -266,24 +376,32 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
         return;
       }
 
-      const newMessages: ChatMessage[] = (aiResponse.characterResponses || []).map(res => ({
+      const now = Date.now();
+      const newMessages: ChatMessage[] = (aiResponse.characterResponses || []).map((res, idx) => ({
         sender: 'model' as const,
         characterId: res.characterId || ctx.activeCharacterId,
         emotion: res.emotion || 'idle',
         text: res.text,
-        timestamp: Date.now(),
+        timestamp: now + idx,
       }));
 
-      const updatedHist = [...nextHist, ...newMessages];
-      setHistory(updatedHist);
-      onHistoryChange?.(session.npc.id, updatedHist);
+      if (newMessages.length > 0) {
+        const [firstMsg, ...restMsgs] = newMessages;
+        const updatedHist = [...nextHist, firstMsg];
+        setHistory(updatedHist);
+        setPendingReplies(restMsgs);
+        onHistoryChange?.(sessionKey, updatedHist);
 
-      const newestModel = newMessages[newMessages.length - 1];
-      if (newestModel?.text) {
-        setTypingTarget({
-          key: `village_${newestModel.timestamp}_${newestModel.text.length}`,
-          text: newestModel.text,
-        });
+        if (firstMsg.text) {
+          setTypingTarget({
+            key: `village_${firstMsg.timestamp}_${updatedHist.length}`,
+            text: firstMsg.text,
+          });
+        }
+      }
+
+      if (aiResponse?.sceneGoalReached && session.kind === 'zone_ai_chat' && (session.existingScene || session.zone?.aiGoal?.trim())) {
+        setGoalReached(true);
       }
 
       // Apply relationship updates for project characters with relationship system enabled
@@ -338,9 +456,29 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
     }
   };
 
+  // Auto-open greeting when entering an Event Zone AI chat or In-World Story Scene with no history yet
+  const sendTurnRef = useRef(sendTurn);
+  sendTurnRef.current = sendTurn;
+  useEffect(() => {
+    if (
+      session.kind === 'zone_ai_chat' &&
+      session.autoStart &&
+      initialHistory.length === 0 &&
+      autoStartedKeyRef.current !== session.sessionId
+    ) {
+      autoStartedKeyRef.current = session.sessionId;
+      void sendTurnRef.current('continue', '', []);
+    }
+  }, [session, initialHistory.length]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (session.kind !== 'ai_chat' || isProcessing) return;
+    if (!isAiChat || isProcessing) return;
+    if (pendingReplies.length > 0) {
+      if (typewriter.isTyping) typewriter.finishNow();
+      else advancePendingReply();
+      return;
+    }
     const trimmed = userInput.trim();
     if (!trimmed) {
       // Empty enter triggers an opening greeting / NPC continuation
@@ -352,19 +490,35 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
   };
 
   const handleResetChat = () => {
-    if (session.kind !== 'ai_chat' || isProcessing) return;
+    if (!isAiChat || isProcessing) return;
     setHistory([]);
+    setPendingReplies([]);
+    setGoalReached(false);
     setLastError(null);
-    onHistoryChange?.(session.npc.id, []);
+    onHistoryChange?.(sessionKey, []);
   };
 
-  const speakerColor = session.speakerColor || '#38bdf8';
+  const speakerNameForMessage = (m: ChatMessage): string => {
+    if (m.sender === 'user') return 'Du';
+    if (m.characterId) {
+      const ch = characters.find(c => c.id === m.characterId);
+      if (ch) return ch.name;
+    }
+    return session.speakerName;
+  };
+
+  const handleCompleteInWorldScene = () => {
+    if (session.kind === 'zone_ai_chat' && session.existingScene && onSceneComplete) {
+      onSceneComplete(session.existingScene.id, [...history, ...pendingReplies]);
+    }
+    onClose();
+  };
 
   return (
     <div
       className="fixed inset-x-0 bottom-0 z-40 pointer-events-none flex flex-col items-center px-3 sm:px-6 pb-4 sm:pb-6"
       role="dialog"
-      aria-label={`Gespräch mit ${session.speakerName}`}
+      aria-label={`Gespräch mit ${activeSpeakerName}`}
     >
       {/* Relationship update toasts */}
       {notifications.length > 0 && (
@@ -386,7 +540,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
       )}
 
       {/* Optional compact chat history drawer above the RPG box */}
-      {session.kind === 'ai_chat' && showHistory && history.length > 0 && (
+      {isAiChat && showHistory && history.length > 0 && (
         <div
           ref={historyScrollRef}
           className="pointer-events-auto w-full max-w-4xl mb-2 max-h-56 overflow-y-auto bg-gray-950/95 backdrop-blur-md border border-gray-700/80 rounded-2xl p-3.5 shadow-2xl space-y-2 text-xs"
@@ -413,7 +567,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
               }`}
             >
               <div className="text-[10px] font-bold uppercase tracking-wider mb-0.5 opacity-75">
-                {m.sender === 'user' ? 'Du' : session.speakerName}
+                {speakerNameForMessage(m)}
               </div>
               <div className="leading-relaxed">
                 {renderFormattedDialogue(m.text, m.sender === 'user')}
@@ -426,31 +580,31 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
       {/* Main RPG Dialogue Container */}
       <div className="pointer-events-auto w-full max-w-4xl relative flex items-end gap-3">
         {/* Character / NPC Portrait (slides in on the left of the RPG box) */}
-        {(liveCharacter?.rig2dSrc || activePortraitSrc) && (
+        {(activeSpeakerCharacter?.rig2dSrc || activePortraitSrc) && (
           <div className="hidden sm:block w-36 md:w-44 shrink-0 self-end -mb-1 pointer-events-none select-none">
             <div className="relative rounded-2xl overflow-hidden border border-gray-700/80 bg-gray-950/85 shadow-2xl aspect-[3/4]">
-              {liveCharacter?.rig2dSrc ? (
+              {activeSpeakerCharacter?.rig2dSrc ? (
                 <RigbyCharacterCanvas
-                  src={liveCharacter.rig2dSrc}
+                  src={activeSpeakerCharacter.rig2dSrc}
                   emotion={currentEmotion}
                   isTalking={typewriter.isTalking}
-                  emotionMap={liveCharacter.rig2dEmotionMap}
-                  talkAnim={liveCharacter.rig2dTalkAnim}
-                  scale={liveCharacter.rig2dScale ?? 1}
-                  offsetY={liveCharacter.rig2dOffsetY ?? 0}
+                  emotionMap={activeSpeakerCharacter.rig2dEmotionMap}
+                  talkAnim={activeSpeakerCharacter.rig2dTalkAnim}
+                  scale={activeSpeakerCharacter.rig2dScale ?? 1}
+                  offsetY={activeSpeakerCharacter.rig2dOffsetY ?? 0}
                   framing="bust"
                   fallbackSrc={activePortraitSrc}
-                  alt={session.speakerName}
+                  alt={activeSpeakerName}
                   className="w-full h-full"
                 />
               ) : activePortraitSrc ? (
                 <AsyncImage
                   src={activePortraitSrc}
-                  alt={session.speakerName}
+                  alt={activeSpeakerName}
                   className="w-full h-full object-cover object-top"
                 />
               ) : null}
-              {session.kind === 'ai_chat' && currentEmotion !== 'idle' && (
+              {isAiChat && currentEmotion !== 'idle' && (
                 <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-gray-200 capitalize border border-gray-700/70">
                   {currentEmotion}
                 </span>
@@ -468,30 +622,35 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
                 <div className="sm:hidden w-8 h-8 rounded-full overflow-hidden border border-gray-700 shrink-0">
                   <AsyncImage
                     src={activePortraitSrc}
-                    alt={session.speakerName}
+                    alt={activeSpeakerName}
                     className="w-full h-full object-cover object-top"
                   />
                 </div>
               )}
               <span
                 className="w-2.5 h-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: speakerColor }}
+                style={{ backgroundColor: activeSpeakerColor }}
               />
               <span className="font-bold text-sm text-white truncate">
-                {session.speakerName}
+                {activeSpeakerName}
               </span>
-              {session.kind === 'ai_chat' && session.speakerRole && (
+              {session.kind === 'zone_ai_chat' && session.existingScene && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-600/60 text-amber-200 text-[10px] font-bold uppercase tracking-wider shrink-0">
+                  Story
+                </span>
+              )}
+              {(session.kind === 'ai_chat' || session.kind === 'zone_ai_chat') && session.speakerRole && (
                 <span className="text-[11px] text-gray-400 truncate hidden md:inline">
                   · {session.speakerRole}
                 </span>
               )}
-              {session.kind === 'ai_chat' && liveCharacter?.relationship?.enabled && (
+              {isAiChat && activeSpeakerCharacter?.relationship?.enabled && (
                 <span
                   className="ml-1 px-2 py-0.5 rounded-full bg-rose-950/70 border border-rose-700/60 text-rose-200 text-[10px] font-semibold flex items-center gap-1 shrink-0"
                   title="Aktueller Beziehungswert"
                 >
                   <Heart size={10} />
-                  {liveCharacter.relationship.currentValue}
+                  {activeSpeakerCharacter.relationship.currentValue}
                 </span>
               )}
             </div>
@@ -502,7 +661,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
                   {barkIndex + 1} / {session.lines.length}
                 </span>
               )}
-              {session.kind === 'ai_chat' && (
+              {isAiChat && (
                 <>
                   {history.length > 0 && (
                     <>
@@ -592,15 +751,15 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
             </div>
           )}
 
-          {/* Body: Free AI RPG Chat Mode */}
-          {session.kind === 'ai_chat' && (
+          {/* Body: Free AI RPG Chat Mode (single NPC or multi-speaker zone / in-world story scene) */}
+          {isAiChat && (
             <div className="px-4 py-3.5 space-y-3">
-              {/* Current NPC response box */}
+              {/* Current NPC/Character response box */}
               <div className="min-h-[72px] max-h-40 overflow-y-auto pr-1 text-sm sm:text-[15px] text-gray-100 leading-relaxed">
                 {isProcessing ? (
                   <div className="flex items-center gap-2 text-cyan-300/90 py-2">
                     <Loader2 size={16} className="animate-spin shrink-0" />
-                    <span className="text-xs font-medium">{session.speakerName} überlegt…</span>
+                    <span className="text-xs font-medium">{activeSpeakerName} überlegt…</span>
                   </div>
                 ) : lastError ? (
                   <div className="bg-rose-950/60 border border-rose-700/60 rounded-xl px-3 py-2 text-xs text-rose-200 flex items-center justify-between gap-3">
@@ -617,8 +776,9 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
                   <p
                     onClick={() => {
                       if (typewriter.isTyping) typewriter.finishNow();
+                      else if (pendingReplies.length > 0) advancePendingReply();
                     }}
-                    className={`whitespace-pre-wrap ${typewriter.isTyping ? 'cursor-pointer' : ''}`}
+                    className={`whitespace-pre-wrap ${typewriter.isTyping || pendingReplies.length > 0 ? 'cursor-pointer' : ''}`}
                   >
                     {(() => {
                       const raw = parseDialogueSegments(lastModelMsg.text);
@@ -642,7 +802,7 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-gray-400 text-xs py-1">
                     <span className="flex items-center gap-1.5">
                       <MessageSquare size={14} className="text-cyan-400 shrink-0" />
-                      Schreibe etwas an <strong className="text-gray-200">{session.speakerName}</strong> oder lass die Figur das Gespräch eröffnen.
+                      Schreibe etwas an <strong className="text-gray-200">{activeSpeakerName}</strong> oder lass das Gespräch eröffnen.
                     </span>
                     <button
                       type="button"
@@ -656,26 +816,62 @@ export const VillageDialogueOverlay: React.FC<VillageDialogueOverlayProps> = ({
                 )}
               </div>
 
-              {/* Prompt Input Form */}
-              <form onSubmit={handleSubmit} className="flex items-center gap-2 pt-2 border-t border-gray-800/90">
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={userInput}
-                  onChange={e => setUserInput(e.target.value)}
-                  disabled={isProcessing}
-                  placeholder={`Was möchtest du zu ${session.speakerName} sagen? (Leer + Enter = Weiter)`}
-                  className="flex-1 bg-gray-900/90 border border-gray-700 focus:border-cyan-500 rounded-xl px-3.5 py-2 text-xs sm:text-sm text-white placeholder-gray-500 outline-none disabled:opacity-50"
-                />
-                <button
-                  type="submit"
-                  disabled={isProcessing}
-                  className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 shrink-0"
-                >
-                  <Send size={14} />
-                  <span className="hidden sm:inline">Senden</span>
-                </button>
-              </form>
+              {/* Queued multi-speaker replies OR in-world scene completion OR player input */}
+              {pendingReplies.length > 0 ? (
+                <div className="flex items-center justify-between pt-2 border-t border-gray-800/90 text-xs">
+                  <span className="text-gray-400">
+                    Noch {pendingReplies.length} {pendingReplies.length === 1 ? 'Antwort' : 'Antworten'} im Zug · Klick / Leertaste
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typewriter.isTyping) typewriter.finishNow();
+                      else advancePendingReply();
+                    }}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1 transition-colors"
+                  >
+                    <span>Weiter</span>
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2 pt-2 border-t border-gray-800/90">
+                  {goalReached && session.kind === 'zone_ai_chat' && (
+                    <div className="flex items-center justify-between gap-2 bg-emerald-950/60 border border-emerald-600/60 rounded-xl px-3 py-1.5 text-xs text-emerald-100">
+                      <span className="font-semibold">
+                        {session.existingScene ? 'Szenenziel erreicht!' : 'Gesprächsziel erreicht!'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCompleteInWorldScene}
+                        className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 transition-colors"
+                      >
+                        <Check size={13} />
+                        <span>{session.existingScene ? 'Szene abschließen' : 'Fortfahren'}</span>
+                      </button>
+                    </div>
+                  )}
+                  <form onSubmit={handleSubmit} className="flex items-center gap-2">
+                    <input
+                      ref={inputRef}
+                      type="text"
+                      value={userInput}
+                      onChange={e => setUserInput(e.target.value)}
+                      disabled={isProcessing}
+                      placeholder={`Was möchtest du sagen? (Leer + Enter = Weiter)`}
+                      className="flex-1 bg-gray-900/90 border border-gray-700 focus:border-cyan-500 rounded-xl px-3.5 py-2 text-xs sm:text-sm text-white placeholder-gray-500 outline-none disabled:opacity-50"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isProcessing}
+                      className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 shrink-0"
+                    >
+                      <Send size={14} />
+                      <span className="hidden sm:inline">Senden</span>
+                    </button>
+                  </form>
+                </div>
+              )}
             </div>
           )}
         </div>
