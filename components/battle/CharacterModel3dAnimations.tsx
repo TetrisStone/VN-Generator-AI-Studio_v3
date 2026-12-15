@@ -38,10 +38,12 @@ export interface Model3dAnimationEditorProps {
 }
 
 const ATTACK_KEYS: BattleClipKey[] = ['attack', 'attack_heavy'];
-const STATE_KEYS: BattleClipKey[] = ['idle', 'combat_idle', 'run', 'block', 'hit', 'dizzy', 'defeat', 'victory'];
+const STATE_KEYS: BattleClipKey[] = ['idle', 'sit', 'walk', 'combat_idle', 'run', 'block', 'hit', 'dizzy', 'defeat', 'victory'];
 
 const SHORT_LABELS: Record<BattleClipKey, { title: string; hint: string }> = {
   idle: { title: 'Ruhe (Erkundung)', hint: 'Außerhalb des Kampfes im Dungeon' },
+  sit: { title: 'Sitzen (Erkundung)', hint: 'Dauerschleife für sitzende NPCs & Gegner im Dungeon' },
+  walk: { title: 'Gehen (Patrouille)', hint: 'Gemächliches Gehen für laufende NPCs (sonst wie Laufen)' },
   combat_idle: { title: 'Kampf-Ruhe', hint: 'Bereit-Pose während eines Kampfes (sonst wie Ruhe)' },
   run: { title: 'Laufen', hint: 'Bei Bewegung im Dungeon und zum Gegner' },
   attack: { title: 'Normaler Hit', hint: 'Standard-Nahkampfangriff (1 AP)' },

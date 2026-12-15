@@ -569,6 +569,10 @@ export class BattleDirector {
       setObjectRedEmissive(root, 0);
       setBattleWeaponsVisible(root, true);
       const ud = root.userData ?? {};
+      // Clear any seated fine-tuning offset so sitting enemies stand cleanly in the battle arena
+      if (ud.innerAdjuster && ud.baseInnerPos) {
+        ud.innerAdjuster.position.set(ud.baseInnerPos.x, ud.baseInnerPos.y, ud.baseInnerPos.z);
+      }
       const libEntry = npcLib.find(x => x.id === e.fig.libraryId);
       const linkedChar = e.fig.characterId ? chars.find(c => c.id === e.fig.characterId) : undefined;
       const linkedEnemyTpl = e.fig.enemyTemplateId

@@ -138,6 +138,8 @@ export interface EnemyTemplate {
 
 export type BattleClipKey =
   | 'idle'
+  | 'sit'
+  | 'walk'
   | 'combat_idle'
   | 'run'
   | 'attack'
@@ -702,6 +704,15 @@ export interface DungeonNpcLibraryEntry {
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
 }
 
+export type DungeonNpcBehaviorMode = 'idle' | 'sit' | 'wander' | 'patrol';
+export type DungeonNpcPatrolLoop = 'loop' | 'pingpong';
+
+export interface DungeonNpcPatrolWaypoint {
+  col: number;
+  row: number;
+  pauseSec?: number;
+}
+
 /** One placed character standing on a walkable sub-tile */
 export interface DungeonNpcPlacement {
   id: string;
@@ -731,6 +742,26 @@ export interface DungeonNpcPlacement {
   npcPortraitSrc?: string | null;
   /** Battle: enemies sharing a groupId fight together */
   groupId?: string;
+  /** Exploration behavior mode (applies equally to enemies and neutral NPCs; default: 'idle') */
+  behaviorMode?: DungeonNpcBehaviorMode;
+  /** Optional explicit GLB clip name used as resting/pose clip in 'idle' mode */
+  idleClipOverride?: string;
+  /** Optional fine-tuning world offset (meters) applied in 'sit' mode to align onto chairs/benches */
+  sitOffsetX?: number;
+  sitOffsetY?: number;
+  sitOffsetZ?: number;
+  /** Radius in sub-tiles around (col, row) for 'wander' mode (default: 3) */
+  wanderRadius?: number;
+  /** Ordered sub-tile waypoints for 'patrol' mode (visited from/around home tile) */
+  patrolWaypoints?: DungeonNpcPatrolWaypoint[];
+  /** Patrol traversal order: 'loop' (circular) or 'pingpong' (back-and-forth); default: 'loop' */
+  patrolLoop?: DungeonNpcPatrolLoop;
+  /** Movement speed in meters/second for 'wander' / 'patrol' (default: 1.7) */
+  moveSpeed?: number;
+  /** Minimum pause duration (seconds) between wander/patrol legs (default: 2.0) */
+  pauseMinSec?: number;
+  /** Maximum pause duration (seconds) between wander/patrol legs (default: 4.5) */
+  pauseMaxSec?: number;
 }
 
 /** Base chunk/character GLB mounted at the grid origin (incl. user config) */

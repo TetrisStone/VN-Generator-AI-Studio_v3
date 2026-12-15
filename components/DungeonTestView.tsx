@@ -11,13 +11,15 @@ import {
   ChevronDown, ChevronUp, ChevronRight, Footprints, Sparkles, Check, 
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
   Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus,
-  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound, Sun, Heart, SkipForward
+  Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound, Sun, Heart, SkipForward,
+  Armchair, MapPin, Route
 } from 'lucide-react';
 import {
   AbilityAnimConfig, AssetItem, BattleClipKey, Chapter, Character, ChatMessage,
   EnemyTemplate, FormationSlotPos, RPGState, Scene, WorldInfo,
   DungeonProject, DungeonBaseGLB, DungeonChunkType, DungeonPropKind, DungeonPropPlacement,
   DungeonStructuralChunkType, DungeonNpcPlacement, DungeonNpcDialogueMode, DungeonNpcSceneTriggerMode,
+  DungeonNpcBehaviorMode, DungeonNpcPatrolLoop, DungeonNpcPatrolWaypoint,
   DungeonSection, DungeonSectionAtmosphere, DungeonLightKind, DungeonLightPlacement,
   DungeonZone, DungeonZoneKind, DungeonZoneTriggerMode, DungeonReturnPoint
 } from '../types';
@@ -50,8 +52,28 @@ import {
   computePropBlockedTiles,
   findApproachPathToTile,
   findDungeonPath,
+  tileKey,
   type PropFootprintObstacle,
 } from '../utils/dungeonPathfinding';
+import {
+  buildPatrolStops,
+  clampNpcMoveSpeed,
+  clampNpcPauseRange,
+  clampWanderRadius,
+  computePatrolPreviewSegments,
+  createNpcRuntimeState,
+  DEFAULT_NPC_MOVE_SPEED,
+  DEFAULT_NPC_PAUSE_MAX,
+  DEFAULT_NPC_PAUSE_MIN,
+  DEFAULT_WANDER_RADIUS,
+  getNpcBehaviorMode,
+  isNpcMobileBehavior,
+  resolveNpcExploreClips,
+  resolveNpcRestingClip,
+  stepNpcRuntime,
+  type NpcRuntimeState,
+  type ResolvedNpcExploreClips,
+} from '../utils/dungeonNpcBehavior';
 import { getVideoAssetRating, inferDungeonAssetType, resolveVideoAssetName } from '../utils/assetUtils';
 import {
   checkWalkInZones,
@@ -1072,6 +1094,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     npcLibraryRef.current = next;
     setNpcLibrary(next);
     setItem(NPC_LIBRARY_KEY, next).catch(err => console.warn('Could not save npc library animations:', err));
+    syncAllNpcBehaviorVisualsRef.current();
   }, [setItem]);
 
   // Restore helper: in project mode every dungeon field comes from the
@@ -1111,8 +1134,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     for (const n of placedNpcsRef.current) {
       if ((n.sectionId ?? 'root') !== sect) continue;
       if (isEnemyGone(n) || battleRef.current?.active) continue;
-      const d = Math.hypot(n.col - cur.col, n.row - cur.row);
-      if (d <= 1.5 && d < bestNpcD && hasLineOfSight(cur, { col: n.col, row: n.row }, walkable, blocked)) {
+      const rt = npcRuntimeMapRef.current.get(n.id);
+      const nCol = rt ? rt.tile.col : n.col;
+      const nRow = rt ? rt.tile.row : n.row;
+      const d = Math.hypot(nCol - cur.col, nRow - cur.row);
+      if (d <= 1.5 && d < bestNpcD && hasLineOfSight(cur, { col: nCol, row: nRow }, walkable, blocked)) {
         bestNpcD = d;
         bestNpc = n;
       }
@@ -1409,6 +1435,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const editModeRef = useRef<ChunkEditMode>(null);
   useEffect(() => {
     editModeRef.current = editMode;
+    if (editMode && patrolEditNpcIdRef.current) {
+      patrolEditNpcIdRef.current = null;
+      patrolHoverTileRef.current = null;
+      setPatrolEditNpcId(null);
+    }
   }, [editMode]);
 
   // Dungeon sections: the player is always inside one section; links between
@@ -1448,8 +1479,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   // In-world RPG dialogue overlay (Bark 1..N & Free AI Chat directly in the 3D village/dungeon view)
   const [activeDialogue, setActiveDialogue] = useState<VillageDialogueSession | null>(null);
   const activeDialogueRef = useRef<VillageDialogueSession | null>(null);
+  const talkingNpcIdRef = useRef<string | null>(null);
   useEffect(() => {
     activeDialogueRef.current = activeDialogue;
+    if (!activeDialogue) {
+      talkingNpcIdRef.current = null;
+    }
     updateInteractableRef.current();
   }, [activeDialogue]);
   const villageChatHistoryRef = useRef<Record<string, ChatMessage[]>>({});
@@ -1485,8 +1520,34 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   } | null>(null);
   const updateInteractableRef = useRef<() => void>(() => {});
   const refreshStoryMarkersRef = useRef<() => void>(() => {});
+  // NPC behavior runtime states (Play Mode wander/patrol), visual pose sync, & Patrol Waypoint editor
+  const npcRuntimeMapRef = useRef<Map<string, NpcRuntimeState>>(new Map());
+  const syncNpcBehaviorVisualRef = useRef<(inst: PlacedNpcInstance) => void>(() => {});
+  const syncAllNpcBehaviorVisualsRef = useRef<() => void>(() => {});
+  const resetNpcRuntimesRef = useRef<() => void>(() => {});
+  const restoreNpcBehaviorsAfterBattleRef = useRef<() => void>(() => {});
+  const npcBehaviorOverlayGroupRef = useRef<THREE.Group | null>(null);
+  const refreshNpcBehaviorOverlayRef = useRef<() => void>(() => {});
   // The figure selected in the builder for quick settings
   const [selectedNpcId, setSelectedNpcId] = useState<string | null>(null);
+  const selectedNpcIdRef = useRef<string | null>(null);
+  const [patrolEditNpcId, setPatrolEditNpcId] = useState<string | null>(null);
+  const patrolEditNpcIdRef = useRef<string | null>(null);
+  const patrolHoverTileRef = useRef<TileCoord | null>(null);
+  useEffect(() => {
+    selectedNpcIdRef.current = selectedNpcId;
+    if (patrolEditNpcIdRef.current && patrolEditNpcIdRef.current !== selectedNpcId) {
+      patrolEditNpcIdRef.current = null;
+      patrolHoverTileRef.current = null;
+      setPatrolEditNpcId(null);
+    }
+    refreshNpcBehaviorOverlayRef.current();
+  }, [selectedNpcId]);
+  useEffect(() => {
+    patrolEditNpcIdRef.current = patrolEditNpcId;
+    if (!patrolEditNpcId) patrolHoverTileRef.current = null;
+    refreshNpcBehaviorOverlayRef.current();
+  }, [patrolEditNpcId]);
   const removePlacedNpcByIdRef = useRef<(id: string) => void>(() => {});
   const removePlacedPropByIdRef = useRef<(id: string) => void>(() => {});
   const startPropMoveByIdRef = useRef<(id: string) => void>(() => {});
@@ -1531,6 +1592,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           return;
         }
         if (action.kind === 'bark') {
+          talkingNpcIdRef.current = npc.id;
           setActiveDialogue({
             kind: 'bark',
             speakerName: action.speakerName,
@@ -1541,6 +1603,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           return;
         }
         if (action.kind === 'ai_chat') {
+          talkingNpcIdRef.current = npc.id;
           setActiveDialogue({
             kind: 'ai_chat',
             npc: action.npc,
@@ -1596,17 +1659,27 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   useEffect(() => {
     refreshBalanceOverlayRef.current();
     refreshStoryMarkersRef.current();
+    refreshNpcBehaviorOverlayRef.current();
   }, [placedNpcs, activeSection, enemies, characters, scenes, rpgState]);
 
   const updateSelectedNpc = useCallback((npcId: string, patch: Partial<PlacedNpcInstance>) => {
-    const next = placedNpcsRef.current.map(p => (p.id === npcId ? { ...p, ...patch } : p));
+    let updatedNpc: PlacedNpcInstance | null = null;
+    const next = placedNpcsRef.current.map(p => {
+      if (p.id !== npcId) return p;
+      updatedNpc = { ...p, ...patch };
+      return updatedNpc;
+    });
     placedNpcsRef.current = next;
     setPlacedNpcs(next);
+    if (updatedNpc) syncNpcBehaviorVisualRef.current(updatedNpc);
     setItem(NPC_PLACEMENTS_KEY, next).catch(err => console.warn('npc update save failed:', err));
     refreshBalanceOverlayRef.current();
     refreshStoryMarkersRef.current();
+    refreshNpcBehaviorOverlayRef.current();
     if (interactTargetRef.current?.id === npcId) updateInteractableRef.current();
   }, [setItem]);
+  const updateSelectedNpcRef = useRef(updateSelectedNpc);
+  updateSelectedNpcRef.current = updateSelectedNpc;
 
   const applyNpcScene = useCallback((npcId: string, sceneId: string | undefined) => {
     updateSelectedNpc(npcId, {
@@ -1621,6 +1694,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
   const removeSelectedNpc = useCallback(() => {
     if (!selectedNpcId) return;
+    if (patrolEditNpcIdRef.current === selectedNpcId) {
+      patrolEditNpcIdRef.current = null;
+      setPatrolEditNpcId(null);
+    }
     removePlacedNpcByIdRef.current(selectedNpcId);
     setSelectedNpcId(null);
   }, [selectedNpcId]);
@@ -1721,10 +1798,18 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     return computePropBlockedTiles(obstacles, walkableKeysRef.current, BLENDER_TILE_SIZE);
   }, []);
 
-  // Compute all sub-tiles occupied by stationary non-hostile figures (village NPCs & story characters)
+  // Compute all sub-tiles occupied by non-hostile figures (village NPCs & story characters),
+  // using live runtime positions when figures are wandering or patrolling in Play Mode
   const getFigureBlockedTiles = useCallback((section?: string): Set<string> => {
     const sec = section ?? activeSectionRef.current;
-    return collectFigureBlockedTiles(placedNpcsRef.current, sec);
+    if (!playModeRef.current || npcRuntimeMapRef.current.size === 0) {
+      return collectFigureBlockedTiles(placedNpcsRef.current, sec);
+    }
+    const effective = placedNpcsRef.current.map(p => {
+      const rt = npcRuntimeMapRef.current.get(p.id);
+      return rt ? { ...p, col: rt.tile.col, row: rt.tile.row } : p;
+    });
+    return collectFigureBlockedTiles(effective, sec);
   }, []);
 
   // Combined solid obstacle tiles (buildings, solid props, village NPCs, story characters)
@@ -5136,8 +5221,156 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     // Placed NPC & enemy characters (idle figures on walkable sub-tiles)
     // -----------------------------------------------------------------------
 
-    // Mount one NPC/enemy GLB on a sub-tile of the dungeon (idle animation)
+    const resolveNpcClipOverrides = (inst: PlacedNpcInstance): Partial<Record<BattleClipKey, string>> | undefined => {
+      const libEntry = npcLibraryRef.current.find(e => e.id === inst.libraryId);
+      const linkedChar = inst.characterId
+        ? charactersRef.current.find(c => c.id === inst.characterId)
+        : undefined;
+      const linkedEnemyTpl = inst.enemyTemplateId
+        ? enemiesRef.current.find(e => e.id === inst.enemyTemplateId)
+        : undefined;
+      if (!libEntry?.model3dClips && !linkedChar?.model3dClips && !linkedEnemyTpl?.model3dClips) {
+        return undefined;
+      }
+      return { ...libEntry?.model3dClips, ...linkedChar?.model3dClips, ...linkedEnemyTpl?.model3dClips };
+    };
+
+    const crossFadeNpcClip = (holder: THREE.Object3D, clipName: string | undefined, fadeSec = 0.22) => {
+      const ud = holder.userData;
+      const mixer = ud?.mixer as THREE.AnimationMixer | null | undefined;
+      const clips = ud?.clips as THREE.AnimationClip[] | undefined;
+      if (!mixer || !clips || clips.length === 0 || !clipName) return;
+      if (ud.activeClipName === clipName && ud.idleAction?.isRunning?.()) return;
+      const clip = clips.find(c => c.name === clipName);
+      if (!clip) return;
+      const nextAction = mixer.clipAction(clip);
+      nextAction.enabled = true;
+      nextAction.reset();
+      nextAction.setLoop(THREE.LoopRepeat, Infinity);
+      nextAction.clampWhenFinished = false;
+      nextAction.setEffectiveTimeScale(1);
+      nextAction.setEffectiveWeight(1);
+      const prevAction = ud.idleAction as THREE.AnimationAction | null | undefined;
+      if (prevAction && prevAction !== nextAction && fadeSec > 0) {
+        prevAction.crossFadeTo(nextAction, fadeSec, false);
+      } else if (prevAction && prevAction !== nextAction) {
+        prevAction.stop();
+      }
+      nextAction.play();
+      ud.idleAction = nextAction;
+      ud.activeClipName = clipName;
+    };
+
+    const applyNpcBehaviorVisual = (inst: PlacedNpcInstance, opts?: { instant?: boolean }) => {
+      const holder = placedNpcsGroup.children.find(ch => ch.userData?.npcId === inst.id);
+      if (!holder) return;
+      const ud = holder.userData;
+      const clips = (ud.clips as THREE.AnimationClip[] | undefined) ?? [];
+      const exploreClips = resolveNpcExploreClips(
+        clips.map(c => c.name),
+        resolveNpcClipOverrides(inst),
+        inst
+      );
+      ud.exploreClips = exploreClips;
+
+      const mode = getNpcBehaviorMode(inst);
+      const sx = mode === 'sit' ? (inst.sitOffsetX ?? 0) : 0;
+      const sy = mode === 'sit' ? (inst.sitOffsetY ?? 0) : 0;
+      const sz = mode === 'sit' ? (inst.sitOffsetZ ?? 0) : 0;
+
+      const inner = ud.innerAdjuster as THREE.Group | undefined;
+      const baseInnerPos = ud.baseInnerPos as THREE.Vector3 | undefined;
+      if (inner && baseInnerPos) {
+        inner.position.set(baseInnerPos.x + sx, baseInnerPos.y + sy, baseInnerPos.z + sz);
+      }
+      const shadowMesh = ud.shadowMesh as THREE.Mesh | undefined;
+      if (shadowMesh) {
+        const shadowBaseY = (shadowMesh.userData?.baseY as number | undefined) ?? shadowMesh.position.y;
+        shadowMesh.position.set(sx, shadowBaseY, sz);
+      }
+      const marker = ud.questMarker as THREE.Sprite | null | undefined;
+      if (marker) {
+        marker.position.x = sx;
+        marker.position.z = sz;
+        marker.userData.sitOffsetY = sy;
+      }
+
+      if (!playModeRef.current || !isNpcMobileBehavior(inst)) {
+        npcRuntimeMapRef.current.delete(inst.id);
+        if (!playModeRef.current) {
+          holder.position.set(inst.col * BLENDER_TILE_SIZE, 0, inst.row * BLENDER_TILE_SIZE);
+          holder.rotation.y = (inst.rotationY * Math.PI) / 180;
+        }
+      } else if (!npcRuntimeMapRef.current.has(inst.id)) {
+        npcRuntimeMapRef.current.set(inst.id, createNpcRuntimeState(inst, BLENDER_TILE_SIZE));
+      }
+
+      const restClip = resolveNpcRestingClip(exploreClips, mode);
+      crossFadeNpcClip(holder, restClip, opts?.instant ? 0 : 0.22);
+    };
+    syncNpcBehaviorVisualRef.current = (inst) => applyNpcBehaviorVisual(inst);
+
+    const syncAllNpcBehaviorVisuals = () => {
+      for (const inst of placedNpcsRef.current) {
+        applyNpcBehaviorVisual(inst);
+      }
+    };
+    syncAllNpcBehaviorVisualsRef.current = syncAllNpcBehaviorVisuals;
+
+    const resetNpcRuntimes = () => {
+      npcRuntimeMapRef.current.clear();
+      for (const inst of placedNpcsRef.current) {
+        const holder = placedNpcsGroup.children.find(ch => ch.userData?.npcId === inst.id);
+        if (holder) {
+          holder.position.set(inst.col * BLENDER_TILE_SIZE, 0, inst.row * BLENDER_TILE_SIZE);
+          holder.rotation.y = (inst.rotationY * Math.PI) / 180;
+        }
+        if (playModeRef.current && isNpcMobileBehavior(inst) && !isEnemyGone(inst)) {
+          npcRuntimeMapRef.current.set(inst.id, createNpcRuntimeState(inst, BLENDER_TILE_SIZE));
+        }
+        applyNpcBehaviorVisual(inst, { instant: true });
+      }
+    };
+    resetNpcRuntimesRef.current = resetNpcRuntimes;
+
+    const restoreNpcBehaviorsAfterBattle = () => {
+      for (const inst of placedNpcsRef.current) {
+        if (isEnemyGone(inst)) {
+          npcRuntimeMapRef.current.delete(inst.id);
+          continue;
+        }
+        const holder = placedNpcsGroup.children.find(ch => ch.userData?.npcId === inst.id);
+        if (!holder) continue;
+        // Re-sync resting pose & any seated fine-tuning offset cleared during battle
+        holder.userData.activeClipName = undefined;
+        applyNpcBehaviorVisual(inst, { instant: false });
+        if (playModeRef.current && isNpcMobileBehavior(inst)) {
+          const curCol = Math.round(holder.position.x / BLENDER_TILE_SIZE);
+          const curRow = Math.round(holder.position.z / BLENDER_TILE_SIZE);
+          const rt = npcRuntimeMapRef.current.get(inst.id) ?? createNpcRuntimeState(inst, BLENDER_TILE_SIZE);
+          rt.tile = { col: curCol, row: curRow };
+          rt.worldX = holder.position.x;
+          rt.worldZ = holder.position.z;
+          rt.facingAngle = holder.rotation.y;
+          rt.targetFacingAngle = holder.rotation.y;
+          rt.phase = 'idle_wait';
+          rt.path = [];
+          rt.nextStep = null;
+          rt.waitRemaining = 1.2;
+          npcRuntimeMapRef.current.set(inst.id, rt);
+        }
+      }
+    };
+    restoreNpcBehaviorsAfterBattleRef.current = restoreNpcBehaviorsAfterBattle;
+
+    // Mount one NPC/enemy GLB on a sub-tile of the dungeon (idle / sit / mobile behavior)
     const mountNpcInstance = (inst: PlacedNpcInstance, gltf: { scene: THREE.Group; animations: THREE.AnimationClip[] }) => {
+      // Remove any existing holder with the same npcId before remounting (e.g. after move)
+      for (let i = placedNpcsGroup.children.length - 1; i >= 0; i--) {
+        if (placedNpcsGroup.children[i].userData?.npcId === inst.id) {
+          placedNpcsGroup.remove(placedNpcsGroup.children[i]);
+        }
+      }
       const linkedChar = inst.characterId
         ? charactersRef.current.find(c => c.id === inst.characterId)
         : undefined;
@@ -5192,9 +5425,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       );
       shadowMesh.rotation.x = -Math.PI / 2;
       shadowMesh.position.y = surfaceY + 0.02;
+      shadowMesh.userData = { baseY: surfaceY + 0.02 };
       holder.add(shadowMesh);
       // Lift the model to the floor surface height (+ optional character Y offset)
-      inner.position.y = surfaceY + charOffsetY;
+      const baseInnerPos = new THREE.Vector3(0, surfaceY + charOffsetY, 0);
+      inner.position.copy(baseInnerPos);
 
       // Floating golden '!' story-event indicator for neutral NPCs in Play Mode
       let questMarker: THREE.Sprite | null = null;
@@ -5202,7 +5437,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         questMarker = createStoryQuestMarkerSprite();
         const markerBaseY = surfaceY + Math.max(2.35, 1.85 * charScale + 0.65) + Math.max(0, charOffsetY);
         questMarker.position.set(0, markerBaseY, 0);
-        questMarker.userData = { baseY: markerBaseY };
+        questMarker.userData = { baseY: markerBaseY, sitOffsetY: 0 };
         questMarker.visible =
           playModeRef.current &&
           resolvePlayableSceneForNpc(inst, scenesRef.current, rpgStateRef.current) !== null;
@@ -5212,39 +5447,40 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       holder.rotation.y = (inst.rotationY * Math.PI) / 180;
       holder.visible = (inst.sectionId ?? 'root') === activeSectionRef.current && !isEnemyGone(inst);
       const cleanClips = stripRootMotion(gltf.animations || [], model);
+      const exploreClips = resolveNpcExploreClips(
+        cleanClips.map(c => c.name),
+        resolveNpcClipOverrides(inst),
+        inst
+      );
+      const mixer = cleanClips.length > 0 ? new THREE.AnimationMixer(model) : null;
       holder.userData = {
         npcId: inst.id,
         libraryId: inst.libraryId,
         npcKind: inst.kind,
         sectionId: inst.sectionId ?? 'root',
         questMarker,
+        innerAdjuster: inner,
+        baseInnerPos,
+        shadowMesh,
+        exploreClips,
+        activeClipName: undefined as string | undefined,
         // Battle: stripped animation access for attack / hit / dizzy / defeat clips
         clips: cleanClips,
-        mixer: null as THREE.AnimationMixer | null,
+        mixer,
         idleAction: null as THREE.AnimationAction | null
       };
       placedNpcsGroup.add(holder);
       setBattleWeaponsVisible(holder, false);
 
-      // Start the idle animation of this character (respecting dungeon library + character + enemy template mapping)
-      const libEntry = npcLibraryRef.current.find(e => e.id === inst.libraryId);
-      const mergedIdleOverrides =
-        libEntry?.model3dClips || linkedChar?.model3dClips || linkedEnemyTpl?.model3dClips
-          ? { ...libEntry?.model3dClips, ...linkedChar?.model3dClips, ...linkedEnemyTpl?.model3dClips }
-          : undefined;
-      const mapped = autoMapClipNames(cleanClips.map(c => c.name), { model3dClips: mergedIdleOverrides });
-      const idleClip = (mapped.idle ? cleanClips.find(c => c.name === mapped.idle) : undefined) || cleanClips[0];
-      if (idleClip) {
-        const mixer = new THREE.AnimationMixer(model);
-        const idleAction = mixer.clipAction(idleClip);
-        idleAction.play();
-        holder.userData.mixer = mixer;
-        holder.userData.idleAction = idleAction;
+      if (mixer) {
         npcMixersRef.current = [
           ...npcMixersRef.current.filter(x => x.id !== inst.id),
           { id: inst.id, mixer }
         ];
       }
+
+      // Initialize behavior pose (idle / sit / custom clip), sit offset, and Play Mode runtime state
+      applyNpcBehaviorVisual(inst, { instant: true });
       return holder;
     };
 
@@ -5273,8 +5509,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           placedNpcsGroup.remove(child);
         }
       }
-      // Stop updating mixers of removed instances
+      // Stop updating mixers and runtimes of removed instances
       npcMixersRef.current = npcMixersRef.current.filter(x => keep.has(x.id));
+      for (const id of npcRuntimeMapRef.current.keys()) {
+        if (!keep.has(id)) npcRuntimeMapRef.current.delete(id);
+      }
     };
     syncNpcGroupRef.current = syncNpcGroup;
 
@@ -5750,9 +5989,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     const focusSection = (sectionId: string, endpoint?: PortalEndpoint) => {
       activeSectionRef.current = sectionId;
       setActiveSection(sectionId);
+      if (patrolEditNpcIdRef.current) {
+        patrolEditNpcIdRef.current = null;
+        patrolHoverTileRef.current = null;
+        setPatrolEditNpcId(null);
+      }
       applySectionVisibility(sectionId);
       applySectionAtmosphere(sectionId);
       refreshWalkableTiles({ section: sectionId });
+      resetNpcRuntimes();
 
       if (endpoint?.kind === 'door') {
         // Section entered through a 3D door: spawn in front of it, back towards it
@@ -6289,6 +6534,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
         setHoveredCoord({ col, row });
 
+        if (!playModeRef.current && patrolEditNpcIdRef.current && !editModeRef.current) {
+          const prev = patrolHoverTileRef.current;
+          if (!prev || prev.col !== col || prev.row !== row) {
+            patrolHoverTileRef.current = { col, row };
+            refreshNpcBehaviorOverlayRef.current();
+          }
+          if (hoverIndicatorRef.current) {
+            const wPos = getTileWorldPosRef.current(col, row);
+            hoverIndicatorRef.current.position.set(wPos.x, wPos.y + 0.005, wPos.z);
+            hoverIndicatorRef.current.visible = true;
+          }
+          renderer.domElement.style.cursor = 'crosshair';
+          return;
+        }
+
         if (hoverIndicatorRef.current) {
           const wPos = getTileWorldPosRef.current(col, row);
           hoverIndicatorRef.current.position.set(wPos.x, wPos.y + 0.005, wPos.z);
@@ -6297,6 +6557,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         renderer.domElement.style.cursor = 'pointer';
       } else {
         setHoveredCoord(null);
+        if (!playModeRef.current && patrolEditNpcIdRef.current && patrolHoverTileRef.current) {
+          patrolHoverTileRef.current = null;
+          refreshNpcBehaviorOverlayRef.current();
+        }
         if (hoverIndicatorRef.current) {
           hoverIndicatorRef.current.visible = false;
         }
@@ -6315,6 +6579,50 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       // Right mouse button: begin grab-pan drag (drag > 3px pans, plain click cancels)
       if (e.button === 2) {
         grabState = { x: e.clientX, y: e.clientY, moved: false };
+        return;
+      }
+
+      // Builder Patrol Waypoint picker: left click adds (or toggles off) a waypoint tile
+      if (e.button === 0 && !playModeRef.current && patrolEditNpcIdRef.current && !placementSceneRef.current && !editModeRef.current) {
+        const npcId = patrolEditNpcIdRef.current;
+        const npc = placedNpcsRef.current.find(n => n.id === npcId);
+        if (!npc) {
+          patrolEditNpcIdRef.current = null;
+          setPatrolEditNpcId(null);
+          return;
+        }
+        const rect = renderer.domElement.getBoundingClientRect();
+        mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(mouse, camera);
+        const hits = raycaster.intersectObjects(tileMeshesRef.current, false);
+        if (hits.length === 0) return;
+        const hitTile = hits[0].object as THREE.Mesh;
+        const col = hitTile.userData.col as number;
+        const row = hitTile.userData.row as number;
+        const k = tileKey(col, row);
+        const propBlocked = getPropBlockedTiles(activeSectionRef.current);
+        if (!walkableKeysRef.current.has(k) || propBlocked.has(k)) {
+          showPortalHint('Dieses Feld ist blockiert und kann nicht als Wegpunkt gesetzt werden.');
+          playTactileSfx('hover');
+          return;
+        }
+        if (col === npc.col && row === npc.row) {
+          showPortalHint('Startfeld ist automatisch Teil der Patrouille — klicke ein anderes begehbares Feld.');
+          playTactileSfx('hover');
+          return;
+        }
+        const existing = npc.patrolWaypoints ?? [];
+        const existingIdx = existing.findIndex(wp => wp.col === col && wp.row === row);
+        const nextWaypoints: DungeonNpcPatrolWaypoint[] =
+          existingIdx >= 0
+            ? existing.filter((_, idx) => idx !== existingIdx)
+            : [...existing, { col, row }];
+        updateSelectedNpcRef.current(npc.id, {
+          behaviorMode: 'patrol',
+          patrolWaypoints: nextWaypoints,
+        });
+        playTactileSfx(existingIdx >= 0 ? 'click' : 'success');
         return;
       }
 
@@ -6750,12 +7058,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     };
 
     // Right click: after an actual grab-pan drag do nothing; a plain right
-    // click in Placement Mode cancels the placement
+    // click in Placement Mode or Patrol Waypoint Mode cancels it
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
       if (battleRef.current?.active || activeDialogueRef.current) return;
       if (rightPanMoved) {
         rightPanMoved = false;
+        return;
+      }
+      if (patrolEditNpcIdRef.current) {
+        patrolEditNpcIdRef.current = null;
+        patrolHoverTileRef.current = null;
+        setPatrolEditNpcId(null);
+        refreshNpcBehaviorOverlayRef.current();
+        renderer.domElement.style.cursor = 'default';
+        playTactileSfx('hover');
         return;
       }
       exitPlacement();
@@ -6810,6 +7127,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         }
       }
       if (e.key !== 'Escape') return;
+      if (patrolEditNpcIdRef.current) {
+        patrolEditNpcIdRef.current = null;
+        patrolHoverTileRef.current = null;
+        setPatrolEditNpcId(null);
+        refreshNpcBehaviorOverlayRef.current();
+        renderer.domElement.style.cursor = 'default';
+        playTactileSfx('hover');
+        return;
+      }
       exitPlacement();
       if (editModeRef.current) {
         editModeRef.current = null;
@@ -6985,17 +7311,99 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       const delta = Math.min(timer.getDelta(), 0.1);
       const elapsed = timer.getElapsed();
 
-      // Idle animations of every placed NPC/enemy in the scene
+      // Animations of every placed NPC/enemy in the scene
       for (const npcAnim of npcMixersRef.current) npcAnim.mixer.update(delta);
 
-      // Gentle floating bob on visible golden '!' story-event markers
+      // Play Mode: mobile NPC behavior (wander & patrol) + golden '!' story-event markers
       if (playModeRef.current) {
+        const battleActive = !!battleRef.current?.active;
+        const dialogueActive = !!activeDialogueRef.current;
+        if (!battleActive) {
+          const activeSec = activeSectionRef.current;
+          const mobileNpcs = placedNpcsRef.current.filter(
+            n => (n.sectionId ?? 'root') === activeSec && isNpcMobileBehavior(n) && !isEnemyGone(n)
+          );
+          if (mobileNpcs.length > 0) {
+            const propBlocked = getPropBlockedTiles(activeSec);
+            const playerTile = currentTileRef.current;
+            const playerInFlight = moveQueueRef.current.length > 0 ? moveQueueRef.current[0] : null;
+            let anyNpcMovedTile = false;
+            let anyEnemyMovedTile = false;
+
+            for (const inst of mobileNpcs) {
+              const holder = placedNpcsGroup.children.find(ch => ch.userData?.npcId === inst.id);
+              if (!holder || !holder.visible) continue;
+              let rt = npcRuntimeMapRef.current.get(inst.id);
+              if (!rt) {
+                rt = createNpcRuntimeState(inst, BLENDER_TILE_SIZE);
+                npcRuntimeMapRef.current.set(inst.id, rt);
+              }
+
+              // Build dynamic occupied tile set (props + player + all other NPCs in section)
+              const occupied = new Set<string>(propBlocked);
+              occupied.add(tileKey(playerTile.col, playerTile.row));
+              if (playerInFlight) occupied.add(tileKey(playerInFlight.col, playerInFlight.row));
+              for (const other of placedNpcsRef.current) {
+                if (other.id === inst.id || (other.sectionId ?? 'root') !== activeSec || isEnemyGone(other)) continue;
+                const otherRt = npcRuntimeMapRef.current.get(other.id);
+                if (otherRt) {
+                  occupied.add(tileKey(otherRt.tile.col, otherRt.tile.row));
+                  if (otherRt.nextStep) occupied.add(tileKey(otherRt.nextStep.col, otherRt.nextStep.row));
+                } else {
+                  occupied.add(tileKey(other.col, other.row));
+                }
+              }
+
+              const isTalkingThisNpc = dialogueActive && talkingNpcIdRef.current === inst.id;
+              const res = stepNpcRuntime(rt, inst, {
+                delta,
+                tileSize: BLENDER_TILE_SIZE,
+                walkable: walkableKeysRef.current,
+                blockedEdges: blockedEdgesRef.current,
+                occupiedTiles: occupied,
+                paused: dialogueActive,
+                faceTargetWorld: isTalkingThisNpc
+                  ? { x: characterPosRef.current.x, z: characterPosRef.current.z }
+                  : null,
+              });
+
+              holder.position.x = rt.worldX;
+              holder.position.z = rt.worldZ;
+              holder.rotation.y = rt.facingAngle;
+
+              const exploreClips = holder.userData?.exploreClips as ResolvedNpcExploreClips | undefined;
+              if (exploreClips) {
+                const desiredClip = res.isMoving
+                  ? exploreClips.move
+                  : resolveNpcRestingClip(exploreClips, getNpcBehaviorMode(inst));
+                crossFadeNpcClip(holder, desiredClip, 0.22);
+              }
+
+              if (res.movedTile) {
+                anyNpcMovedTile = true;
+                if (inst.kind === 'enemy' && !dialogueActive) {
+                  anyEnemyMovedTile = true;
+                }
+              }
+            }
+
+            if (anyEnemyMovedTile && !battleRef.current?.active && !activeDialogueRef.current) {
+              battleRef.current?.checkEncounter();
+            }
+            if (anyNpcMovedTile && !battleRef.current?.active && !activeDialogueRef.current) {
+              updateInteractableRef.current();
+            }
+          }
+        }
+
+        // Gentle floating bob on visible golden '!' story-event markers
         for (const child of placedNpcsGroup.children) {
           if (!child.visible) continue;
           const marker = child.userData?.questMarker as THREE.Sprite | null | undefined;
           if (marker && marker.visible) {
             const baseY = (marker.userData?.baseY as number) ?? 2.5;
-            marker.position.y = baseY + Math.sin(elapsed * 3.2) * 0.12;
+            const sitY = (marker.userData?.sitOffsetY as number) ?? 0;
+            marker.position.y = baseY + sitY + Math.sin(elapsed * 3.2) * 0.12;
           }
         }
       }
@@ -7233,7 +7641,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         partyFormation: () => partyFormationRef.current,
         party: () => partyRef.current,
         npcLibrary: () => npcLibraryRef.current,
-        figures: () => placedNpcsRef.current,
+        figures: () =>
+          placedNpcsRef.current.map(p => {
+            const rt = npcRuntimeMapRef.current.get(p.id);
+            return rt ? { ...p, col: rt.tile.col, row: rt.tile.row } : p;
+          }),
         figureHolder: (id: string) => placedNpcsGroup.children.find(ch => ch.userData?.npcId === id),
         figureName: (f) =>
           (f.enemyTemplateId ? enemiesRef.current.find(e => e.id === f.enemyTemplateId)?.name : undefined)
@@ -7335,6 +7747,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         },
         onFinished: () => {
           setAnimState('IDLE');
+          restoreNpcBehaviorsAfterBattleRef.current();
           updateInteractableRef.current();
         },
       };
@@ -7455,20 +7868,244 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           balanceOverlayGroup.add(new THREE.Line(lineGeo, lineMat));
         }
       }
+
+      // Subtle enemy patrol route preview lines while Balance Overlay is visible
+      const propBlocked = getPropBlockedTiles(sec);
+      for (const e of secEnemies) {
+        if (getNpcBehaviorMode(e) !== 'patrol' || !e.patrolWaypoints?.length) continue;
+        const segments = computePatrolPreviewSegments(
+          { col: e.col, row: e.row },
+          e.patrolWaypoints,
+          e.patrolLoop ?? 'loop',
+          walkableKeysRef.current,
+          blockedEdgesRef.current,
+          propBlocked
+        );
+        for (const seg of segments) {
+          const pts = seg.tiles.map(t => new THREE.Vector3(t.col * BLENDER_TILE_SIZE, surfaceY + 0.14, t.row * BLENDER_TILE_SIZE));
+          const geo = new THREE.BufferGeometry().setFromPoints(pts);
+          const mat = new THREE.LineBasicMaterial({
+            color: seg.reachable ? 0xfb7185 : 0xef4444,
+            transparent: true,
+            opacity: 0.55,
+          });
+          balanceOverlayGroup.add(new THREE.Line(geo, mat));
+        }
+      }
     };
     refreshBalanceOverlayRef.current = rebuildBalanceOverlay;
     rebuildBalanceOverlay();
+
+    // -----------------------------------------------------------------------
+    // Builder NPC Behavior Overlay: wander radius ring & patrol A* route + badges
+    // -----------------------------------------------------------------------
+    const npcBehaviorOverlayGroup = new THREE.Group();
+    npcBehaviorOverlayGroup.name = 'NpcBehaviorOverlayGroup';
+    scene.add(npcBehaviorOverlayGroup);
+    npcBehaviorOverlayGroupRef.current = npcBehaviorOverlayGroup;
+
+    const clearNpcBehaviorOverlay = () => {
+      while (npcBehaviorOverlayGroup.children.length > 0) {
+        const ch = npcBehaviorOverlayGroup.children[0];
+        npcBehaviorOverlayGroup.remove(ch);
+        ch.traverse((o: any) => {
+          if (o.geometry) o.geometry.dispose();
+          if (o.material) {
+            const disposeMat = (m: any) => {
+              if (m.map) m.map.dispose();
+              m.dispose();
+            };
+            if (Array.isArray(o.material)) o.material.forEach(disposeMat);
+            else disposeMat(o.material);
+          }
+        });
+      }
+    };
+
+    const createWaypointBadgeSprite = (label: string, bgHex: string): THREE.Sprite => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 96;
+      canvas.height = 96;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.beginPath();
+        ctx.arc(48, 48, 38, 0, Math.PI * 2);
+        ctx.fillStyle = bgHex;
+        ctx.fill();
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 42px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, 48, 50);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+      const sprite = new THREE.Sprite(mat);
+      sprite.scale.set(0.72, 0.72, 1);
+      sprite.renderOrder = 15;
+      return sprite;
+    };
+
+    const rebuildNpcBehaviorOverlay = () => {
+      clearNpcBehaviorOverlay();
+      if (playModeRef.current) return;
+      const selId = selectedNpcIdRef.current;
+      if (!selId) return;
+      const inst = placedNpcsRef.current.find(n => n.id === selId);
+      if (!inst || (inst.sectionId ?? 'root') !== activeSectionRef.current) return;
+
+      const mode = getNpcBehaviorMode(inst);
+      if (mode !== 'wander' && mode !== 'patrol') return;
+
+      const surfaceY = getTileWorldPosRef.current(0, 0).y + 0.1;
+      const accentHex = inst.kind === 'enemy' ? 0xfb7185 : 0x34d399;
+      const accentCss = inst.kind === 'enemy' ? '#e11d48' : '#059669';
+
+      if (mode === 'wander') {
+        const radiusWorld = clampWanderRadius(inst.wanderRadius) * BLENDER_TILE_SIZE;
+        const wp = getTileWorldPosRef.current(inst.col, inst.row);
+
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(Math.max(0.15, radiusWorld - 0.12), radiusWorld, 56),
+          new THREE.MeshBasicMaterial({
+            color: accentHex,
+            transparent: true,
+            opacity: 0.85,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(wp.x, surfaceY, wp.z);
+        npcBehaviorOverlayGroup.add(ring);
+
+        const disc = new THREE.Mesh(
+          new THREE.CircleGeometry(radiusWorld, 56),
+          new THREE.MeshBasicMaterial({
+            color: accentHex,
+            transparent: true,
+            opacity: 0.1,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        );
+        disc.rotation.x = -Math.PI / 2;
+        disc.position.set(wp.x, surfaceY - 0.01, wp.z);
+        npcBehaviorOverlayGroup.add(disc);
+        return;
+      }
+
+      // Patrol mode: draw true A* segments, start marker, numbered waypoint discs & badges
+      const propBlocked = getPropBlockedTiles(activeSectionRef.current);
+      const home = { col: inst.col, row: inst.row };
+      const stops = buildPatrolStops(home, inst.patrolWaypoints);
+      const segments = computePatrolPreviewSegments(
+        home,
+        inst.patrolWaypoints,
+        inst.patrolLoop ?? 'loop',
+        walkableKeysRef.current,
+        blockedEdgesRef.current,
+        propBlocked
+      );
+
+      for (const seg of segments) {
+        const pts = seg.tiles.map(
+          t => new THREE.Vector3(t.col * BLENDER_TILE_SIZE, surfaceY + 0.08, t.row * BLENDER_TILE_SIZE)
+        );
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const mat = new THREE.LineBasicMaterial({
+          color: seg.reachable ? accentHex : 0xef4444,
+          transparent: true,
+          opacity: seg.reachable ? 0.95 : 0.75,
+        });
+        npcBehaviorOverlayGroup.add(new THREE.Line(geo, mat));
+      }
+
+      // Draw discs + numbered badges for each waypoint (index 1..N; index 0 is home)
+      for (let i = 1; i < stops.length; i++) {
+        const st = stops[i];
+        const wx = st.col * BLENDER_TILE_SIZE;
+        const wz = st.row * BLENDER_TILE_SIZE;
+        const pad = new THREE.Mesh(
+          new THREE.RingGeometry(0.32, 0.56, 28),
+          new THREE.MeshBasicMaterial({
+            color: accentHex,
+            transparent: true,
+            opacity: 0.9,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        );
+        pad.rotation.x = -Math.PI / 2;
+        pad.position.set(wx, surfaceY + 0.02, wz);
+        npcBehaviorOverlayGroup.add(pad);
+
+        const badge = createWaypointBadgeSprite(String(i), accentCss);
+        badge.position.set(wx, surfaceY + 0.75, wz);
+        npcBehaviorOverlayGroup.add(badge);
+      }
+
+      // Live hover preview while placing patrol waypoints
+      if (patrolEditNpcIdRef.current === inst.id && patrolHoverTileRef.current) {
+        const hover = patrolHoverTileRef.current;
+        const prevStop = stops[stops.length - 1];
+        const previewPath = findDungeonPath(prevStop, hover, walkableKeysRef.current, blockedEdgesRef.current, {
+          occupied: propBlocked,
+        });
+        const previewTiles = previewPath.length > 0 ? [prevStop, ...previewPath] : [prevStop, hover];
+        const previewPts = previewTiles.map(
+          t => new THREE.Vector3(t.col * BLENDER_TILE_SIZE, surfaceY + 0.1, t.row * BLENDER_TILE_SIZE)
+        );
+        const previewLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(previewPts),
+          new THREE.LineBasicMaterial({
+            color: previewPath.length > 0 ? 0xfbbf24 : 0xef4444,
+            transparent: true,
+            opacity: 0.85,
+          })
+        );
+        npcBehaviorOverlayGroup.add(previewLine);
+
+        const hoverDisc = new THREE.Mesh(
+          new THREE.CircleGeometry(0.45, 24),
+          new THREE.MeshBasicMaterial({
+            color: previewPath.length > 0 ? 0xfbbf24 : 0xef4444,
+            transparent: true,
+            opacity: 0.45,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        );
+        hoverDisc.rotation.x = -Math.PI / 2;
+        hoverDisc.position.set(hover.col * BLENDER_TILE_SIZE, surfaceY + 0.03, hover.row * BLENDER_TILE_SIZE);
+        npcBehaviorOverlayGroup.add(hoverDisc);
+      }
+    };
+    refreshNpcBehaviorOverlayRef.current = rebuildNpcBehaviorOverlay;
+    rebuildNpcBehaviorOverlay();
 
     animate();
 
     return () => {
       disposed = true;
       npcMixersRef.current = [];
+      npcRuntimeMapRef.current.clear();
       cancelAnimationFrame(animationFrameId);
       clearBalanceOverlay();
       scene.remove(balanceOverlayGroup);
       balanceOverlayGroupRef.current = null;
       refreshBalanceOverlayRef.current = () => {};
+      clearNpcBehaviorOverlay();
+      scene.remove(npcBehaviorOverlayGroup);
+      npcBehaviorOverlayGroupRef.current = null;
+      refreshNpcBehaviorOverlayRef.current = () => {};
+      syncNpcBehaviorVisualRef.current = () => {};
+      syncAllNpcBehaviorVisualsRef.current = () => {};
+      resetNpcRuntimesRef.current = () => {};
+      restoreNpcBehaviorsAfterBattleRef.current = () => {};
       detachBattle();
       partyRef.current?.dispose();
       partyRef.current = null;
@@ -8408,6 +9045,25 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       {/* BATTLE HUD (v2) */}
       {playMode && <BattleOverlay ui={battleUi} api={battleApi} />}
 
+      {/* BUILDER: active Patrol Waypoint picking banner */}
+      {!playMode && patrolEditNpcId && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
+          <div className="bg-amber-950/95 border border-amber-500/70 text-amber-100 rounded-xl px-4 py-2 shadow-2xl backdrop-blur-md flex items-center gap-3 text-xs">
+            <MapPin size={15} className="text-amber-300 shrink-0" />
+            <span className="font-semibold">
+              Patrouillen-Wegpunkte: Klicke auf begehbare Felder (erneuter Klick entfernt) · Rechtsklick / ESC zum Beenden
+            </span>
+            <button
+              type="button"
+              onClick={() => setPatrolEditNpcId(null)}
+              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-lg font-bold transition-colors"
+            >
+              Fertig
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* BUILDER: quick settings for a clicked figure (Enemy Bestiary OR Character/Dorf-NPC Events & Dialogues) */}
       {!playMode && selectedNpc && (() => {
         const isEnemy = selectedNpc.kind === 'enemy';
@@ -8425,9 +9081,38 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         const dialogueMode: DungeonNpcDialogueMode =
           selectedNpc.dialogueMode ?? ((selectedNpc.barkLines && selectedNpc.barkLines.length > 0) ? 'bark' : 'none');
 
+        const behaviorMode: DungeonNpcBehaviorMode = getNpcBehaviorMode(selectedNpc);
+        const npcHolder = placedNpcsGroupRef.current?.children.find(ch => ch.userData?.npcId === selectedNpc.id);
+        const npcClipNames = ((npcHolder?.userData?.clips as THREE.AnimationClip[] | undefined) ?? []).map(c => c.name);
+        const exploreClips = npcHolder?.userData?.exploreClips as ResolvedNpcExploreClips | undefined;
+        const hasNpcLibAnimModal = npcLibrary.some(e => e.id === selectedNpc.libraryId);
+        const patrolWaypoints = selectedNpc.patrolWaypoints ?? [];
+        const patrolLoop: DungeonNpcPatrolLoop = selectedNpc.patrolLoop ?? 'loop';
+        const isPatrolEditing = patrolEditNpcId === selectedNpc.id;
+        const sitX = selectedNpc.sitOffsetX ?? 0;
+        const sitY = selectedNpc.sitOffsetY ?? 0;
+        const sitZ = selectedNpc.sitOffsetZ ?? 0;
+        const wanderRadius = clampWanderRadius(selectedNpc.wanderRadius);
+        const moveSpeedVal = clampNpcMoveSpeed(selectedNpc.moveSpeed);
+        const pauseRange = clampNpcPauseRange(selectedNpc.pauseMinSec, selectedNpc.pauseMaxSec);
+
+        const setBehaviorMode = (nextMode: DungeonNpcBehaviorMode) => {
+          if (nextMode !== 'patrol' && isPatrolEditing) {
+            setPatrolEditNpcId(null);
+          }
+          const patch: Partial<PlacedNpcInstance> = { behaviorMode: nextMode };
+          if (nextMode === 'wander' && selectedNpc.wanderRadius === undefined) {
+            patch.wanderRadius = DEFAULT_WANDER_RADIUS;
+          }
+          if ((nextMode === 'wander' || nextMode === 'patrol') && selectedNpc.moveSpeed === undefined) {
+            patch.moveSpeed = DEFAULT_NPC_MOVE_SPEED;
+          }
+          updateSelectedNpc(selectedNpc.id, patch);
+        };
+
         return (
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[95vw]">
-            <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-4 py-3 shadow-2xl space-y-2.5 text-xs w-[min(780px,94vw)]">
+            <div className="bg-gray-900/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl px-4 py-3 shadow-2xl space-y-2.5 text-xs w-[min(820px,94vw)]">
               {/* Row 1: Identity & actions */}
               <div className="flex flex-wrap items-center gap-2.5">
                 <div className="flex items-center gap-2 min-w-0">
@@ -8498,7 +9183,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                 )}
 
                 <div className="flex items-center gap-1.5 ml-auto">
-                  {npcLibrary.some(e => e.id === selectedNpc.libraryId) && (
+                  {hasNpcLibAnimModal && (
                     <button
                       onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: selectedNpc.libraryId })}
                       className="px-2 py-1 bg-purple-950/70 hover:bg-purple-800 text-purple-200 border border-purple-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
@@ -8524,7 +9209,295 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                 </div>
               </div>
 
-              {/* Row 2 & 3: Story Event (VN) + Village RPG Dialogue (In-World) for neutral figures */}
+              {/* Row 2: Exploration Behavior (applies to BOTH enemies and neutral NPCs/characters) */}
+              <div className="bg-gray-950/70 border border-gray-800 rounded-xl p-2.5 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 shrink-0">
+                    Verhalten
+                  </span>
+                  <div className="inline-flex rounded-lg bg-gray-900 border border-gray-800 p-0.5 gap-0.5">
+                    {([
+                      { id: 'idle', label: 'Stehen', Icon: User },
+                      { id: 'sit', label: 'Sitzen', Icon: Armchair },
+                      { id: 'wander', label: 'Umherlaufen', Icon: Footprints },
+                      { id: 'patrol', label: 'Patrouille', Icon: Route },
+                    ] as const).map(({ id, label, Icon }) => {
+                      const active = behaviorMode === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setBehaviorMode(id)}
+                          className={`px-2 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                            active
+                              ? isEnemy
+                                ? 'bg-rose-600/80 text-white shadow-sm'
+                                : 'bg-emerald-600/80 text-white shadow-sm'
+                              : 'text-gray-400 hover:text-gray-200 hover:bg-gray-800'
+                          }`}
+                        >
+                          <Icon size={12} />
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Stehen: optional custom GLB clip override (e.g. smithing / reading / sleeping) */}
+                  {behaviorMode === 'idle' && npcClipNames.length > 0 && (
+                    <div className="flex items-center gap-1.5 ml-auto">
+                      <span className="text-[10px] text-gray-400">Pose-Clip:</span>
+                      <select
+                        value={selectedNpc.idleClipOverride ?? ''}
+                        onChange={(e) =>
+                          updateSelectedNpc(selectedNpc.id, { idleClipOverride: e.target.value || undefined })
+                        }
+                        className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[200px]"
+                        title="Optionaler GLB-Clip statt Standard-Idle (z. B. Schmieden, Lesen, Schlafen)"
+                      >
+                        <option value="">Automatisch ({exploreClips?.baseIdle ?? 'idle'})</option>
+                        {npcClipNames.map(name => (
+                          <option key={name} value={name}>{name}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Sitzen: clip availability hint */}
+                  {behaviorMode === 'sit' && npcClipNames.length > 0 && !exploreClips?.hasSitClip && (
+                    <div className="flex items-center gap-1.5 ml-auto text-[10px] text-amber-300 bg-amber-950/60 border border-amber-700/60 rounded-lg px-2 py-1">
+                      <span>Kein Sitz-Clip im GLB erkannt</span>
+                      {hasNpcLibAnimModal && (
+                        <button
+                          type="button"
+                          onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: selectedNpc.libraryId })}
+                          className="underline font-bold text-amber-200 hover:text-white"
+                        >
+                          Zuordnen
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Sitzen: live X / Y / Z fine-tuning controls */}
+                {behaviorMode === 'sit' && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1 border-t border-gray-800/70 text-[11px]">
+                    <label className="flex items-center gap-1.5 text-gray-300">
+                      <span className="text-gray-400 w-12">Höhe Y</span>
+                      <input
+                        type="range"
+                        min={-1.0}
+                        max={1.5}
+                        step={0.05}
+                        value={sitY}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { sitOffsetY: Number(e.target.value) })}
+                        className="w-24 accent-emerald-500"
+                      />
+                      <span className="font-mono text-[10px] text-gray-300 w-10 text-right">{sitY.toFixed(2)}m</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-gray-300">
+                      <span className="text-gray-400">Vor/Zurück</span>
+                      <input
+                        type="range"
+                        min={-1.5}
+                        max={1.5}
+                        step={0.05}
+                        value={sitZ}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { sitOffsetZ: Number(e.target.value) })}
+                        className="w-20 accent-emerald-500"
+                      />
+                      <span className="font-mono text-[10px] text-gray-300 w-10 text-right">{sitZ.toFixed(2)}m</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-gray-300">
+                      <span className="text-gray-400">Seitlich</span>
+                      <input
+                        type="range"
+                        min={-1.5}
+                        max={1.5}
+                        step={0.05}
+                        value={sitX}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { sitOffsetX: Number(e.target.value) })}
+                        className="w-20 accent-emerald-500"
+                      />
+                      <span className="font-mono text-[10px] text-gray-300 w-10 text-right">{sitX.toFixed(2)}m</span>
+                    </label>
+                    {(sitX !== 0 || sitY !== 0 || sitZ !== 0) && (
+                      <button
+                        type="button"
+                        onClick={() => updateSelectedNpc(selectedNpc.id, { sitOffsetX: 0, sitOffsetY: 0, sitOffsetZ: 0 })}
+                        className="ml-auto px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 text-[10px] font-semibold flex items-center gap-1"
+                        title="Sitz-Versatz zurücksetzen"
+                      >
+                        <RotateCcw size={10} />
+                        <span>Reset</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Umherlaufen: radius, speed, pause */}
+                {behaviorMode === 'wander' && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1 border-t border-gray-800/70 text-[11px]">
+                    <label className="flex items-center gap-1.5 text-gray-300">
+                      <span className="text-gray-400">Radius</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={8}
+                        step={1}
+                        value={wanderRadius}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { wanderRadius: Number(e.target.value) })}
+                        className="w-24 accent-emerald-500"
+                      />
+                      <span className="font-mono text-[10px] text-emerald-300 w-14">{wanderRadius} Felder</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-gray-300">
+                      <span className="text-gray-400">Tempo</span>
+                      <input
+                        type="range"
+                        min={0.6}
+                        max={4.5}
+                        step={0.1}
+                        value={moveSpeedVal}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { moveSpeed: Number(e.target.value) })}
+                        className="w-20 accent-emerald-500"
+                      />
+                      <span className="font-mono text-[10px] text-gray-300 w-12">{moveSpeedVal.toFixed(1)} m/s</span>
+                    </label>
+                    <label className="flex items-center gap-1 text-gray-300">
+                      <span className="text-gray-400">Pause</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        step={0.5}
+                        value={pauseRange.min}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          updateSelectedNpc(selectedNpc.id, {
+                            pauseMinSec: v,
+                            pauseMaxSec: Math.max(v, pauseRange.max),
+                          });
+                        }}
+                        className="w-12 px-1.5 py-0.5 rounded bg-gray-900 border border-gray-700 text-white text-[11px] font-mono"
+                      />
+                      <span className="text-gray-500">–</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={30}
+                        step={0.5}
+                        value={pauseRange.max}
+                        onChange={(e) => {
+                          const v = Math.max(pauseRange.min, Number(e.target.value) || DEFAULT_NPC_PAUSE_MAX);
+                          updateSelectedNpc(selectedNpc.id, { pauseMaxSec: v });
+                        }}
+                        className="w-12 px-1.5 py-0.5 rounded bg-gray-900 border border-gray-700 text-white text-[11px] font-mono"
+                      />
+                      <span className="text-gray-500 text-[10px]">s</span>
+                    </label>
+                  </div>
+                )}
+
+                {/* Patrouille: map waypoint editor, loop mode, speed & pause */}
+                {behaviorMode === 'patrol' && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-gray-800/70 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isPatrolEditing && editModeRef.current) {
+                          editModeRef.current = null;
+                          setEditMode(null);
+                        }
+                        setPatrolEditNpcId(isPatrolEditing ? null : selectedNpc.id);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 border transition-colors ${
+                        isPatrolEditing
+                          ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400 shadow'
+                          : 'bg-emerald-950/80 hover:bg-emerald-800 text-emerald-200 border-emerald-700/70'
+                      }`}
+                    >
+                      <MapPin size={12} />
+                      <span>{isPatrolEditing ? 'Wegpunkte fertig' : 'Wegpunkte auf Map setzen'}</span>
+                    </button>
+
+                    <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-800 text-[10px] font-mono text-gray-300">
+                      {patrolWaypoints.length} {patrolWaypoints.length === 1 ? 'Punkt' : 'Punkte'}
+                    </span>
+
+                    {patrolWaypoints.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSelectedNpc(selectedNpc.id, {
+                              patrolWaypoints: patrolWaypoints.slice(0, -1),
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 text-[10px] font-semibold"
+                          title="Letzten Wegpunkt entfernen"
+                        >
+                          − Letzter
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateSelectedNpc(selectedNpc.id, { patrolWaypoints: [] })}
+                          className="px-2 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900 text-rose-200 border border-rose-800/60 text-[10px] font-semibold"
+                          title="Alle Wegpunkte löschen"
+                        >
+                          Leeren
+                        </button>
+                      </>
+                    )}
+
+                    <select
+                      value={patrolLoop}
+                      onChange={(e) =>
+                        updateSelectedNpc(selectedNpc.id, { patrolLoop: e.target.value as DungeonNpcPatrolLoop })
+                      }
+                      className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] font-semibold"
+                      title="Rundkurs kehrt direkt zum Start zurück; Hin & Her läuft rückwärts zurück"
+                    >
+                      <option value="loop">Rundkurs</option>
+                      <option value="pingpong">Hin &amp; Her</option>
+                    </select>
+
+                    <label className="flex items-center gap-1 text-gray-300 ml-auto">
+                      <span className="text-gray-400">Tempo</span>
+                      <input
+                        type="range"
+                        min={0.6}
+                        max={4.5}
+                        step={0.1}
+                        value={moveSpeedVal}
+                        onChange={(e) => updateSelectedNpc(selectedNpc.id, { moveSpeed: Number(e.target.value) })}
+                        className="w-16 accent-emerald-500"
+                      />
+                      <span className="font-mono text-[10px] text-gray-300 w-10">{moveSpeedVal.toFixed(1)}</span>
+                    </label>
+
+                    <label className="flex items-center gap-1 text-gray-300">
+                      <span className="text-gray-400">Pause</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        step={0.5}
+                        value={selectedNpc.pauseMinSec ?? DEFAULT_NPC_PAUSE_MIN}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          updateSelectedNpc(selectedNpc.id, { pauseMinSec: v, pauseMaxSec: v });
+                        }}
+                        className="w-12 px-1.5 py-0.5 rounded bg-gray-900 border border-gray-700 text-white text-[11px] font-mono"
+                      />
+                      <span className="text-gray-500 text-[10px]">s</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Row 3 & 4: Story Event (VN) + Village RPG Dialogue (In-World) for neutral figures */}
               {!isEnemy && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-gray-800/90">
                   {/* Story Event (VN Scene) */}

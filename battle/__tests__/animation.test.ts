@@ -351,3 +351,27 @@ test('sanitizeCharacterMaterials fixes alphaMode BLEND on opaque meshes without 
   assert.equal(opaqueBlendMat.depthWrite, true);
   assert.equal(translucentMat.transparent, true);
 });
+
+test('autoMapClipNames maps sit and walk cleanly without false positives or stealing idle/run', () => {
+  const mapped = autoMapClipNames([
+    'NPC_Idle',
+    'Sit_Idle',
+    'NPC_Walk_Loop',
+    'NPC_Run_Fast',
+    'Transition_01',
+    'Position_Reset',
+  ]);
+
+  assert.equal(mapped.sit, 'Sit_Idle');
+  assert.equal(mapped.idle, 'NPC_Idle');
+  assert.equal(mapped.walk, 'NPC_Walk_Loop');
+  assert.equal(mapped.run, 'NPC_Run_Fast');
+  assert.equal(isCombatClipKey('sit'), false);
+  assert.equal(isCombatClipKey('walk'), false);
+
+  // Unrelated words containing "sit" as substring must never false-match sit
+  const noSit = autoMapClipNames(['Idle', 'Transition_Pose', 'Position_Fix', 'Visit_Wave']);
+  assert.equal(noSit.sit, undefined);
+  assert.equal(noSit.idle, 'Idle');
+});
+

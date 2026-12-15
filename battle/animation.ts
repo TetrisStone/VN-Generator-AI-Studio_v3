@@ -7,6 +7,8 @@ export type { AbilityAnimConfig, BattleClipKey };
 
 export const BATTLE_CLIP_KEYS: BattleClipKey[] = [
   'idle',
+  'sit',
+  'walk',
   'combat_idle',
   'run',
   'attack',
@@ -23,6 +25,8 @@ export const IMPACT_CLIP_KEYS: BattleClipKey[] = ['attack', 'attack_heavy', 'cas
 
 export const LOOPING_CLIP_KEYS = new Set<BattleClipKey>([
   'idle',
+  'sit',
+  'walk',
   'combat_idle',
   'run',
   'dizzy',
@@ -42,7 +46,7 @@ export const BATTLE_WEAPON_RE = /^(battle_weapon|weapon_battle|battleweapon)/i;
 export const EXPLORE_WEAPON_RE = /^(explore_weapon|weapon_explore|sheathed_weapon|sheathedweapon)/i;
 
 export function isCombatClipKey(key: BattleClipKey): boolean {
-  return key !== 'idle' && key !== 'run';
+  return key !== 'idle' && key !== 'sit' && key !== 'walk' && key !== 'run';
 }
 
 /**
@@ -117,6 +121,8 @@ export function computeCharacterBounds(root: THREE.Object3D): THREE.Box3 {
 
 export const BATTLE_CLIP_LABELS_DE: Record<BattleClipKey, string> = {
   idle: 'Ruhe – Erkundung (idle)',
+  sit: 'Sitzen (sit)',
+  walk: 'Gehen – Patrouille (walk)',
   combat_idle: 'Kampf-Ruhe (combat_idle)',
   run: 'Laufen (run)',
   attack: 'Normaler Hit (attack)',
@@ -131,7 +137,9 @@ export const BATTLE_CLIP_LABELS_DE: Record<BattleClipKey, string> = {
 
 const CLIP_KEYWORDS: Record<BattleClipKey, string[]> = {
   combat_idle: ['battle_idle', 'battle idle', 'combat_idle', 'combat idle', 'sword_idle', 'fight_idle'],
+  sit: ['sit', 'sitting', 'seated', 'chair'],
   idle: ['idle', 'stand'],
+  walk: ['walk', 'stroll', 'patrol'],
   run: ['run', 'walk'],
   attack_heavy: ['heavy', 'power', 'attack_2', 'combo'],
   attack: ['attack', 'slash', 'punch', 'strike', 'hit_1'],
@@ -146,7 +154,9 @@ const CLIP_KEYWORDS: Record<BattleClipKey, string[]> = {
 
 const AUTO_DETECT_ORDER: BattleClipKey[] = [
   'combat_idle',
+  'sit',
   'idle',
+  'walk',
   'run',
   'attack_heavy',
   'attack',
@@ -226,7 +236,9 @@ export function autoMapClipNames(
     const blockedForAttack =
       key === 'attack' && out.attack_heavy ? new Set([out.attack_heavy]) : null;
     const blockedForIdle =
-      key === 'idle' && out.combat_idle ? new Set([out.combat_idle]) : null;
+      key === 'idle' && (out.combat_idle || out.sit)
+        ? new Set([out.combat_idle, out.sit].filter((v): v is string => !!v))
+        : null;
 
     const isAllowed = (name: string) => {
       if (blockedForHit?.has(name)) return false;
@@ -238,6 +250,18 @@ export function autoMapClipNames(
     const exact = lowerNames.find((c) => c.lower === key && isAllowed(c.name));
     if (exact) {
       out[key] = exact.name;
+      continue;
+    }
+
+    if (key === 'sit') {
+      // Match sit keywords strictly as tokens so unrelated words like "position" or "transition" never match
+      for (const kw of CLIP_KEYWORDS.sit) {
+        const tokenMatch = lowerNames.find((c) => isAllowed(c.name) && matchesToken(c.name, kw));
+        if (tokenMatch) {
+          out.sit = tokenMatch.name;
+          break;
+        }
+      }
       continue;
     }
 
