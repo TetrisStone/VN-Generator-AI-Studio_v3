@@ -126,6 +126,7 @@ function buildFigure(
         model3dClips: character?.model3dClips,
         model3dImpactTimes: character?.model3dImpactTimes,
         model3dAbilityAnims: character?.model3dAbilityAnims,
+        model3dAnimSpeed: character?.model3dAnimSpeed,
       });
       animator.play('idle');
     }

@@ -32,6 +32,7 @@ export interface ResolvedLeaderModel {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
 }
 
 const HERO_COLORS = [0x38bdf8, 0x34d399, 0xa78bfa, 0xf472b6];
@@ -176,6 +177,7 @@ function fromProjectCharacter(c: Character, base?: DungeonBaseGLB | null): Resol
     model3dClips: c.model3dClips ?? base?.model3dClips,
     model3dImpactTimes: c.model3dImpactTimes ?? base?.model3dImpactTimes,
     model3dAbilityAnims: c.model3dAbilityAnims ?? base?.model3dAbilityAnims,
+    model3dAnimSpeed: c.model3dAnimSpeed ?? base?.model3dAnimSpeed,
     idleClipName: c.model3dClips?.idle ?? base?.idleClipName,
     runClipName: c.model3dClips?.run ?? base?.runClipName,
   };
@@ -219,6 +221,7 @@ export function resolveLeaderModel(
           model3dClips: storedBaseChar.model3dClips,
           model3dImpactTimes: storedBaseChar.model3dImpactTimes,
           model3dAbilityAnims: storedBaseChar.model3dAbilityAnims,
+          model3dAnimSpeed: storedBaseChar.model3dAnimSpeed,
         };
       }
     }
@@ -262,6 +265,7 @@ export function resolveLeaderModel(
       model3dClips: storedBaseChar.model3dClips,
       model3dImpactTimes: storedBaseChar.model3dImpactTimes,
       model3dAbilityAnims: storedBaseChar.model3dAbilityAnims,
+      model3dAnimSpeed: storedBaseChar.model3dAnimSpeed,
     };
   }
 

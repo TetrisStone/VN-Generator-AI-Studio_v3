@@ -3,14 +3,18 @@
 // supports per-ability clip + impactTime + melee/ranged approach, and live 3D preview.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Film, Play, RotateCcw, Loader2, Zap, X, Swords, Sparkles, Activity } from 'lucide-react';
+import { Film, Play, RotateCcw, Loader2, Zap, X, Swords, Sparkles, Activity, Gauge } from 'lucide-react';
 import type { AbilityAnimConfig, BattleClipKey, Character } from '../../types';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../../utils/gltfLoader';
 import { ABILITIES } from '../../battle/abilities';
 import {
+  DEFAULT_COMBAT_TIME_SCALE,
   DEFAULT_IMPACT_TIME,
   LOOPING_CLIP_KEYS,
+  MAX_COMBAT_TIME_SCALE,
+  MIN_COMBAT_TIME_SCALE,
   autoMapClipNames,
+  clampCombatTimeScale,
   clampImpactRatio,
   computeCharacterBounds,
   defaultAbilityApproach,
@@ -25,6 +29,7 @@ export interface AnimationConfigPatch {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
 }
 
 export interface Model3dAnimationEditorProps {
@@ -34,6 +39,7 @@ export interface Model3dAnimationEditorProps {
   clips?: Partial<Record<BattleClipKey, string>>;
   impactTimes?: Partial<Record<BattleClipKey, number>>;
   abilityAnims?: Record<string, AbilityAnimConfig>;
+  animSpeed?: number;
   onChange: (patch: AnimationConfigPatch) => void;
 }
 
@@ -77,8 +83,10 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
   clips: clipsOverride,
   impactTimes,
   abilityAnims,
+  animSpeed,
   onChange,
 }) => {
+  const effectiveAnimSpeed = clampCombatTimeScale(animSpeed, DEFAULT_COMBAT_TIME_SCALE);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const loadedModelRef = useRef<THREE.Group | null>(null);
@@ -127,7 +135,7 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
   const playClipPreview = (
     label: string,
     clipName: string | undefined,
-    opts: { looping?: boolean; holdLastFrame?: boolean; impactRatio?: number; inBattle?: boolean } = {}
+    opts: { looping?: boolean; holdLastFrame?: boolean; impactRatio?: number; inBattle?: boolean; speedOverride?: number } = {}
   ) => {
     stopPreviewTimers();
     setPreviewLabel(label);
@@ -142,10 +150,13 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
     if (!clip) return;
 
     const looping = opts.looping ?? false;
+    const previewTimeScale = looping
+      ? 1
+      : clampCombatTimeScale(opts.speedOverride ?? animSpeed, DEFAULT_COMBAT_TIME_SCALE);
     const action = mixer.clipAction(clip);
     action.enabled = true;
     action.reset();
-    action.setEffectiveTimeScale(1);
+    action.setEffectiveTimeScale(previewTimeScale);
     action.setEffectiveWeight(1);
     if (looping) {
       action.setLoop(THREE.LoopRepeat, Infinity);
@@ -166,7 +177,7 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
       impactTimerRef.current = setTimeout(() => {
         setImpactFlash(true);
         flashOffTimerRef.current = setTimeout(() => setImpactFlash(false), 400);
-      }, Math.round(clip.duration * opts.impactRatio * 1000));
+      }, Math.round((clip.duration / previewTimeScale) * opts.impactRatio * 1000));
     }
 
     if (!looping && !opts.holdLastFrame) {
@@ -179,7 +190,7 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
         if (restClip) {
           const restAction = mixer.clipAction(restClip);
           restAction.enabled = true;
-          restAction.reset().setLoop(THREE.LoopRepeat, Infinity).setEffectiveWeight(1);
+          restAction.reset().setEffectiveTimeScale(1).setLoop(THREE.LoopRepeat, Infinity).setEffectiveWeight(1);
           action.crossFadeTo(restAction, 0.18, false);
           restAction.play();
           activeActionRef.current = restAction;
@@ -368,7 +379,28 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
       model3dClips: 'model3dClips' in next ? next.model3dClips : clipsOverride,
       model3dImpactTimes: 'model3dImpactTimes' in next ? next.model3dImpactTimes : impactTimes,
       model3dAbilityAnims: 'model3dAbilityAnims' in next ? next.model3dAbilityAnims : abilityAnims,
+      model3dAnimSpeed: 'model3dAnimSpeed' in next ? next.model3dAnimSpeed : animSpeed,
     });
+  };
+
+  const setAnimSpeedValue = (val: number | undefined, previewAttack = false) => {
+    const nextVal =
+      val === undefined || Math.abs(val - DEFAULT_COMBAT_TIME_SCALE) < 0.001
+        ? undefined
+        : clampCombatTimeScale(val, DEFAULT_COMBAT_TIME_SCALE);
+    emitPatch({ model3dAnimSpeed: nextVal });
+    if (previewAttack) {
+      const sampleKey: BattleClipKey = effectiveMap.attack ? 'attack' : effectiveMap.cast ? 'cast' : 'attack_heavy';
+      const sampleClip = effectiveMap[sampleKey];
+      if (sampleClip) {
+        playClipPreview(SHORT_LABELS[sampleKey].title, sampleClip, {
+          looping: false,
+          impactRatio: resolveImpactTime(sampleKey, impactTimes),
+          inBattle: true,
+          speedOverride: nextVal ?? DEFAULT_COMBAT_TIME_SCALE,
+        });
+      }
+    }
   };
 
   const setClipOverride = (key: BattleClipKey, clipName: string) => {
@@ -409,7 +441,8 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
   const hasCustomOverrides =
     !!(clipsOverride && Object.keys(clipsOverride).length > 0) ||
     !!(impactTimes && Object.keys(impactTimes).length > 0) ||
-    !!(abilityAnims && Object.keys(abilityAnims).length > 0);
+    !!(abilityAnims && Object.keys(abilityAnims).length > 0) ||
+    (animSpeed !== undefined && Math.abs(animSpeed - DEFAULT_COMBAT_TIME_SCALE) > 0.001);
 
   const renderStandardKeyRow = (key: BattleClipKey, withImpactSlider: boolean) => {
     const explicit = clipsOverride?.[key] ?? '';
@@ -470,7 +503,7 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
             />
             <span className="font-mono text-cyan-300 w-24 text-right tabular-nums">
               {Math.round(impactRatio * 100)} %
-              {clipDur > 0 ? ` (${(clipDur * impactRatio).toFixed(2)}s)` : ''}
+              {clipDur > 0 ? ` (${((clipDur / effectiveAnimSpeed) * impactRatio).toFixed(2)}s)` : ''}
             </span>
           </div>
         )}
@@ -492,13 +525,71 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
         {hasCustomOverrides && (
           <button
             type="button"
-            onClick={() => onChange({ model3dClips: undefined, model3dImpactTimes: undefined, model3dAbilityAnims: undefined })}
+            onClick={() =>
+              onChange({
+                model3dClips: undefined,
+                model3dImpactTimes: undefined,
+                model3dAbilityAnims: undefined,
+                model3dAnimSpeed: undefined,
+              })
+            }
             className="text-[11px] px-2.5 py-1 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-600 flex items-center gap-1"
-            title="Alle manuellen Zuordnungen auf Automatik zurücksetzen"
+            title="Alle manuellen Zuordnungen & Tempo auf Automatik zurücksetzen"
           >
             <RotateCcw size={12} /> Alle auf Automatik
           </button>
         )}
+      </div>
+
+      {/* Combat Animation Speed Slider */}
+      <div className="bg-gray-950/80 border border-cyan-900/50 rounded-xl px-3 py-2.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Gauge size={14} className="text-cyan-400 shrink-0" />
+            <div>
+              <div className="text-xs font-semibold text-cyan-200">Kampf-Animationsgeschwindigkeit</div>
+              <div className="text-[10px] text-gray-400">
+                Steuert das Tempo aller Kampf-Aktionen (Angriffe, Fähigkeiten, Treffer, Sieg/Niederlage) inkl. Vorschau.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1">
+            {[1.0, 1.25, 1.75, 2.25, 2.75].map((preset) => {
+              const active = Math.abs(effectiveAnimSpeed - preset) < 0.01;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setAnimSpeedValue(preset, true)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono border transition-colors ${
+                    active
+                      ? 'bg-cyan-600/30 border-cyan-400 text-cyan-200 font-bold'
+                      : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-gray-200 hover:border-gray-500'
+                  }`}
+                  title={preset === DEFAULT_COMBAT_TIME_SCALE ? 'Standard-Kampftempo (1.25×)' : `Auf ${preset.toFixed(2)}× setzen & testen`}
+                >
+                  {preset % 1 === 0 ? `${preset.toFixed(1)}×` : `${preset}×`}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="flex items-center gap-3">
+          <span className="text-[10px] text-gray-500 font-mono w-10">0.5×</span>
+          <input
+            type="range"
+            min={MIN_COMBAT_TIME_SCALE}
+            max={MAX_COMBAT_TIME_SCALE}
+            step={0.05}
+            value={effectiveAnimSpeed}
+            onChange={(e) => setAnimSpeedValue(parseFloat(e.target.value))}
+            className="flex-1 accent-cyan-400"
+          />
+          <span className="text-[10px] text-gray-500 font-mono w-10 text-right">3.0×</span>
+          <span className="font-mono text-xs font-bold text-cyan-300 w-14 text-right tabular-nums">
+            {effectiveAnimSpeed.toFixed(2)}×
+          </span>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -643,7 +734,7 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
                       />
                       <span className="font-mono text-purple-300 w-24 text-right tabular-nums">
                         {Math.round(impactRatio * 100)} %
-                        {clipDur > 0 ? ` (${(clipDur * impactRatio).toFixed(2)}s)` : ''}
+                        {clipDur > 0 ? ` (${((clipDur / effectiveAnimSpeed) * impactRatio).toFixed(2)}s)` : ''}
                       </span>
                       {impactRatio !== DEFAULT_IMPACT_TIME && (
                         <button
@@ -689,6 +780,7 @@ export const CharacterModel3dAnimations: React.FC<{
         clips={character.model3dClips}
         impactTimes={character.model3dImpactTimes}
         abilityAnims={character.model3dAbilityAnims}
+        animSpeed={character.model3dAnimSpeed}
         onChange={(patch) => onChange(patch)}
       />
     </div>

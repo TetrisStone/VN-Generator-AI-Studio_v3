@@ -170,7 +170,14 @@ const AUTO_DETECT_ORDER: BattleClipKey[] = [
 
 const ROOT_NAME_RE = /(?:^|[:|/_])(mixamorig\d*:?)?(hips|root|pelvis|bip01|rootmotion)(?:$|[:|/_])/i;
 const REFERENCE_RUN_SPEED = 3.6;
+export const MIN_COMBAT_TIME_SCALE = 0.5;
+export const MAX_COMBAT_TIME_SCALE = 3.0;
 export const DEFAULT_COMBAT_TIME_SCALE = 1.25;
+
+export function clampCombatTimeScale(raw?: number, fallback = DEFAULT_COMBAT_TIME_SCALE): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.max(MIN_COMBAT_TIME_SCALE, Math.min(MAX_COMBAT_TIME_SCALE, Math.round(raw * 100) / 100));
+}
 
 export interface ClipMappingOptions {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
@@ -499,6 +506,7 @@ export interface BattleAnimatorOptions extends ClipMappingOptions {
   characterName?: string;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
   idle?: string;
   run?: string;
   current?: THREE.AnimationAction | null;
@@ -528,6 +536,7 @@ export class BattleAnimator {
   private characterName: string;
   private impactTimes: Partial<Record<BattleClipKey, number>>;
   private abilityAnims: Record<string, AbilityAnimConfig>;
+  private combatTimeScale: number;
   private onChange?: (action: THREE.AnimationAction | null) => void;
   private missingWarned = new Set<BattleClipKey>();
   private activeCleanups = new Set<() => void>();
@@ -544,6 +553,7 @@ export class BattleAnimator {
     this.characterName = opts.characterName || 'Figur';
     this.impactTimes = opts.model3dImpactTimes || {};
     this.abilityAnims = opts.model3dAbilityAnims || {};
+    this.combatTimeScale = clampCombatTimeScale(opts.model3dAnimSpeed, DEFAULT_COMBAT_TIME_SCALE);
     this.onChange = opts.onChange;
     this.clipMap = autoMapClipNames(
       clips.map((c) => c.name),
@@ -553,6 +563,10 @@ export class BattleAnimator {
         runClipName: opts.run ?? opts.runClipName,
       }
     );
+  }
+
+  getCombatTimeScale(): number {
+    return this.combatTimeScale;
   }
 
   private warnMissingOnce(key: BattleClipKey): void {
@@ -764,7 +778,7 @@ export class BattleAnimator {
     }
 
     let resolvedKey: BattleClipKey | null = this.getClip(key) ? key : null;
-    let timeScale = opts.timeScale ?? DEFAULT_COMBAT_TIME_SCALE;
+    let timeScale = opts.timeScale ?? this.combatTimeScale;
     if (!resolvedKey) {
       this.warnMissingOnce(key);
       if (opts.fallbackKeys) {
@@ -772,7 +786,7 @@ export class BattleAnimator {
           if (this.getClip(fb.key)) {
             resolvedKey = fb.key;
             if (fb.timeScale !== undefined) {
-              timeScale = fb.timeScale * (opts.timeScale ?? DEFAULT_COMBAT_TIME_SCALE);
+              timeScale = fb.timeScale * (opts.timeScale ?? this.combatTimeScale);
             }
             break;
           }
@@ -812,7 +826,7 @@ export class BattleAnimator {
       const overrideClip = this.clips.find((c) => c.name === opts.clipOverride);
       if (overrideClip) {
         const duration = await this.playClipActionAndWait(overrideClip, this.getImpactTime('cast'), {
-          timeScale: DEFAULT_COMBAT_TIME_SCALE,
+          timeScale: this.combatTimeScale,
           fade: opts.fade,
           clampWhenFinished: true,
           onImpact: opts.onImpact,
@@ -828,7 +842,7 @@ export class BattleAnimator {
       if (clip) {
         const ratio = clampImpactRatio(cfg?.impactTime, this.getImpactTime('cast'));
         const duration = await this.playClipActionAndWait(clip, ratio, {
-          timeScale: DEFAULT_COMBAT_TIME_SCALE,
+          timeScale: this.combatTimeScale,
           fade: opts.fade,
           clampWhenFinished: true,
           onImpact: opts.onImpact,

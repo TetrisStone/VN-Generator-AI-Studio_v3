@@ -572,6 +572,7 @@ export const EnemyEditor: React.FC<EnemyEditorProps> = ({ enemies, assets = [], 
           clips={selected.model3dClips}
           impactTimes={selected.model3dImpactTimes}
           abilityAnims={selected.model3dAbilityAnims}
+          animSpeed={selected.model3dAnimSpeed}
           onChange={patch => updateSelected(patch)}
           onClose={() => setAnimModalOpen(false)}
         />

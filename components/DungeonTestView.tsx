@@ -200,6 +200,7 @@ interface StoredGLBConfig {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
 }
 
 interface StoredEnvironmentGLBConfig {
@@ -306,6 +307,7 @@ interface NpcLibraryEntry {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
 }
 
 // One placed NPC/enemy copy standing on a walkable sub-tile of a section
@@ -1083,6 +1085,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         model3dClips: patch.model3dClips,
         model3dImpactTimes: patch.model3dImpactTimes,
         model3dAbilityAnims: patch.model3dAbilityAnims,
+        model3dAnimSpeed: patch.model3dAnimSpeed,
       };
       baseDataCharRef.current = nextChar;
       if (!isProjectModeRef.current) {
@@ -1093,6 +1096,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
               model3dClips: patch.model3dClips,
               model3dImpactTimes: patch.model3dImpactTimes,
               model3dAbilityAnims: patch.model3dAbilityAnims,
+              model3dAnimSpeed: patch.model3dAnimSpeed,
             });
           }
         }).catch(err => console.warn('Could not save base char animation mapping:', err));
@@ -1117,6 +1121,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             model3dClips: patch.model3dClips,
             model3dImpactTimes: patch.model3dImpactTimes,
             model3dAbilityAnims: patch.model3dAbilityAnims,
+            model3dAnimSpeed: patch.model3dAnimSpeed,
           }
         : entry
     );
@@ -3428,6 +3433,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           model3dClips: char.model3dClips,
           model3dImpactTimes: char.model3dImpactTimes,
           model3dAbilityAnims: char.model3dAbilityAnims,
+          model3dAnimSpeed: char.model3dAnimSpeed,
         };
         try {
           await setItem(STORAGE_KEY_CHAR_GLB, charConfig);
@@ -4373,6 +4379,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                 model3dClips: storedGLB.model3dClips,
                 model3dImpactTimes: storedGLB.model3dImpactTimes,
                 model3dAbilityAnims: storedGLB.model3dAbilityAnims,
+                model3dAnimSpeed: storedGLB.model3dAnimSpeed,
               };
             }
           }
@@ -4404,6 +4411,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                     model3dClips: activeModel.model3dClips,
                     model3dImpactTimes: activeModel.model3dImpactTimes,
                     model3dAbilityAnims: activeModel.model3dAbilityAnims,
+                    model3dAnimSpeed: activeModel.model3dAnimSpeed,
                   };
                   if (activeModel.fromProjectCharacter) {
                     baseDataCharRef.current = liveConfig;
@@ -4473,6 +4481,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                   model3dClips: char.model3dClips,
                   model3dImpactTimes: char.model3dImpactTimes,
                   model3dAbilityAnims: char.model3dAbilityAnims,
+                  model3dAnimSpeed: char.model3dAnimSpeed,
                 };
                 baseDataCharRef.current = liveConfig;
                 mountGLBModelRef.current(gltf, {
@@ -7899,11 +7908,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             leaderChar?.model3dAbilityAnims || baseChar?.model3dAbilityAnims
               ? { ...baseChar?.model3dAbilityAnims, ...leaderChar?.model3dAbilityAnims }
               : undefined;
+          const mergedAnimSpeed = leaderChar?.model3dAnimSpeed ?? baseChar?.model3dAnimSpeed;
           return new BattleAnimator(animationMixerRef.current, [...gltfClipsMapRef.current.values()], {
             characterName: leaderChar?.name ?? baseChar?.fileName?.replace(/\.(glb|gltf)$/i, '') ?? 'Anführer',
             model3dClips: mergedClips,
             model3dImpactTimes: mergedImpacts,
             model3dAbilityAnims: mergedAbilities,
+            model3dAnimSpeed: mergedAnimSpeed,
             idle: selectedIdleClipRef.current,
             run: selectedRunClipRef.current,
             current: activeActionRef.current,
@@ -10880,6 +10891,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
               clips={base.model3dClips}
               impactTimes={base.model3dImpactTimes}
               abilityAnims={base.model3dAbilityAnims}
+              animSpeed={base.model3dAnimSpeed}
               onChange={updateBaseCharAnims}
               onClose={() => setAnimModalTarget(null)}
             />
@@ -10895,6 +10907,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             clips={entry.model3dClips}
             impactTimes={entry.model3dImpactTimes}
             abilityAnims={entry.model3dAbilityAnims}
+            animSpeed={entry.model3dAnimSpeed}
             onChange={(patch) => updateNpcLibAnims(entry.id, patch)}
             onClose={() => setAnimModalTarget(null)}
           />

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  chunkOfTile, chunksCanCross, gridToLocal, gridToWorldTile, hasArenaSpaceAtTile,
-  localOf, localToGrid, placeSide, selectArena, type Chunk,
+  chunkOfTile, chunksCanCross, classifyTacticalEnemyRole, gridToLocal, gridToWorldTile, hasArenaSpaceAtTile,
+  localOf, localToGrid, placeEnemiesTactically, placeSide, selectArena, type Chunk,
 } from '../arena';
 import {
   bresenhamLine, chooseRespawnTile, detectEncounter, enemySeesHeroes, hasLineOfSight, selectEnemyGroup,
@@ -240,3 +240,69 @@ test('respawn: newest breadcrumb outside all sight ranges, else oldest', () => {
   assert.deepEqual(chooseRespawnTile(trail, [{ col: 2, row: 0, ini: 4 }]), { col: -6, row: 0 });
   assert.deepEqual(chooseRespawnTile(trail, [{ col: 2, row: 0, ini: 50 }]), { col: -10, row: 0 });
 });
+
+// ---------------------------------------------------------------- tactical enemy formation
+test('classifyTacticalEnemyRole maps archetypes, combat classes, ranged overrides, and tank stats', () => {
+  assert.equal(classifyTacticalEnemyRole({ id: 'g', archetype: 'guard', attackRange: 'melee', def: 26, atk: 14 }), 'tank');
+  assert.equal(classifyTacticalEnemyRole({ id: 'b', archetype: 'boss', attackRange: 'melee', def: 24, atk: 24 }), 'tank');
+  assert.equal(classifyTacticalEnemyRole({ id: 't', combatClass: 'tank', attackRange: 'melee' }), 'tank');
+  assert.equal(classifyTacticalEnemyRole({ id: 'm', archetype: 'brawler', attackRange: 'melee', def: 14, atk: 18 }), 'melee');
+  assert.equal(classifyTacticalEnemyRole({ id: 's', archetype: 'scout', attackRange: 'melee', def: 10, atk: 15 }), 'melee');
+  assert.equal(classifyTacticalEnemyRole({ id: 'r', archetype: 'ranged', attackRange: 'ranged' }), 'ranged');
+  assert.equal(classifyTacticalEnemyRole({ id: 'mg', combatClass: 'mage', attackRange: 'ranged' }), 'ranged');
+  assert.equal(classifyTacticalEnemyRole({ id: 'rb', archetype: 'boss', attackRange: 'ranged' }), 'ranged');
+});
+
+test('placeEnemiesTactically puts tanks front-center then flanks, melees in front when no tank, and ranged in back', () => {
+  // 1 tank + 2 melees + 2 ranged: tank dead center front, melees flanking front, ranged in back row
+  const mixed = placeEnemiesTactically([
+    { id: 'archer1', archetype: 'ranged', attackRange: 'ranged', atk: 19 },
+    { id: 'brawler1', archetype: 'brawler', attackRange: 'melee', maxHp: 90, def: 14, atk: 18 },
+    { id: 'guard1', archetype: 'guard', attackRange: 'melee', maxHp: 115, def: 26, atk: 14 },
+    { id: 'mage1', combatClass: 'mage', attackRange: 'ranged', atk: 22 },
+    { id: 'scout1', archetype: 'scout', attackRange: 'melee', maxHp: 60, def: 10, atk: 15 },
+  ]);
+  assert.deepEqual(mixed.get('guard1'), { row: 0, lane: 1 });
+  assert.deepEqual(mixed.get('brawler1'), { row: 0, lane: 0 });
+  assert.deepEqual(mixed.get('scout1'), { row: 0, lane: 2 });
+  assert.deepEqual(mixed.get('mage1'), { row: 2, lane: 1 });
+  assert.deepEqual(mixed.get('archer1'), { row: 2, lane: 0 });
+
+  // Multiple tanks fill front center -> left -> right
+  const threeTanks = placeEnemiesTactically([
+    { id: 't_low', archetype: 'guard', def: 24, maxHp: 100 },
+    { id: 't_high', archetype: 'guard', def: 32, maxHp: 140 },
+    { id: 't_mid', archetype: 'guard', def: 28, maxHp: 120 },
+  ]);
+  assert.deepEqual(threeTanks.get('t_high'), { row: 0, lane: 1 });
+  assert.deepEqual(threeTanks.get('t_mid'), { row: 0, lane: 0 });
+  assert.deepEqual(threeTanks.get('t_low'), { row: 0, lane: 2 });
+
+  // No tank -> melee attackers step into front row, ranged stay in back row
+  const noTank = placeEnemiesTactically([
+    { id: 'r1', archetype: 'ranged', attackRange: 'ranged', atk: 17 },
+    { id: 'e1', archetype: 'elite', attackRange: 'melee', maxHp: 140, def: 20, atk: 21 },
+    { id: 'b1', archetype: 'brawler', attackRange: 'melee', maxHp: 85, def: 14, atk: 18 },
+  ]);
+  assert.deepEqual(noTank.get('e1'), { row: 0, lane: 1 });
+  assert.deepEqual(noTank.get('b1'), { row: 0, lane: 0 });
+  assert.deepEqual(noTank.get('r1'), { row: 2, lane: 1 });
+
+  // Full 6-enemy group: zero collisions, overflow melee takes middle center behind tank
+  const fullSix = placeEnemiesTactically([
+    { id: 'tank', archetype: 'guard', def: 30, maxHp: 130 },
+    { id: 'm1', archetype: 'elite', maxHp: 140, def: 20, atk: 22 },
+    { id: 'm2', archetype: 'brawler', maxHp: 90, def: 14, atk: 18 },
+    { id: 'm3', archetype: 'scout', maxHp: 60, def: 10, atk: 15 },
+    { id: 'r1', archetype: 'ranged', attackRange: 'ranged', atk: 20 },
+    { id: 'r2', archetype: 'ranged', attackRange: 'ranged', atk: 16 },
+  ]);
+  assert.equal(new Set([...fullSix.values()].map(p => `${p.row},${p.lane}`)).size, 6);
+  assert.deepEqual(fullSix.get('tank'), { row: 0, lane: 1 });
+  assert.deepEqual(fullSix.get('m1'), { row: 0, lane: 0 });
+  assert.deepEqual(fullSix.get('m2'), { row: 0, lane: 2 });
+  assert.deepEqual(fullSix.get('m3'), { row: 1, lane: 1 });
+  assert.deepEqual(fullSix.get('r1'), { row: 2, lane: 1 });
+  assert.deepEqual(fullSix.get('r2'), { row: 2, lane: 0 });
+});
+

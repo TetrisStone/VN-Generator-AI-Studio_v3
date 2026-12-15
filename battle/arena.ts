@@ -4,6 +4,7 @@
 // and doorApproachTile): chunk cellX owns world sub-tiles cellX*3 + {-1,0,1}.
 //   cellX = floor((col + 1) / 3),  local i = col - cellX*3 + 1  (0..2)
 // Same for row / cellZ / j.
+import type { AttackRange, EnemyArchetype, HeroCombatClass } from '../types';
 import type { GridPos, Side } from './types';
 import type { Tile } from './detection';
 import { edgeKey } from '../utils/dungeonPathfinding';
@@ -246,5 +247,121 @@ export function placeSide(entries: PlacementEntry[], side: Side, arena: Arena): 
     taken.add(key(chosen));
     result.set(e.id, chosen);
   }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Tactical enemy starting formation (pre-Round-1 positioning on the 3x3 grid)
+// ---------------------------------------------------------------------------
+
+export type TacticalEnemyRole = 'tank' | 'melee' | 'ranged';
+
+export interface TacticalEnemyPlacementInput {
+  id: string;
+  archetype?: EnemyArchetype;
+  combatClass?: HeroCombatClass;
+  attackRange?: AttackRange;
+  abilityId?: string;
+  def?: number;
+  maxHp?: number;
+  atk?: number;
+}
+
+/**
+ * Classifies an enemy into its tactical starting row bucket:
+ * - `'ranged'`: archers, mages, strategists, or any ranged attacker -> back row (`row: 2`)
+ * - `'tank'`: guards, tank class, shieldwall users, melee bosses, or high-DEF frontline anchors -> front center (`row: 0`)
+ * - `'melee'`: brawlers, elites, melee scouts/fighters -> front row (`row: 0`) when free (or flanks), overflow middle (`row: 1`)
+ */
+export function classifyTacticalEnemyRole(e: TacticalEnemyPlacementInput): TacticalEnemyRole {
+  if (
+    e.attackRange === 'ranged' ||
+    e.archetype === 'ranged' ||
+    e.combatClass === 'mage' ||
+    e.combatClass === 'strategist'
+  ) {
+    return 'ranged';
+  }
+  const def = e.def ?? 0;
+  const atk = e.atk ?? 0;
+  if (
+    e.archetype === 'guard' ||
+    e.combatClass === 'tank' ||
+    e.abilityId === 'shieldwall' ||
+    e.archetype === 'boss' ||
+    (def >= 24 && def >= atk)
+  ) {
+    return 'tank';
+  }
+  return 'melee';
+}
+
+const CENTER_FIRST_LANES = [1, 0, 2] as const;
+
+/**
+ * Assigns tactical 3x3 starting positions for enemies before Round 1 begins:
+ * - Tanks anchor front row (`row: 0`), preferring center (`lane: 1`), then left (`0`) and right (`2`).
+ * - Melee attackers take remaining front-row tiles (taking center if no tank is present), overflowing into middle (`row: 1`), then back (`row: 2`).
+ * - Ranged attackers & mages start in the back row (`row: 2`, center -> left -> right), overflowing into middle (`row: 1`), then front (`row: 0`).
+ */
+export function placeEnemiesTactically(
+  enemies: ReadonlyArray<TacticalEnemyPlacementInput>
+): Map<string, GridPos> {
+  const tanks: TacticalEnemyPlacementInput[] = [];
+  const melees: TacticalEnemyPlacementInput[] = [];
+  const rangeds: TacticalEnemyPlacementInput[] = [];
+
+  for (const e of enemies) {
+    const role = classifyTacticalEnemyRole(e);
+    if (role === 'tank') tanks.push(e);
+    else if (role === 'ranged') rangeds.push(e);
+    else melees.push(e);
+  }
+
+  tanks.sort(
+    (a, b) =>
+      (b.def ?? 0) - (a.def ?? 0) ||
+      (b.maxHp ?? 0) - (a.maxHp ?? 0) ||
+      a.id.localeCompare(b.id)
+  );
+  melees.sort(
+    (a, b) =>
+      ((b.maxHp ?? 0) + (b.def ?? 0) * 2) - ((a.maxHp ?? 0) + (a.def ?? 0) * 2) ||
+      (b.atk ?? 0) - (a.atk ?? 0) ||
+      a.id.localeCompare(b.id)
+  );
+  rangeds.sort(
+    (a, b) =>
+      (b.atk ?? 0) - (a.atk ?? 0) ||
+      a.id.localeCompare(b.id)
+  );
+
+  const taken = new Set<string>();
+  const result = new Map<string, GridPos>();
+
+  const assign = (
+    list: ReadonlyArray<TacticalEnemyPlacementInput>,
+    rowOrder: ReadonlyArray<number>
+  ) => {
+    for (const e of list) {
+      let placed: GridPos | null = null;
+      outer: for (const row of rowOrder) {
+        for (const lane of CENTER_FIRST_LANES) {
+          const k = `${row},${lane}`;
+          if (!taken.has(k)) {
+            placed = { row, lane };
+            taken.add(k);
+            break outer;
+          }
+        }
+      }
+      if (placed) result.set(e.id, placed);
+    }
+  };
+
+  assign(tanks, [0, 1, 2]);
+  assign(melees, [0, 1, 2]);
+  assign(rangeds, [2, 1, 0]);
+
   return result;
 }

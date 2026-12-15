@@ -131,6 +131,8 @@ export interface EnemyTemplate {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  /** Playback speed multiplier for one-shot combat animations (0.5..3.0, default 1.25) */
+  model3dAnimSpeed?: number;
   /** Finisher videos (RG 18 = Execute, Explicit = Finish) as Executer or Victim */
   battleVideos?: BattleVideoConfig;
   updatedAt?: number;
@@ -228,6 +230,8 @@ export interface Character {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  /** Playback speed multiplier for one-shot combat animations (0.5..3.0, default 1.25) */
+  model3dAnimSpeed?: number;
 
   // 2D Live Skeletal Rig (.rigby) for Visual Novel & Village Dialogues
   rig2dSrc?: string | null;
@@ -743,6 +747,7 @@ export interface DungeonNpcLibraryEntry {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
 }
 
 export type DungeonNpcBehaviorMode = 'idle' | 'sit' | 'wander' | 'patrol';
@@ -823,6 +828,7 @@ export interface DungeonBaseGLB {
   model3dClips?: Partial<Record<BattleClipKey, string>>;
   model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
   model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+  model3dAnimSpeed?: number;
   showLeftWall?: boolean; // wall/door layout toggles
   showUpperWall?: boolean;
   showLeftDoor?: boolean;

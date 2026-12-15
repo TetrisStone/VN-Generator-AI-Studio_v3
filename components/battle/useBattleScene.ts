@@ -6,7 +6,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import type { AbilityAnimConfig, AbilityElement, AssetItem, BattleClipKey, BattleVideoConfig, Character, EnemyTemplate, FormationSlotPos } from '../../types';
 import { matchBattleFinisherVideos } from '../../utils/assetUtils';
 import { chooseRespawnTile, detectEncounter, hasLineOfSight, selectEnemyGroup, tileDist, type EnemyCandidate, type Encounter, type Tile } from '../../battle/detection';
-import { chunksCanCross, gridToWorldTile, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
+import { chunksCanCross, gridToWorldTile, placeEnemiesTactically, placeSide, selectArena, type Arena, type Chunk } from '../../battle/arena';
 import {
   abilityOf, actionUnavailableReason, actorHasOptions, applyAction, applySparkFinisherChoice, canAct, createBattle, endTurn, enemyTurnOrder, getCombatant,
   hasAnyValidAction, needsSingleTarget, resolvePostBattlePartyState, startTurn, validMoveTiles, validTargets, enemyPersistence,
@@ -74,6 +74,7 @@ export interface BattleBridge {
     model3dClips?: Partial<Record<BattleClipKey, string>>;
     model3dImpactTimes?: Partial<Record<BattleClipKey, number>>;
     model3dAbilityAnims?: Record<string, AbilityAnimConfig>;
+    model3dAnimSpeed?: number;
   }>;
   figures(): PlacedFigureLike[];
   figureHolder(id: string): THREE.Object3D | undefined;
@@ -322,11 +323,19 @@ export class BattleDirector {
       .map(n => ({ id: n.id, col: n.col, row: n.row, ini: this.enemyStats(n).ini, groupId: n.groupId || undefined, fig: n }));
   }
 
+  private resolveEnemyTemplateId(n: PlacedFigureLike): string | undefined {
+    return n.enemyTemplateId ??
+      (n.libraryId?.startsWith('enemy_tpl_') ? n.libraryId.slice('enemy_tpl_'.length) : undefined);
+  }
+
+  private resolveEnemyTemplate(n: PlacedFigureLike): EnemyTemplate | undefined {
+    const tplId = this.resolveEnemyTemplateId(n);
+    return tplId ? this.b.enemies?.().find(x => x.id === tplId) : undefined;
+  }
+
   private enemyStats(n: PlacedFigureLike) {
-    if (n.enemyTemplateId) {
-      const tpl = this.b.enemies?.().find(x => x.id === n.enemyTemplateId);
-      if (tpl) return resolveEnemyStats(tpl.battleStats);
-    }
+    const tpl = this.resolveEnemyTemplate(n);
+    if (tpl) return resolveEnemyStats(tpl.battleStats);
     const c = n.characterId ? this.b.characters().find(x => x.id === n.characterId) : undefined;
     return resolveEnemyStats(c?.battleStats);
   }
@@ -491,7 +500,23 @@ export class BattleDirector {
     const members = party.memberTiles(leaderTile);
     const nearest = (t: Tile) => Math.min(...members.map(m => tileDist(m, t)));
     const enemiesSorted = [...group].sort((a, b) => nearest(a) - nearest(b) || a.id.localeCompare(b.id));
-    const enemyPos = placeSide(enemiesSorted.map(e => ({ id: e.id, col: e.col, row: e.row })), 'enemy', arena);
+    const enemyResolved = enemiesSorted.map(e => {
+      const tpl = this.resolveEnemyTemplate(e.fig);
+      const stats = this.enemyStats(e.fig);
+      return { e, tpl, stats };
+    });
+    const enemyPos = placeEnemiesTactically(
+      enemyResolved.map(({ e, tpl, stats }) => ({
+        id: e.id,
+        archetype: tpl?.archetype,
+        combatClass: stats.combatClass,
+        attackRange: stats.attackRange,
+        abilityId: stats.abilityId,
+        def: stats.def,
+        maxHp: stats.maxHp,
+        atk: stats.atk,
+      }))
+    );
 
     // --- engine state
     const es = this.b.enemyState();
@@ -512,14 +537,11 @@ export class BattleDirector {
       });
     }
     this.involvedEnemyOrigins = [];
-    for (const e of enemiesSorted) {
-      const stats = this.enemyStats(e.fig);
+    for (const { e, stats } of enemyResolved) {
       this.involvedEnemyOrigins.push({ col: e.col, row: e.row, ini: stats.ini });
-      const resolvedEnemyTplId =
-        e.fig.enemyTemplateId ??
-        (e.fig.libraryId?.startsWith('enemy_tpl_') ? e.fig.libraryId.slice('enemy_tpl_'.length) : undefined);
+      const resolvedEnemyTplId = this.resolveEnemyTemplateId(e.fig);
       inits.push({
-        id: e.id, name: this.b.figureName(e.fig), side: 'enemy', stats, pos: enemyPos.get(e.id) ?? { row: 2, lane: 1 },
+        id: e.id, name: this.b.figureName(e.fig), side: 'enemy', stats, pos: enemyPos.get(e.id) ?? { row: 0, lane: 1 },
         kraft: es[`${did}:${e.id}`]?.kraft, placementId: e.id, characterId: e.fig.characterId, enemyTemplateId: resolvedEnemyTplId,
       });
     }
@@ -553,9 +575,8 @@ export class BattleDirector {
       });
     }
     const chars = this.b.characters();
-    const enemyTemplates = this.b.enemies?.() ?? [];
     const npcLib = this.b.npcLibrary();
-    for (const e of enemiesSorted) {
+    for (const { e, tpl: linkedEnemyTpl } of enemyResolved) {
       let root = this.b.figureHolder(e.id);
       let temp = false;
       if (!root) {
@@ -575,9 +596,6 @@ export class BattleDirector {
       }
       const libEntry = npcLib.find(x => x.id === e.fig.libraryId);
       const linkedChar = e.fig.characterId ? chars.find(c => c.id === e.fig.characterId) : undefined;
-      const linkedEnemyTpl = e.fig.enemyTemplateId
-        ? enemyTemplates.find(t => t.id === e.fig.enemyTemplateId)
-        : undefined;
       const mergedClips =
         libEntry?.model3dClips || linkedChar?.model3dClips || linkedEnemyTpl?.model3dClips
           ? { ...libEntry?.model3dClips, ...linkedChar?.model3dClips, ...linkedEnemyTpl?.model3dClips }
@@ -590,11 +608,14 @@ export class BattleDirector {
         libEntry?.model3dAbilityAnims || linkedChar?.model3dAbilityAnims || linkedEnemyTpl?.model3dAbilityAnims
           ? { ...libEntry?.model3dAbilityAnims, ...linkedChar?.model3dAbilityAnims, ...linkedEnemyTpl?.model3dAbilityAnims }
           : undefined;
+      const mergedAnimSpeed =
+        linkedEnemyTpl?.model3dAnimSpeed ?? linkedChar?.model3dAnimSpeed ?? libEntry?.model3dAnimSpeed;
       const animator = new BattleAnimator(ud.mixer ?? null, ud.clips ?? [], {
         characterName: this.b.figureName(e.fig),
         model3dClips: mergedClips,
         model3dImpactTimes: mergedImpacts,
         model3dAbilityAnims: mergedAbilities,
+        model3dAnimSpeed: mergedAnimSpeed,
         current: ud.idleAction ?? null,
         onChange: (a) => { ud.idleAction = a; },
       });

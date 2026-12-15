@@ -6,8 +6,12 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import {
   BattleAnimator,
+  DEFAULT_COMBAT_TIME_SCALE,
   DEFAULT_IMPACT_TIME,
+  MAX_COMBAT_TIME_SCALE,
+  MIN_COMBAT_TIME_SCALE,
   autoMapClipNames,
+  clampCombatTimeScale,
   clampImpactRatio,
   computeCharacterBounds,
   defaultAbilityApproach,
@@ -374,4 +378,52 @@ test('autoMapClipNames maps sit and walk cleanly without false positives or stea
   assert.equal(noSit.sit, undefined);
   assert.equal(noSit.idle, 'Idle');
 });
+
+test('clampCombatTimeScale defaults and clamps into [MIN_COMBAT_TIME_SCALE, MAX_COMBAT_TIME_SCALE]', () => {
+  assert.equal(clampCombatTimeScale(undefined), DEFAULT_COMBAT_TIME_SCALE);
+  assert.equal(clampCombatTimeScale(Number.NaN), DEFAULT_COMBAT_TIME_SCALE);
+  assert.equal(clampCombatTimeScale(0.1), MIN_COMBAT_TIME_SCALE);
+  assert.equal(clampCombatTimeScale(9.9), MAX_COMBAT_TIME_SCALE);
+  assert.equal(clampCombatTimeScale(2.25), 2.25);
+});
+
+test('BattleAnimator applies custom model3dAnimSpeed to one-shot combat and ability animations', async () => {
+  const root = new THREE.Group();
+  const mixer = new THREE.AnimationMixer(root);
+  const atkClip = new THREE.AnimationClip('Attack_Slash', 0.1, []);
+  const whirlClip = new THREE.AnimationClip('Whirl_Spin', 0.1, []);
+
+  const defaultAnim = new BattleAnimator(mixer, [atkClip, whirlClip], { characterName: 'StandardHeld' });
+  assert.equal(defaultAnim.getCombatTimeScale(), DEFAULT_COMBAT_TIME_SCALE);
+  defaultAnim.dispose();
+
+  const fastMixer = new THREE.AnimationMixer(new THREE.Group());
+  const fastAnim = new BattleAnimator(fastMixer, [atkClip, whirlClip], {
+    characterName: 'TurboHeld',
+    model3dAnimSpeed: 2.5,
+    model3dAbilityAnims: {
+      whirl: { clip: 'Whirl_Spin', impactTime: 0.5, approach: 'melee' },
+    },
+  });
+  assert.equal(fastAnim.getCombatTimeScale(), 2.5);
+
+  const atkPromise = fastAnim.playOnceAndWait('attack');
+  const atkAction = fastAnim.current!;
+  assert.equal(atkAction.getEffectiveTimeScale(), 2.5);
+  fastMixer.dispatchEvent({ type: 'finished', action: atkAction, direction: 1 });
+  const atkRes = await atkPromise;
+  assert.equal(atkRes.played, true);
+  assert.ok(Math.abs(atkRes.duration - 0.04) < 1e-6, `expected 0.1 / 2.5 = 0.04s, got ${atkRes.duration}`);
+
+  const abilityPromise = fastAnim.playAbilityOnceAndWait('whirl');
+  const abilityAction = fastAnim.current!;
+  assert.equal(abilityAction.getEffectiveTimeScale(), 2.5);
+  fastMixer.dispatchEvent({ type: 'finished', action: abilityAction, direction: 1 });
+  const abilityRes = await abilityPromise;
+  assert.equal(abilityRes.played, true);
+  assert.ok(Math.abs(abilityRes.duration - 0.04) < 1e-6, `expected 0.1 / 2.5 = 0.04s, got ${abilityRes.duration}`);
+
+  fastAnim.dispose();
+});
+
 
