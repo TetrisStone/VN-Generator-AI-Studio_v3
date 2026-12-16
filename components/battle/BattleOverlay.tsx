@@ -1,8 +1,10 @@
 // Battle HUD v2: Shared AP (+ Strategist carryover), active 0-AP Spark actions,
 // 3x3 Move/Swap, Shieldwall intercept % preview, distance/cover/hard-hit preview, floaters.
-import React, { useEffect, useState } from 'react';
-import { Ban, Film, Shield, SkipForward, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move, Volume2, VolumeX } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Ban, Film, Shield, SkipForward, Swords, Zap, Sparkles, Heart, Skull, Hourglass, Move, Volume2, VolumeX, User } from 'lucide-react';
+import { AsyncImage } from '../ui/AsyncImage';
 import { AsyncVideo } from '../ui/AsyncVideo';
+import type { Character, EnemyTemplate } from '../../types';
 import {
   abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
   previewDamage, shieldwallInterceptChance,
@@ -85,55 +87,203 @@ function StatusTag({ c, s }: { c: Combatant; s: BattleState }) {
   return null;
 }
 
-/** Small nameplate floating above each figure */
-function Nameplate({ c, s, x, y, isTarget, isSelected, preview, onEnter, onLeave, onClick }: {
-  c: Combatant; s: BattleState; x: number; y: number; isTarget: boolean; isSelected: boolean;
-  preview: string | null; onEnter: () => void; onLeave: () => void; onClick: () => void;
-}) {
-  if (c.status === 'defeated') return null;
-  const enemy = c.side === 'enemy';
-  const ring = isSelected ? 'border-sky-300 shadow-sky-500/40' : isTarget ? 'border-yellow-300 shadow-yellow-500/40' : enemy ? 'border-orange-500/50' : 'border-cyan-500/50';
+const ENEMY_BADGE_STYLES = [
+  { bg: 'bg-rose-600', border: 'border-rose-300', text: 'text-white', ring: 'ring-rose-400/80', dot: '#fb7185' },
+  { bg: 'bg-amber-500', border: 'border-amber-200', text: 'text-black', ring: 'ring-amber-400/80', dot: '#fbbf24' },
+  { bg: 'bg-violet-600', border: 'border-violet-300', text: 'text-white', ring: 'ring-violet-400/80', dot: '#a78bfa' },
+  { bg: 'bg-sky-500', border: 'border-sky-200', text: 'text-black', ring: 'ring-sky-400/80', dot: '#38bdf8' },
+  { bg: 'bg-emerald-500', border: 'border-emerald-200', text: 'text-black', ring: 'ring-emerald-400/80', dot: '#34d399' },
+  { bg: 'bg-pink-500', border: 'border-pink-200', text: 'text-white', ring: 'ring-pink-400/80', dot: '#f472b6' },
+];
+
+const enemyTagLetter = (idx: number): string =>
+  idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1);
+
+const normalizePortraitKey = (s: string): string =>
+  s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+function resolveCombatantPortrait(
+  c: Combatant,
+  characters?: Character[],
+  enemies?: EnemyTemplate[]
+): string | null {
+  if (c.side === 'hero') {
+    if (c.characterId && characters) {
+      const ch = characters.find(x => x.id === c.characterId);
+      if (ch?.imageSrc) return ch.imageSrc;
+      if (ch?.mapSpriteSrc) return ch.mapSpriteSrc;
+    }
+    if (characters) {
+      const norm = normalizePortraitKey(c.name);
+      const ch = characters.find(x => normalizePortraitKey(x.name) === norm);
+      if (ch?.imageSrc) return ch.imageSrc;
+      if (ch?.mapSpriteSrc) return ch.mapSpriteSrc;
+    }
+    return null;
+  }
+  if (c.enemyTemplateId && enemies) {
+    const en = enemies.find(x => x.id === c.enemyTemplateId);
+    if (en?.portraitSrc) return en.portraitSrc;
+  }
+  if (c.characterId && characters) {
+    const ch = characters.find(x => x.id === c.characterId);
+    if (ch?.imageSrc) return ch.imageSrc;
+    if (ch?.mapSpriteSrc) return ch.mapSpriteSrc;
+  }
+  if (enemies) {
+    const norm = normalizePortraitKey(c.name);
+    const en = enemies.find(x => normalizePortraitKey(x.name) === norm);
+    if (en?.portraitSrc) return en.portraitSrc;
+  }
+  return null;
+}
+
+const LANE_LABEL_DE = ['Links', 'Mitte', 'Rechts'];
+
+/** Tiny 3x3 tactical position dot grid showing where an enemy stands on its side (Row 0 = front/left) */
+function MiniGridPos({ row, lane, accentColor }: { row: number; lane: number; accentColor: string }) {
   return (
     <div
-      className={`absolute -translate-x-1/2 -translate-y-full pointer-events-auto cursor-pointer select-none bg-gray-950/85 backdrop-blur-sm border rounded-lg px-2 py-1 shadow-lg ${ring}`}
-      style={{ left: x, top: y, width: 136 }}
+      className="grid grid-cols-3 gap-[2px] p-[3px] rounded bg-black/60 border border-white/10 shrink-0"
+      title={`Position: Reihe ${row + 1} (${row === 0 ? 'Vorne' : row === 1 ? 'Mitte' : 'Hinten'}) · ${LANE_LABEL_DE[lane] ?? ''}`}
+    >
+      {[0, 1, 2].map(l =>
+        [0, 1, 2].map(r => {
+          const active = r === row && l === lane;
+          return (
+            <span
+              key={`${r}-${l}`}
+              className="w-[4px] h-[4px] rounded-[1px] block"
+              style={{
+                background: active ? accentColor : r === 0 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.10)',
+                boxShadow: active ? `0 0 4px ${accentColor}` : undefined,
+              }}
+            />
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+/** Minimalist 3D battlefield marker above an enemy (tiny A/B/C badge + thin HP/Kraft bars, zero visual clutter) */
+function EnemyMiniTag({
+  c,
+  tag,
+  badgeIdx,
+  x,
+  y,
+  isTarget,
+  isHovered,
+  preview,
+  onEnter,
+  onLeave,
+  onClick,
+}: {
+  c: Combatant;
+  tag: string;
+  badgeIdx: number;
+  x: number;
+  y: number;
+  isTarget: boolean;
+  isHovered: boolean;
+  preview: string | null;
+  onEnter: () => void;
+  onLeave: () => void;
+  onClick: () => void;
+}) {
+  if (c.status === 'defeated') return null;
+  const style = ENEMY_BADGE_STYLES[badgeIdx % ENEMY_BADGE_STYLES.length];
+  return (
+    <div
+      className={`absolute -translate-x-1/2 -translate-y-full pointer-events-auto cursor-pointer select-none flex flex-col items-center transition-transform duration-150 ${
+        isHovered ? 'scale-110 z-20' : isTarget ? 'scale-105 z-10' : 'z-0'
+      }`}
+      style={{ left: x, top: y }}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       onClick={onClick}
     >
-      <div className="flex items-center justify-between gap-1">
-        <span className={`text-[10px] font-bold truncate ${enemy ? 'text-orange-200' : c.isSpark ? 'text-amber-200' : 'text-cyan-100'}`}>{c.name}</span>
-        <StatusTag c={c} s={s} />
+      <div
+        className={`flex items-center gap-1 px-1 py-0.5 rounded-md bg-gray-950/80 backdrop-blur-[2px] border shadow-md transition-all ${
+          isHovered
+            ? 'border-yellow-300 shadow-[0_0_12px_rgba(253,224,71,0.65)]'
+            : isTarget
+              ? 'border-yellow-400/80 shadow-[0_0_8px_rgba(250,204,21,0.4)]'
+              : 'border-white/15'
+        }`}
+      >
+        <span
+          className={`w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black leading-none border shrink-0 ${style.bg} ${style.border} ${style.text}`}
+        >
+          {tag}
+        </span>
+        <div className="w-11 space-y-[2px]">
+          <Bar value={c.hp} max={c.stats.maxHp} color={c.status === 'dizzy' ? '#a3a3a3' : '#ef4444'} height={4} />
+          {c.stats.maxKraft > 0 && (
+            <Bar value={c.kraft} max={c.stats.maxKraft} color="#f59e0b" height={3} />
+          )}
+        </div>
       </div>
-      <div className="flex items-center gap-1 mt-0.5">
-        <Heart size={9} className="text-rose-400 shrink-0" />
-        <Bar value={c.hp} max={c.stats.maxHp} color={c.status === 'dizzy' ? '#a3a3a3' : enemy ? '#ef4444' : '#22c55e'} />
-        <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.hp}/{c.stats.maxHp}</span>
-      </div>
-      {enemy && c.stats.maxKraft > 0 && (
-        <div className="flex items-center gap-1 mt-0.5">
-          <Zap size={9} className="text-amber-300 shrink-0" />
-          <Bar value={c.kraft} max={c.stats.maxKraft} color="#f59e0b" height={5} />
-          <span className="text-[9px] text-gray-300 tabular-nums w-11 text-right">{c.kraft}/{c.stats.maxKraft}</span>
+      {(c.status === 'dizzy' || c.damageFactor < 1 || (c.statuses && c.statuses.length > 0)) && (
+        <div className="flex items-center justify-center gap-0.5 mt-0.5">
+          {c.status === 'dizzy' && (
+            <span className="text-[8px] font-black px-1 rounded bg-yellow-500/90 text-black leading-tight">WANKT</span>
+          )}
+          {c.damageFactor < 1 && c.status !== 'dizzy' && (
+            <span className="text-[8px] font-bold px-1 rounded bg-sky-900/90 border border-sky-400/70 text-sky-200 leading-tight flex items-center gap-0.5">
+              <Shield size={8} />
+            </span>
+          )}
+          {c.statuses?.map(st => {
+            const b = STATUS_BADGE[st.kind];
+            return (
+              <span key={st.kind} className={`text-[7px] font-bold px-1 rounded border leading-tight ${b.cls}`}>
+                {b.label}
+              </span>
+            );
+          })}
         </div>
       )}
-      {c.isSpark && c.stats.maxKraft > 0 && (
-        <>
-          <div className="flex items-center gap-1 mt-0.5" title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)">
-            <Heart size={9} className={c.kraft < SPARK_HEAL_COST ? 'text-rose-400 shrink-0' : 'text-emerald-400 shrink-0'} />
-            <Bar value={c.kraft} max={c.stats.maxKraft} color={c.kraft < SPARK_HEAL_COST ? '#f43f5e' : '#10b981'} height={4} />
-            <span className="text-[9px] text-emerald-200 tabular-nums w-11 text-right">{c.kraft}%</span>
-          </div>
-          <div className="flex items-center gap-1 mt-0.5" title="Kraftentzugs-Leiste (+30 % bei Execute)">
-            <Zap size={9} className={c.drainKraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
-            <Bar value={c.drainKraft} max={c.stats.maxKraft} color={c.drainKraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={4} />
-            <span className="text-[9px] text-amber-200 tabular-nums w-11 text-right">{c.drainKraft}%</span>
-          </div>
-        </>
-      )}
-      <StatusBadges statuses={c.statuses} />
       {preview && (
-        <div className={`mt-1 text-center text-[10px] font-extrabold rounded px-1 py-0.5 leading-tight ${preview.startsWith('GNADEN') ? 'bg-rose-600 text-white' : 'bg-yellow-400 text-black'}`}>
+        <div
+          className={`mt-1 text-center text-[10px] font-extrabold rounded px-1.5 py-0.5 leading-tight whitespace-nowrap shadow-lg ${
+            preview.startsWith('GNADEN') ? 'bg-rose-600 text-white' : 'bg-yellow-400 text-black'
+          }`}
+        >
+          {preview}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Ultra-clean hero floating indicator: invisible in normal state, only shows target preview or dizzy tag */
+function HeroMiniOverlay({
+  c,
+  x,
+  y,
+  preview,
+}: {
+  c: Combatant;
+  x: number;
+  y: number;
+  preview: string | null;
+}) {
+  if (c.status === 'defeated') return null;
+  if (!preview && c.status !== 'dizzy') return null;
+  return (
+    <div
+      className="absolute -translate-x-1/2 -translate-y-full pointer-events-none select-none flex flex-col items-center gap-0.5 z-20"
+      style={{ left: x, top: y }}
+    >
+      {c.status === 'dizzy' && (
+        <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-yellow-400/95 text-black shadow-md">
+          WANKT · {Math.round((c.recovery / DIZZY_RECOVERY_TARGET) * 100)}%
+        </span>
+      )}
+      {preview && (
+        <div className="text-center text-[10px] font-extrabold rounded px-1.5 py-0.5 leading-tight whitespace-nowrap bg-emerald-400 text-black shadow-lg">
           {preview}
         </div>
       )}
@@ -199,7 +349,17 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
   return `${dmg} Sch.${extra} · ${ap} AP`;
 }
 
-export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
+export function BattleOverlay({
+  ui,
+  api,
+  characters,
+  enemies: enemyTemplates,
+}: {
+  ui: BattleUi;
+  api: BattleApi;
+  characters?: Character[];
+  enemies?: EnemyTemplate[];
+}) {
   const [sfxMuted, setSfxMuted] = useState(() => isBattleSfxMuted());
   useEffect(() => {
     const onMuteChanged = (e: Event) => {
@@ -212,6 +372,14 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
 
   const s = ui.state;
   const heroes = s ? s.combatants.filter(c => c.side === 'hero') : [];
+  const enemyList = s ? s.combatants.filter(c => c.side === 'enemy') : [];
+  const enemyMetaById = useMemo(() => {
+    const map = new Map<string, { tag: string; idx: number }>();
+    enemyList.forEach((en, idx) => {
+      map.set(en.id, { tag: enemyTagLetter(idx), idx });
+    });
+    return map;
+  }, [enemyList]);
   const actor = s && ui.selectedId ? getCombatant(s, ui.selectedId) : undefined;
   const ability = actor && !actor.isSpark ? abilityOf(actor) : undefined;
   const playerTurn = s?.turn === 'hero';
@@ -280,24 +448,41 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
 
       {s && ui.active && (
         <>
-          {/* Nameplates */}
+          {/* Minimal 3D battlefield markers (enemies: tiny A/B/C badge + thin bars; heroes: clean / preview-only) */}
           {s.combatants.map(c => {
             const a = ui.anchors[c.id];
             if (!a) return null;
             const isTarget = ui.validTargetIds.includes(c.id);
+            const isHovered = ui.hoveredId === c.id;
+            const preview = isTarget && ui.hoverTargetId === c.id
+              ? previewText(s, ui.selectedId, ui.actionId, c.id)
+              : null;
+            if (c.side === 'hero') {
+              return (
+                <HeroMiniOverlay
+                  key={c.id}
+                  c={c}
+                  x={a.x}
+                  y={a.y}
+                  preview={preview}
+                />
+              );
+            }
+            const meta = enemyMetaById.get(c.id) ?? { tag: '?', idx: 0 };
             return (
-              <Nameplate
+              <EnemyMiniTag
                 key={c.id}
                 c={c}
-                s={s}
+                tag={meta.tag}
+                badgeIdx={meta.idx}
                 x={a.x}
                 y={a.y}
                 isTarget={isTarget}
-                isSelected={ui.selectedId === c.id}
-                preview={isTarget && ui.hoverTargetId === c.id ? previewText(s, ui.selectedId, ui.actionId, c.id) : null}
-                onEnter={() => api.hoverTarget(c.id)}
-                onLeave={() => api.hoverTarget(null)}
-                onClick={() => (isTarget ? api.chooseTarget(c.id) : api.selectActor(c.id))}
+                isHovered={isHovered}
+                preview={preview}
+                onEnter={() => api.hoverCombatant(c.id)}
+                onLeave={() => api.hoverCombatant(null)}
+                onClick={() => (isTarget ? api.chooseTarget(c.id) : undefined)}
               />
             );
           })}
@@ -380,57 +565,225 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
             )}
           </div>
 
-          {/* Bottom-left: party list */}
-          <div className="absolute left-3 bottom-3 w-64 pointer-events-auto space-y-1.5">
+          {/* Bottom-left: Classic RPG Party Portrait Cards */}
+          <div className="absolute left-3 bottom-3 w-[276px] pointer-events-auto space-y-1.5">
             {heroes.map(h => {
               const selectable = playerTurn && ui.inputEnabled && canAct(h, s);
               const isTarget = playerTurn && ui.inputEnabled && ui.validTargetIds.includes(h.id);
+              const isSelected = ui.selectedId === h.id;
+              const isHovered = ui.hoveredId === h.id;
               const targetPreview = isTarget && ui.hoverTargetId === h.id ? previewText(s, ui.selectedId, ui.actionId, h.id) : null;
+              const portrait = resolveCombatantPortrait(h, characters, enemyTemplates);
+              const defeated = h.status === 'defeated';
+              const dizzy = h.status === 'dizzy';
               return (
                 <button
                   key={h.id}
+                  type="button"
                   disabled={!isTarget && !selectable}
-                  onMouseEnter={() => isTarget && api.hoverTarget(h.id)}
-                  onMouseLeave={() => isTarget && api.hoverTarget(null)}
+                  onMouseEnter={() => api.hoverCombatant(h.id)}
+                  onMouseLeave={() => api.hoverCombatant(null)}
                   onClick={() => (isTarget ? api.chooseTarget(h.id) : api.selectActor(h.id))}
-                  className={`w-full text-left bg-gray-950/85 border rounded-lg px-2.5 py-1.5 transition-colors
-                    ${isTarget ? 'border-emerald-400 bg-emerald-950/70 ring-1 ring-emerald-400/70 hover:bg-emerald-900/80 cursor-pointer'
-                      : ui.selectedId === h.id ? 'border-sky-300 bg-sky-950/70'
-                      : h.isSpark && !s.sparkActionUsed && playerTurn ? 'border-amber-500/70' : 'border-gray-700'}
-                    ${!isTarget && (selectable ? 'hover:border-sky-400 cursor-pointer' : 'opacity-75 cursor-default')}`}
+                  className={`w-full text-left bg-gray-950/90 backdrop-blur-md border rounded-xl p-1.5 shadow-lg transition-all
+                    ${isTarget
+                      ? isHovered
+                        ? 'border-emerald-300 bg-emerald-950/85 ring-2 ring-emerald-300/80 cursor-pointer'
+                        : 'border-emerald-400/90 bg-emerald-950/65 ring-1 ring-emerald-400/60 hover:bg-emerald-900/80 cursor-pointer'
+                      : isSelected
+                        ? 'border-sky-300 bg-sky-950/80 ring-1 ring-sky-400/60 shadow-sky-500/20'
+                        : isHovered
+                          ? 'border-cyan-300 bg-gray-900/95 ring-1 ring-cyan-400/60'
+                          : h.isSpark && !s.sparkActionUsed && playerTurn
+                            ? 'border-amber-500/75'
+                            : 'border-gray-700/80'}
+                    ${defeated ? 'opacity-50' : !isTarget && (selectable ? 'hover:border-sky-400 cursor-pointer' : 'opacity-80 cursor-default')}`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className={`text-xs font-bold truncate ${h.isSpark ? 'text-amber-200' : 'text-cyan-100'}`}>
-                      {h.isSpark ? '✦ ' : ''}{h.name}
-                      <span className="text-[9px] text-gray-500 font-mono ml-1">R{h.pos.row + 1}</span>
-                    </span>
-                    <StatusTag c={h} s={s} />
-                  </div>
-                  <div className="flex items-center gap-1.5 mt-1">
-                    <Bar value={h.hp} max={h.stats.maxHp} color={h.status === 'dizzy' ? '#a3a3a3' : h.isSpark ? '#22c55e' : '#22c55e'} height={7} />
-                    <span className="text-[10px] text-gray-300 tabular-nums w-14 text-right">{h.hp}/{h.stats.maxHp}</span>
-                  </div>
-                  {h.isSpark && h.stats.maxKraft > 0 && (
-                    <div className="space-y-1 mt-1">
-                      <div className="flex items-center gap-1.5" title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)">
-                        <Heart size={10} className={h.kraft < SPARK_HEAL_COST ? 'text-rose-400 shrink-0' : 'text-emerald-400 shrink-0'} />
-                        <Bar value={h.kraft} max={h.stats.maxKraft} color={h.kraft < SPARK_HEAL_COST ? '#f43f5e' : '#10b981'} height={4} />
-                        <span className={`text-[9px] tabular-nums w-14 text-right ${h.kraft < SPARK_HEAL_COST ? 'text-rose-300' : 'text-emerald-200'}`}>
-                          Heil {h.kraft}%
+                  <div className="flex items-stretch gap-2">
+                    {/* RPG Portrait Frame */}
+                    <div
+                      className={`relative w-12 h-12 rounded-lg overflow-hidden shrink-0 border bg-gray-900 flex items-center justify-center ${
+                        isSelected
+                          ? 'border-sky-300'
+                          : h.isSpark
+                            ? 'border-amber-400/70'
+                            : 'border-cyan-700/60'
+                      }`}
+                    >
+                      {portrait ? (
+                        <AsyncImage
+                          src={portrait}
+                          alt={h.name}
+                          className={`w-full h-full object-cover object-top ${defeated || dizzy ? 'grayscale opacity-70' : ''}`}
+                        />
+                      ) : (
+                        <div className={`w-full h-full flex items-center justify-center font-black text-base ${h.isSpark ? 'bg-amber-950/80 text-amber-200' : 'bg-cyan-950/70 text-cyan-200'}`}>
+                          {h.isSpark ? <Sparkles size={18} /> : <User size={18} />}
+                        </div>
+                      )}
+                      <span className="absolute bottom-0.5 right-0.5 text-[8px] font-mono font-bold px-1 rounded bg-black/75 text-gray-200 leading-tight">
+                        R{h.pos.row + 1}
+                      </span>
+                    </div>
+
+                    {/* Stats & Bars */}
+                    <div className="flex-1 min-w-0 flex flex-col justify-center">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className={`text-xs font-bold truncate ${h.isSpark ? 'text-amber-200' : 'text-cyan-100'}`}>
+                          {h.isSpark ? '✦ ' : ''}{h.name}
+                        </span>
+                        <StatusTag c={h} s={s} />
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-1">
+                        <Heart size={10} className="text-rose-400 shrink-0" />
+                        <Bar value={h.hp} max={h.stats.maxHp} color={dizzy ? '#a3a3a3' : '#22c55e'} height={6} />
+                        <span className="text-[10px] text-gray-200 font-semibold tabular-nums w-12 text-right shrink-0">
+                          {h.hp}/{h.stats.maxHp}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5" title="Kraftentzugs-Leiste (+30 % bei Execute)">
-                        <Zap size={10} className={h.drainKraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
-                        <Bar value={h.drainKraft} max={h.stats.maxKraft} color={h.drainKraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={4} />
-                        <span className={`text-[9px] tabular-nums w-14 text-right ${h.drainKraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
-                          Entz {h.drainKraft}%
-                        </span>
-                      </div>
+                      {h.isSpark && h.stats.maxKraft > 0 && (
+                        <div className="space-y-0.5 mt-1">
+                          <div className="flex items-center gap-1.5" title="Heil- & Wiederbelebungs-Leiste (+30 % bei Finish)">
+                            <Heart size={9} className={h.kraft < SPARK_HEAL_COST ? 'text-rose-400 shrink-0' : 'text-emerald-400 shrink-0'} />
+                            <Bar value={h.kraft} max={h.stats.maxKraft} color={h.kraft < SPARK_HEAL_COST ? '#f43f5e' : '#10b981'} height={4} />
+                            <span className={`text-[9px] tabular-nums w-12 text-right shrink-0 ${h.kraft < SPARK_HEAL_COST ? 'text-rose-300' : 'text-emerald-200'}`}>
+                              {h.kraft}%
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5" title="Kraftentzugs-Leiste (+30 % bei Execute)">
+                            <Zap size={9} className={h.drainKraft < SPARK_DRAIN_COST ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
+                            <Bar value={h.drainKraft} max={h.stats.maxKraft} color={h.drainKraft < SPARK_DRAIN_COST ? '#f43f5e' : '#f59e0b'} height={4} />
+                            <span className={`text-[9px] tabular-nums w-12 text-right shrink-0 ${h.drainKraft < SPARK_DRAIN_COST ? 'text-rose-300' : 'text-amber-200'}`}>
+                              {h.drainKraft}%
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                      <StatusBadges statuses={h.statuses} />
+                    </div>
+                  </div>
+                  {targetPreview && (
+                    <div className="mt-1.5 text-center text-[10px] font-extrabold rounded px-1.5 py-0.5 leading-tight bg-emerald-400 text-black">
+                      {targetPreview}
                     </div>
                   )}
-                  <StatusBadges statuses={h.statuses} />
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Top-right: Classic RPG Enemy Portrait Cards (with A/B/C badges + Mini 3x3 position + bidirectional hover) */}
+          <div className="absolute right-3 top-14 w-[280px] max-h-[calc(100vh-11rem)] overflow-y-auto pointer-events-auto space-y-1.5 pr-0.5">
+            <div className="flex items-center justify-between px-2 py-1 rounded-lg bg-gray-950/80 border border-orange-800/50 text-[10px] font-bold uppercase tracking-wider text-orange-300">
+              <span className="flex items-center gap-1.5">
+                <Swords size={11} />
+                Gegner
+              </span>
+              <span className="font-mono text-gray-300">
+                {enemyList.filter(e => e.status !== 'defeated').length}/{enemyList.length} aktiv
+              </span>
+            </div>
+            {enemyList.map((e, idx) => {
+              const tag = enemyTagLetter(idx);
+              const style = ENEMY_BADGE_STYLES[idx % ENEMY_BADGE_STYLES.length];
+              const isTarget = playerTurn && ui.inputEnabled && ui.validTargetIds.includes(e.id);
+              const isHovered = ui.hoveredId === e.id;
+              const targetPreview = isTarget && ui.hoverTargetId === e.id
+                ? previewText(s, ui.selectedId, ui.actionId, e.id)
+                : null;
+              const portrait = resolveCombatantPortrait(e, characters, enemyTemplates);
+              const defeated = e.status === 'defeated';
+              const dizzy = e.status === 'dizzy';
+
+              if (defeated) {
+                return (
+                  <div
+                    key={e.id}
+                    className="w-full bg-gray-950/55 border border-gray-800/70 rounded-lg px-2 py-1 opacity-55 flex items-center justify-between gap-2 text-[10px] text-gray-500"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="w-4 h-4 rounded-full bg-gray-800 border border-gray-600 text-gray-400 font-black text-[9px] flex items-center justify-center shrink-0">
+                        {tag}
+                      </span>
+                      <span className="truncate line-through">{e.name}</span>
+                    </div>
+                    <span className="flex items-center gap-0.5 text-gray-500 shrink-0">
+                      <Skull size={10} /> besiegt
+                    </span>
+                  </div>
+                );
+              }
+
+              return (
+                <button
+                  key={e.id}
+                  type="button"
+                  onMouseEnter={() => api.hoverCombatant(e.id)}
+                  onMouseLeave={() => api.hoverCombatant(null)}
+                  onClick={() => isTarget && api.chooseTarget(e.id)}
+                  className={`w-full text-left bg-gray-950/90 backdrop-blur-md border rounded-xl p-1.5 shadow-lg transition-all
+                    ${isTarget
+                      ? isHovered
+                        ? 'border-yellow-300 bg-orange-950/90 ring-2 ring-yellow-300/80 shadow-yellow-500/25 cursor-crosshair'
+                        : 'border-yellow-400/80 bg-orange-950/60 ring-1 ring-yellow-400/50 hover:bg-orange-950/85 cursor-crosshair'
+                      : isHovered
+                        ? 'border-orange-300 bg-gray-900/95 ring-1 ring-orange-400/70 cursor-default'
+                        : 'border-orange-900/60 hover:border-orange-500/70 cursor-default'}`}
+                >
+                  <div className="flex items-stretch gap-2">
+                    {/* Enemy Portrait + A/B/C Badge */}
+                    <div className="relative w-12 h-12 rounded-lg overflow-hidden shrink-0 border border-orange-700/60 bg-gray-900 flex items-center justify-center">
+                      {portrait ? (
+                        <AsyncImage
+                          src={portrait}
+                          alt={e.name}
+                          className={`w-full h-full object-cover object-top ${dizzy ? 'grayscale opacity-75' : ''}`}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center bg-orange-950/70 text-orange-300">
+                          <Skull size={18} />
+                        </div>
+                      )}
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black leading-none border shadow ${style.bg} ${style.border} ${style.text}`}
+                      >
+                        {tag}
+                      </span>
+                    </div>
+
+                    {/* Enemy Name, 3x3 Position Dot, HP & Kraft Bars */}
+                    <div className="flex-1 min-w-0 flex flex-col justify-center">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold truncate text-orange-100">{e.name}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <StatusTag c={e} s={s} />
+                          <MiniGridPos row={e.pos.row} lane={e.pos.lane} accentColor={style.dot} />
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-1">
+                        <Heart size={10} className="text-rose-400 shrink-0" />
+                        <Bar value={e.hp} max={e.stats.maxHp} color={dizzy ? '#a3a3a3' : '#ef4444'} height={6} />
+                        <span className="text-[10px] text-gray-200 font-semibold tabular-nums w-12 text-right shrink-0">
+                          {e.hp}/{e.stats.maxHp}
+                        </span>
+                      </div>
+                      {e.stats.maxKraft > 0 && (
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <Zap size={10} className="text-amber-300 shrink-0" />
+                          <Bar value={e.kraft} max={e.stats.maxKraft} color="#f59e0b" height={4} />
+                          <span className="text-[9px] text-amber-200 tabular-nums w-12 text-right shrink-0">
+                            {e.kraft}/{e.stats.maxKraft}
+                          </span>
+                        </div>
+                      )}
+                      <StatusBadges statuses={e.statuses} />
+                    </div>
+                  </div>
                   {targetPreview && (
-                    <div className="mt-1 text-center text-[10px] font-extrabold rounded px-1 py-0.5 leading-tight bg-yellow-400 text-black">
+                    <div
+                      className={`mt-1.5 text-center text-[10px] font-extrabold rounded px-1.5 py-0.5 leading-tight ${
+                        targetPreview.startsWith('GNADEN') ? 'bg-rose-600 text-white' : 'bg-yellow-400 text-black'
+                      }`}
+                    >
                       {targetPreview}
                     </div>
                   )}
@@ -541,7 +894,7 @@ export function BattleOverlay({ ui, api }: { ui: BattleUi; api: BattleApi }) {
                     : ui.actionId === 'move'
                       ? 'Grüne Nachbarkachel auf deinem 3×3-Grid anklicken (leeres Feld oder Platztausch) · Esc bricht ab'
                       : ui.actionId && actor
-                        ? needsSingleTarget(actor, ui.actionId) ? 'Ziel anklicken (Feld oder Namensschild) · Rechtsklick/Esc bricht ab' : ''
+                        ? needsSingleTarget(actor, ui.actionId) ? 'Ziel anklicken (3D-Feld oder Karte am Rand) · Rechtsklick/Esc bricht ab' : ''
                         : hasStrategist
                           ? `Stratege aktiv: bis zu ${STRATEGIST_MAX_CARRYOVER} Rest-AP werden in die nächste Runde mitgenommen.`
                           : 'Figur → Aktion → Ziel. Spark hat jede Runde 1 kostenlose Aktion (0 AP).'}

@@ -58,9 +58,11 @@ import {
   type PropFootprintObstacle,
 } from '../utils/dungeonPathfinding';
 import {
+  buildDuplicatedNpcPlacement,
   buildPatrolStops,
   clampNpcMoveSpeed,
   clampNpcPauseRange,
+  clampNpcScale,
   clampWanderRadius,
   computePatrolPreviewSegments,
   createNpcRuntimeState,
@@ -229,6 +231,7 @@ type StructuralChunkType = DungeonStructuralChunkType;
 type ChunkType = DungeonChunkType;
 
 const isPropKind = (t: string): t is DungeonPropKind => t === 'building' || t === 'prop';
+const isCharKind = (t: string): t is NpcKind => t === 'npc' || t === 'enemy';
 
 /** Target normalized max dimension (meters) at scale=1.0 for freely placed 3D props/buildings */
 const PROP_DEFAULT_TARGET_SIZE: Record<DungeonPropKind, number> = {
@@ -1464,6 +1467,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     propNormScale?: number;
     propBaseHalfX?: number;
     propBaseHalfZ?: number;
+    charNormScale?: number;
+    duplicateNpcSource?: PlacedNpcInstance;
   } | null>(null);
   const [showBalanceOverlay, setShowBalanceOverlay] = useState<boolean>(false);
   const showBalanceOverlayRef = useRef<boolean>(false);
@@ -1608,6 +1613,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     refreshNpcBehaviorOverlayRef.current();
   }, [patrolEditNpcId]);
   const removePlacedNpcByIdRef = useRef<(id: string) => void>(() => {});
+  const startNpcMoveByIdRef = useRef<(id: string) => void>(() => {});
+  const startNpcDuplicateByIdRef = useRef<(id: string) => void>(() => {});
   const removePlacedPropByIdRef = useRef<(id: string) => void>(() => {});
   const startPropMoveByIdRef = useRef<(id: string) => void>(() => {});
   const updatePropLiveTransformRef = useRef<(inst: PlacedPropInstance) => void>(() => {});
@@ -1834,7 +1841,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
   const adjustGhostScale = useCallback((delta: number) => {
     const placement = placementSceneRef.current;
-    if (!placement || !isPropKind(placement.type)) return;
+    if (!placement || (!isPropKind(placement.type) && !isCharKind(placement.type))) return;
     const nextScale = Math.round(Math.max(0.2, Math.min(4.0, ghostScaleRef.current + delta)) * 100) / 100;
     ghostScaleRef.current = nextScale;
     setPlacementMode(prev => (prev ? { ...prev, scale: nextScale } : prev));
@@ -2830,7 +2837,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           libId: entry.id,
           fileName: labelName,
           rotationY: initRot,
-          scale: isPropKind(type) ? initScale : undefined,
+          scale: (isPropKind(type) || isCharKind(type)) ? initScale : undefined,
         });
         setIsLoadingModel(false);
         applyGhostRef.current?.();
@@ -5403,22 +5410,34 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       const sx = mode === 'sit' ? (inst.sitOffsetX ?? 0) : 0;
       const sy = mode === 'sit' ? (inst.sitOffsetY ?? 0) : 0;
       const sz = mode === 'sit' ? (inst.sitOffsetZ ?? 0) : 0;
+      const instScale = clampNpcScale(inst.scale);
 
       const inner = ud.innerAdjuster as THREE.Group | undefined;
       const baseInnerPos = ud.baseInnerPos as THREE.Vector3 | undefined;
+      const baseNormScale = ud.baseNormScale as number | undefined;
       if (inner && baseInnerPos) {
         inner.position.set(baseInnerPos.x + sx, baseInnerPos.y + sy, baseInnerPos.z + sz);
+      }
+      if (inner && typeof baseNormScale === 'number' && Number.isFinite(baseNormScale)) {
+        inner.scale.setScalar(baseNormScale * instScale);
       }
       const shadowMesh = ud.shadowMesh as THREE.Mesh | undefined;
       if (shadowMesh) {
         const shadowBaseY = (shadowMesh.userData?.baseY as number | undefined) ?? shadowMesh.position.y;
         shadowMesh.position.set(sx, shadowBaseY, sz);
+        shadowMesh.scale.setScalar(instScale);
       }
       const marker = ud.questMarker as THREE.Sprite | null | undefined;
       if (marker) {
         marker.position.x = sx;
         marker.position.z = sz;
         marker.userData.sitOffsetY = sy;
+        const surfaceY = (ud.surfaceY as number | undefined) ?? getPickPlaneY();
+        const charScale = (ud.charScale as number | undefined) ?? 1.0;
+        const charOffsetY = (ud.charOffsetY as number | undefined) ?? 0.0;
+        const nextMarkerBaseY = surfaceY + Math.max(2.35, 1.85 * charScale * instScale + 0.65) + Math.max(0, charOffsetY);
+        marker.userData.baseY = nextMarkerBaseY;
+        marker.position.y = nextMarkerBaseY + sy;
       }
 
       if (!playModeRef.current || !isNpcMobileBehavior(inst)) {
@@ -5531,13 +5550,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       const center = box.getCenter(new THREE.Vector3());
       const baseScale = size.y > 0.001 ? 1.85 / size.y : 1.0;
       const charScale = linkedEnemyTpl?.model3dScale ?? linkedChar?.model3dScale ?? 1.0;
+      const baseNormScale = baseScale * charScale;
+      const instScale = clampNpcScale(inst.scale);
       const charOffsetY = linkedEnemyTpl?.model3dOffsetY ?? linkedChar?.model3dOffsetY ?? 0.0;
       const charRotY = ((linkedEnemyTpl?.model3dRotationY ?? linkedChar?.model3dRotationY ?? 0) * Math.PI) / 180;
       model.position.set(-center.x, -box.min.y, -center.z);
       const inner = new THREE.Group();
       inner.name = 'NpcInnerAdjuster';
       inner.add(model);
-      inner.scale.setScalar(baseScale * charScale);
+      inner.scale.setScalar(baseNormScale * instScale);
       inner.rotation.y = charRotY;
       holder.add(inner);
 
@@ -5551,6 +5572,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       );
       shadowMesh.rotation.x = -Math.PI / 2;
       shadowMesh.position.y = surfaceY + 0.02;
+      shadowMesh.scale.setScalar(instScale);
       shadowMesh.userData = { baseY: surfaceY + 0.02 };
       holder.add(shadowMesh);
       // Lift the model to the floor surface height (+ optional character Y offset)
@@ -5561,7 +5583,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       let questMarker: THREE.Sprite | null = null;
       if (inst.kind !== 'enemy') {
         questMarker = createStoryQuestMarkerSprite();
-        const markerBaseY = surfaceY + Math.max(2.35, 1.85 * charScale + 0.65) + Math.max(0, charOffsetY);
+        const markerBaseY = surfaceY + Math.max(2.35, 1.85 * charScale * instScale + 0.65) + Math.max(0, charOffsetY);
         questMarker.position.set(0, markerBaseY, 0);
         questMarker.userData = { baseY: markerBaseY, sitOffsetY: 0 };
         questMarker.visible =
@@ -5587,6 +5609,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         questMarker,
         innerAdjuster: inner,
         baseInnerPos,
+        baseNormScale,
+        charScale,
+        charOffsetY,
+        surfaceY,
         shadowMesh,
         exploreClips,
         activeClipName: undefined as string | undefined,
@@ -5996,6 +6022,12 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         playTactileSfx('hover');
         return;
       }
+      setSelectedNpcId(null);
+      if (patrolEditNpcIdRef.current === inst.id) {
+        patrolEditNpcIdRef.current = null;
+        patrolHoverTileRef.current = null;
+        setPatrolEditNpcId(null);
+      }
       setIsLoadingModel(true);
       setLoadingMessage(`Figur wird aufgenommen: "${source.fileName}"...`);
       try {
@@ -6013,12 +6045,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           }
           setIsLoadingModel(false);
           restoreActiveMove(); // safety: never carry two things at once
+          const initScale = clampNpcScale(inst.scale);
           npcMoveSession = { inst, gltfScene: gltf.scene, animations: gltf.animations || [] };
           const next = placedNpcsRef.current.filter(p => p.id !== inst.id);
           placedNpcsRef.current = next;
           setPlacedNpcs(next);
           syncNpcGroup(next);
           ghostRotationRef.current = inst.rotationY;
+          ghostScaleRef.current = initScale;
           placementSceneRef.current = {
             type: inst.kind,
             libId: inst.libraryId,
@@ -6033,6 +6067,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             libId: inst.libraryId,
             fileName: source.fileName,
             rotationY: inst.rotationY,
+            scale: initScale,
             moveNpcId: inst.id
           });
           applyGhostRef.current?.();
@@ -6045,6 +6080,78 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         console.error('Character file read error (move):', err);
         setIsLoadingModel(false);
       }
+    };
+    startNpcMoveByIdRef.current = (id: string) => {
+      const inst = placedNpcsRef.current.find(p => p.id === id);
+      if (inst) void startNpcMoveSession(inst);
+    };
+
+    // Duplicate a placed NPC/enemy: enters placement mode with all settings, scale & rotation copied
+    const startNpcDuplicateSession = async (inst: PlacedNpcInstance) => {
+      const source = await resolveNpcSourceData(inst.libraryId, inst.characterId, inst.enemyTemplateId);
+      if (!source) {
+        playTactileSfx('hover');
+        return;
+      }
+      setSelectedNpcId(null);
+      if (patrolEditNpcIdRef.current) {
+        patrolEditNpcIdRef.current = null;
+        patrolHoverTileRef.current = null;
+        setPatrolEditNpcId(null);
+      }
+      editModeRef.current = null;
+      setEditMode(null);
+      handleLinkModeChangedRef.current(false);
+      setIsLoadingModel(true);
+      setLoadingMessage(`Figur wird dupliziert: "${source.fileName}"...`);
+      try {
+        const requestToken = ++placementRequestSeqRef.current;
+        const buffer = await loadGlbArrayBuffer(source.assetRef);
+        if (!buffer) {
+          if (requestToken === placementRequestSeqRef.current) setIsLoadingModel(false);
+          return;
+        }
+        createGLTFLoader().parse(buffer, '', (gltf) => {
+          if (requestToken !== placementRequestSeqRef.current) {
+            setIsLoadingModel(false);
+            return;
+          }
+          setIsLoadingModel(false);
+          restoreActiveMove();
+          const initScale = clampNpcScale(inst.scale);
+          ghostRotationRef.current = inst.rotationY;
+          ghostScaleRef.current = initScale;
+          ghostOffsetYRef.current = 0;
+          placementSceneRef.current = {
+            type: inst.kind,
+            libId: inst.libraryId,
+            gltfScene: gltf.scene,
+            animations: gltf.animations || [],
+            characterId: inst.characterId,
+            enemyTemplateId: inst.enemyTemplateId,
+            duplicateNpcSource: inst,
+          };
+          setPlacementMode({
+            type: inst.kind,
+            libId: inst.libraryId,
+            fileName: inst.npcName?.trim() || source.fileName,
+            rotationY: inst.rotationY,
+            scale: initScale,
+          });
+          applyGhostRef.current?.();
+          playTactileSfx('success');
+        }, () => {
+          console.error('Character GLTF parse error (duplicate)');
+          setIsLoadingModel(false);
+        });
+      } catch (err: any) {
+        console.error('Character file read error (duplicate):', err);
+        setIsLoadingModel(false);
+      }
+    };
+    startNpcDuplicateByIdRef.current = (id: string) => {
+      const inst = placedNpcsRef.current.find(p => p.id === id);
+      if (inst) void startNpcDuplicateSession(inst);
     };
 
     // -----------------------------------------------------------------------
@@ -6335,7 +6442,17 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     refreshLinkHighlightsRef.current = refreshLinkHighlights;
     const syncGhostPropVisual = () => {
       const placement = placementSceneRef.current;
-      if (!placement || !isPropKind(placement.type)) return;
+      if (!placement) return;
+      if (isCharKind(placement.type)) {
+        const inner = ghostModelHolder.getObjectByName('GhostCharInner');
+        const normScale = placement.charNormScale ?? 1.0;
+        const userScale = ghostScaleRef.current;
+        if (inner) {
+          inner.scale.setScalar(normScale * userScale);
+        }
+        return;
+      }
+      if (!isPropKind(placement.type)) return;
       const inner = ghostModelHolder.getObjectByName('GhostPropInner');
       const normScale = placement.propNormScale ?? 1.0;
       const userScale = ghostScaleRef.current;
@@ -6431,13 +6548,41 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         placement.propBaseHalfZ = (size.z * normScale) / 2;
         ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
         syncGhostPropVisual();
+      } else if (isChar) {
+        const linkedChar = placement.characterId
+          ? charactersRef.current.find(c => c.id === placement.characterId)
+          : undefined;
+        const linkedEnemyTpl = placement.enemyTemplateId
+          ? enemiesRef.current.find(e => e.id === placement.enemyTemplateId)
+          : undefined;
+        const box = computeCharacterBounds(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const baseScale = size.y > 0.001 ? 1.85 / size.y : 1.0;
+        const charScale = linkedEnemyTpl?.model3dScale ?? linkedChar?.model3dScale ?? 1.0;
+        const charOffsetY = linkedEnemyTpl?.model3dOffsetY ?? linkedChar?.model3dOffsetY ?? 0.0;
+        const charRotY = ((linkedEnemyTpl?.model3dRotationY ?? linkedChar?.model3dRotationY ?? 0) * Math.PI) / 180;
+        const charNormScale = baseScale * charScale;
+        model.position.set(-center.x, -box.min.y, -center.z);
+        const inner = new THREE.Group();
+        inner.name = 'GhostCharInner';
+        inner.add(model);
+        inner.scale.setScalar(charNormScale * ghostScaleRef.current);
+        inner.rotation.y = charRotY;
+        inner.position.y = pickY + charOffsetY;
+        ghostModelHolder.add(inner);
+        placement.charNormScale = charNormScale;
+        ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
+        const fs = BLENDER_TILE_SIZE / CHUNK_CELL;
+        ghostFootprint.scale.set(fs, fs, 1);
+        ghostBorder.scale.set(fs, fs, 1);
+        ghostFootprint.rotation.z = 0;
+        ghostBorder.rotation.z = 0;
       } else {
         ghostModelHolder.add(model);
         ghostModelHolder.rotation.y = (ghostRotationRef.current * Math.PI) / 180;
-        // Character ghosts show a single sub-tile footprint, chunks a full cell
-        const fs = isChar ? BLENDER_TILE_SIZE / CHUNK_CELL : 1;
-        ghostFootprint.scale.set(fs, fs, 1);
-        ghostBorder.scale.set(fs, fs, 1);
+        ghostFootprint.scale.set(1, 1, 1);
+        ghostBorder.scale.set(1, 1, 1);
         ghostFootprint.rotation.z = 0;
         ghostBorder.rotation.z = 0;
       }
@@ -6986,28 +7131,40 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             } else if (placement.type === 'npc' || placement.type === 'enemy') {
               // Character kinds land on their sub-tile with an idle animation
               const carriedNpc = placement.moveNpcId ? npcMoveSession : null;
+              const placedScale = clampNpcScale(ghostScaleRef.current);
               const instNpc: PlacedNpcInstance = carriedNpc
                 ? {
                     ...carriedNpc.inst,
                     col: lastGhostCell.x,
                     row: lastGhostCell.z,
-                    rotationY: ghostRotationRef.current
-                  }
-                : {
-                    id: makePlacementId(PLACEMENT_ID_PREFIX.npc),
-                    kind: placement.type,
-                    libraryId: placement.enemyTemplateId
-                      ? `enemy_tpl_${placement.enemyTemplateId}`
-                      : placement.characterId
-                        ? `proj_${placement.characterId}`
-                        : placement.libId,
-                    characterId: placement.characterId,
-                    enemyTemplateId: placement.enemyTemplateId,
-                    col: lastGhostCell.x,
-                    row: lastGhostCell.z,
                     rotationY: ghostRotationRef.current,
-                    sectionId: activeSectionRef.current
-                  };
+                    scale: placedScale,
+                  }
+                : placement.duplicateNpcSource
+                  ? buildDuplicatedNpcPlacement(placement.duplicateNpcSource, {
+                      id: makePlacementId(PLACEMENT_ID_PREFIX.npc),
+                      col: lastGhostCell.x,
+                      row: lastGhostCell.z,
+                      rotationY: ghostRotationRef.current,
+                      scale: placedScale,
+                      sectionId: activeSectionRef.current,
+                    })
+                  : {
+                      id: makePlacementId(PLACEMENT_ID_PREFIX.npc),
+                      kind: placement.type,
+                      libraryId: placement.enemyTemplateId
+                        ? `enemy_tpl_${placement.enemyTemplateId}`
+                        : placement.characterId
+                          ? `proj_${placement.characterId}`
+                          : placement.libId,
+                      characterId: placement.characterId,
+                      enemyTemplateId: placement.enemyTemplateId,
+                      col: lastGhostCell.x,
+                      row: lastGhostCell.z,
+                      rotationY: ghostRotationRef.current,
+                      scale: placedScale !== 1.0 ? placedScale : undefined,
+                      sectionId: activeSectionRef.current
+                    };
               mountNpcInstance(instNpc, {
                 scene: placement.gltfScene,
                 animations: placement.animations ?? []
@@ -7017,9 +7174,20 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
               setPlacedNpcs(nextNpcList);
               setItem(NPC_PLACEMENTS_KEY, nextNpcList).catch(err => console.warn('npc placement save failed:', err));
               refreshBalanceOverlayRef.current();
+              refreshStoryMarkersRef.current();
+              refreshNpcBehaviorOverlayRef.current();
               npcMoveSession = null;
-              repaintGhost();
               playTactileSfx('success');
+              if (carriedNpc) {
+                // Dropping a moved figure finishes the move cleanly (same UX as moved props)
+                placementSceneRef.current = null;
+                placementRequestSeqRef.current += 1;
+                setPlacementMode(null);
+                if (ghostGroupRef.current) ghostGroupRef.current.visible = false;
+                renderer.domElement.style.cursor = 'default';
+              } else {
+                repaintGhost();
+              }
             } else if (isPropKind(placement.type)) {
               // Freely placed building or prop on floor tiles
               const carriedProp = placement.movePropId ? propMoveSession : null;
@@ -7153,7 +7321,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       if (activeDialogueRef.current) return;
       e.preventDefault();
       if (placementSceneRef.current) {
-        if (isPropKind(placementSceneRef.current.type) || placementSceneRef.current.type === 'zone') {
+        if (isPropKind(placementSceneRef.current.type) || isCharKind(placementSceneRef.current.type) || placementSceneRef.current.type === 'zone') {
           const stepDeg = e.shiftKey ? 15 : 45;
           const dir = e.deltaY > 0 ? 1 : -1;
           ghostRotationRef.current = (((ghostRotationRef.current + dir * stepDeg) % 360) + 360) % 360;
@@ -7162,7 +7330,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           }
           if (isPropKind(placementSceneRef.current.type)) {
             syncGhostPropVisual();
-          } else {
+          } else if (placementSceneRef.current.type === 'zone') {
             const rotRad = (ghostRotationRef.current * Math.PI) / 180;
             ghostFootprint.rotation.z = rotRad;
             ghostBorder.rotation.z = rotRad;
@@ -7227,8 +7395,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         runInteractRef.current();
         return;
       }
-      // Live scale & snap hotkeys while placing a building or prop
-      if (placementSceneRef.current && isPropKind(placementSceneRef.current.type)) {
+      // Live scale & snap hotkeys while placing a building, prop, NPC or enemy
+      if (placementSceneRef.current && (isPropKind(placementSceneRef.current.type) || isCharKind(placementSceneRef.current.type))) {
         if (e.key === '+' || e.key === '=' || e.key === ']') {
           e.preventDefault();
           const next = Math.round(Math.min(4.0, ghostScaleRef.current + 0.1) * 100) / 100;
@@ -7245,7 +7413,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           syncGhostPropVisual();
           return;
         }
-        if (e.key === 'g' || e.key === 'G') {
+        if (isPropKind(placementSceneRef.current.type) && (e.key === 'g' || e.key === 'G')) {
           e.preventDefault();
           propGridSnapRef.current = !propGridSnapRef.current;
           setPropGridSnap(propGridSnapRef.current);
@@ -8949,56 +9117,56 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             <span className="text-xs text-amber-300 font-mono font-bold bg-amber-950/60 border border-amber-700/60 px-2 py-1 rounded-lg">
               Drehung: {placementMode.rotationY}°
             </span>
-            {isPropKind(placementMode.type) && (
-              <>
-                <div className="flex items-center gap-1 bg-gray-800/90 border border-gray-700 rounded-lg px-1.5 py-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => adjustGhostScale(-0.1)}
-                    className="px-1.5 py-0.5 text-gray-300 hover:text-white hover:bg-gray-700 rounded font-bold"
-                    title="Verkleinern (-)"
-                  >
-                    −
-                  </button>
-                  <span className="font-mono text-sky-300 font-bold px-1 min-w-[44px] text-center">
-                    {(placementMode.scale ?? 1.0).toFixed(2)}×
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => adjustGhostScale(0.1)}
-                    className="px-1.5 py-0.5 text-gray-300 hover:text-white hover:bg-gray-700 rounded font-bold"
-                    title="Vergrößern (+)"
-                  >
-                    +
-                  </button>
-                </div>
+            {(isPropKind(placementMode.type) || isCharKind(placementMode.type)) && (
+              <div className="flex items-center gap-1 bg-gray-800/90 border border-gray-700 rounded-lg px-1.5 py-0.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => setPropGridSnap(v => !v)}
-                  className={`px-2 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1 transition-colors ${
-                    propGridSnap
-                      ? 'bg-sky-600 text-white border-sky-400'
-                      : 'bg-gray-800 text-gray-300 border-gray-700 hover:text-white'
-                  }`}
-                  title="Zwischen freier Platzierung und Kachel-Raster umschalten (Taste G oder Shift gedrückt halten)"
+                  onClick={() => adjustGhostScale(-0.1)}
+                  className="px-1.5 py-0.5 text-gray-300 hover:text-white hover:bg-gray-700 rounded font-bold"
+                  title="Verkleinern (-)"
                 >
-                  <Magnet size={12} />
-                  <span>{propGridSnap ? 'Raster' : 'Frei'}</span>
+                  −
                 </button>
-              </>
+                <span className="font-mono text-sky-300 font-bold px-1 min-w-[44px] text-center">
+                  {(placementMode.scale ?? 1.0).toFixed(2)}×
+                </span>
+                <button
+                  type="button"
+                  onClick={() => adjustGhostScale(0.1)}
+                  className="px-1.5 py-0.5 text-gray-300 hover:text-white hover:bg-gray-700 rounded font-bold"
+                  title="Vergrößern (+)"
+                >
+                  +
+                </button>
+              </div>
+            )}
+            {isPropKind(placementMode.type) && (
+              <button
+                type="button"
+                onClick={() => setPropGridSnap(v => !v)}
+                className={`px-2 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1 transition-colors ${
+                  propGridSnap
+                    ? 'bg-sky-600 text-white border-sky-400'
+                    : 'bg-gray-800 text-gray-300 border-gray-700 hover:text-white'
+                }`}
+                title="Zwischen freier Platzierung und Kachel-Raster umschalten (Taste G oder Shift gedrückt halten)"
+              >
+                <Magnet size={12} />
+                <span>{propGridSnap ? 'Raster' : 'Frei'}</span>
+              </button>
             )}
             <div className="hidden md:flex items-center gap-1.5 text-[11px] text-gray-400">
-              <span className="text-cyan-400 font-semibold">Linksklick</span> = {(placementMode.moveInstanceId || placementMode.movePropId) ? 'ablegen' : 'platzieren'}
+              <span className="text-cyan-400 font-semibold">Linksklick</span> = {(placementMode.moveInstanceId || placementMode.movePropId || placementMode.moveNpcId) ? 'ablegen' : 'platzieren'}
               <span className="text-gray-600">•</span>
-              <span className="text-cyan-400 font-semibold">Mausrad</span> = {isPropKind(placementMode.type) ? '45° (Shift 15°)' : '90° drehen'}
-              {isPropKind(placementMode.type) && (
+              <span className="text-cyan-400 font-semibold">Mausrad</span> = {(isPropKind(placementMode.type) || isCharKind(placementMode.type)) ? '45° (Shift 15°)' : '90° drehen'}
+              {(isPropKind(placementMode.type) || isCharKind(placementMode.type)) && (
                 <>
                   <span className="text-gray-600">•</span>
                   <span className="text-cyan-400 font-semibold">+/−</span> = Größe
                 </>
               )}
               <span className="text-gray-600">•</span>
-              <span className="text-rose-400 font-semibold">ESC / Rechtsklick</span> = {(placementMode.moveInstanceId || placementMode.movePropId) ? 'alte Position' : 'fertig'}
+              <span className="text-rose-400 font-semibold">ESC / Rechtsklick</span> = {(placementMode.moveInstanceId || placementMode.movePropId || placementMode.moveNpcId) ? 'alte Position' : 'fertig'}
             </div>
             <button
               onClick={cancelPlacement}
@@ -9291,7 +9459,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       )}
 
       {/* BATTLE HUD (v2) */}
-      {playMode && <BattleOverlay ui={battleUi} api={battleApi} />}
+      {playMode && (
+        <BattleOverlay
+          ui={battleUi}
+          api={battleApi}
+          characters={characters}
+          enemies={enemies}
+        />
+      )}
 
       {/* BUILDER: active Patrol Waypoint picking banner */}
       {!playMode && patrolEditNpcId && (
@@ -9442,6 +9617,24 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                     </button>
                   )}
                   <button
+                    type="button"
+                    onClick={() => startNpcMoveByIdRef.current(selectedNpc.id)}
+                    className="px-2.5 py-1 bg-amber-950/60 hover:bg-amber-800 text-amber-200 border border-amber-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                    title="Figur auf ein anderes Feld verschieben"
+                  >
+                    <Move size={12} />
+                    <span>Verschieben</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startNpcDuplicateByIdRef.current(selectedNpc.id)}
+                    className="px-2.5 py-1 bg-sky-950/60 hover:bg-sky-800 text-sky-200 border border-sky-700/60 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                    title="Kopie mit gleicher Größe, Drehung & Einstellungen platzieren"
+                  >
+                    <Copy size={12} />
+                    <span>Duplizieren</span>
+                  </button>
+                  <button
                     onClick={removeSelectedNpc}
                     className="px-2 py-1 bg-rose-950/70 hover:bg-rose-800 text-rose-200 border border-rose-700/60 rounded-lg text-xs font-semibold transition-colors"
                     title="Figur entfernen"
@@ -9453,6 +9646,53 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                     className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 rounded-lg text-xs font-semibold transition-colors"
                   >
                     Schließen
+                  </button>
+                </div>
+              </div>
+
+              {/* Row 1b: Scale & Rotation (same controls as Buildings/Props) */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Größe</span>
+                  <input
+                    type="range"
+                    min="0.2"
+                    max="4.0"
+                    step="0.05"
+                    value={clampNpcScale(selectedNpc.scale)}
+                    onChange={(e) => updateSelectedNpc(selectedNpc.id, { scale: clampNpcScale(parseFloat(e.target.value)) })}
+                    className="w-24 accent-sky-500"
+                  />
+                  <span className="font-mono text-sky-300 w-10 text-right">{clampNpcScale(selectedNpc.scale).toFixed(2)}×</span>
+                  <button
+                    type="button"
+                    onClick={() => updateSelectedNpc(selectedNpc.id, { scale: 1.0 })}
+                    className="text-[10px] text-gray-500 hover:text-white underline"
+                    title="Größe zurücksetzen"
+                  >
+                    1×
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5 bg-gray-950/80 border border-gray-800 rounded-lg px-2 py-1">
+                  <span className="text-[10px] text-gray-400 uppercase font-bold">Drehung</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="355"
+                    step="5"
+                    value={((Math.round(selectedNpc.rotationY) % 360) + 360) % 360}
+                    onChange={(e) => updateSelectedNpc(selectedNpc.id, { rotationY: parseInt(e.target.value, 10) })}
+                    className="w-24 accent-amber-500"
+                  />
+                  <span className="font-mono text-amber-300 w-9 text-right">{((Math.round(selectedNpc.rotationY) % 360) + 360) % 360}°</span>
+                  <button
+                    type="button"
+                    onClick={() => updateSelectedNpc(selectedNpc.id, { rotationY: (((Math.round(selectedNpc.rotationY) + 45) % 360) + 360) % 360 })}
+                    className="px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-mono text-[10px]"
+                    title="Um 45° weiterdrehen"
+                  >
+                    +45°
                   </button>
                 </div>
               </div>

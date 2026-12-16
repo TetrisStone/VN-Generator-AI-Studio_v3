@@ -118,6 +118,8 @@ export interface BattleUi {
   banner: { text: string; tone: 'hero' | 'enemy' | 'victory' | 'defeat' } | null;
   selectedId: string | null;
   actionId: ActionId | null;
+  /** Combatant currently hovered on the 3D grid OR on a HUD card (bidirectional highlight) */
+  hoveredId: string | null;
   hoverTargetId: string | null;
   validTargetIds: string[];
   validMoveTiles: GridPos[];
@@ -136,6 +138,7 @@ export const INITIAL_BATTLE_UI: BattleUi = {
   banner: null,
   selectedId: null,
   actionId: null,
+  hoveredId: null,
   hoverTargetId: null,
   validTargetIds: [],
   validMoveTiles: [],
@@ -865,7 +868,7 @@ export class BattleDirector {
       if (occ && targets.has(occ)) state = 'target';
       if (this.isValidMoveTile(t.side, t.pos)) state = 'target';
       if (occ && occ === selectedId) state = 'selected';
-      if (this.hoverKey === key && this.ui.inputEnabled) state = 'hover';
+      if ((this.hoverKey === key && this.ui.inputEnabled) || (occ && occ === this.ui.hoveredId)) state = 'hover';
       const base = t.side === 'hero' ? HERO_GRID : ENEMY_GRID;
       const bMat = t.border.material as THREE.MeshBasicMaterial;
       const fMat = t.fill.material as THREE.MeshBasicMaterial;
@@ -905,7 +908,9 @@ export class BattleDirector {
     this.hoverKey = p?.key ?? null;
     const occ = p ? this.occupantAt(p.side, p.pos) : null;
     const hoverTarget = occ && this.ui.validTargetIds.includes(occ) ? occ : null;
-    if (hoverTarget !== this.ui.hoverTargetId) this.emit({ hoverTargetId: hoverTarget });
+    if (occ !== this.ui.hoveredId || hoverTarget !== this.ui.hoverTargetId) {
+      this.emit({ hoveredId: occ, hoverTargetId: hoverTarget });
+    }
     if (!this.ui.inputEnabled) return 'default';
     if (p && this.isValidMoveTile(p.side, p.pos)) return 'pointer';
     if (hoverTarget) return 'crosshair';
@@ -974,9 +979,15 @@ export class BattleDirector {
     });
   }
 
+  hoverCombatant(id: string | null) {
+    const target = id && this.ui.validTargetIds.includes(id) ? id : null;
+    if (id !== this.ui.hoveredId || target !== this.ui.hoverTargetId) {
+      this.emit({ hoveredId: id, hoverTargetId: target });
+    }
+  }
+
   hoverTarget(id: string | null) {
-    const v = id && this.ui.validTargetIds.includes(id) ? id : null;
-    if (v !== this.ui.hoverTargetId) this.emit({ hoverTargetId: v });
+    this.hoverCombatant(id);
   }
 
   chooseTarget(id: string) {
@@ -2163,6 +2174,7 @@ export interface BattleApi {
   selectAction(id: ActionId): void;
   chooseTarget(id: string): void;
   chooseMoveTile(pos: GridPos): void;
+  hoverCombatant(id: string | null): void;
   hoverTarget(id: string | null): void;
   cancel(): void;
   endTurn(): void;
@@ -2192,6 +2204,7 @@ export function useBattleScene() {
     selectAction: id => directorRef.current?.selectAction(id),
     chooseTarget: id => directorRef.current?.chooseTarget(id),
     chooseMoveTile: pos => directorRef.current?.chooseMoveTile(pos),
+    hoverCombatant: id => directorRef.current?.hoverCombatant(id),
     hoverTarget: id => directorRef.current?.hoverTarget(id),
     cancel: () => directorRef.current?.cancel(),
     endTurn: () => directorRef.current?.endTurnClicked(),

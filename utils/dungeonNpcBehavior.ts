@@ -17,6 +17,9 @@ export const DEFAULT_WANDER_RADIUS = 3;
 export const DEFAULT_NPC_MOVE_SPEED = 1.7;
 export const DEFAULT_NPC_PAUSE_MIN = 2.0;
 export const DEFAULT_NPC_PAUSE_MAX = 4.5;
+export const DEFAULT_NPC_SCALE = 1.0;
+export const MIN_NPC_SCALE = 0.2;
+export const MAX_NPC_SCALE = 4.0;
 export const NPC_BLOCKED_RETRY_PAUSE = 0.85;
 export const NPC_MAX_BLOCKED_RETRIES = 2;
 
@@ -71,6 +74,41 @@ export function clampNpcPauseRange(
       ? Math.max(0, Math.min(30, maxRaw))
       : Math.max(min, DEFAULT_NPC_PAUSE_MAX);
   return { min, max: Math.max(min, maxBase) };
+}
+
+export function clampNpcScale(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_NPC_SCALE;
+  return Math.round(Math.max(MIN_NPC_SCALE, Math.min(MAX_NPC_SCALE, raw)) * 100) / 100;
+}
+
+/**
+ * Clones a placed NPC/enemy configuration onto a fresh target tile with a new ID,
+ * preserving appearance, scale, rotation, dialogue, scene link, and behavior settings
+ * while resetting tile-bound patrol waypoints so each copy has its own route.
+ */
+export function buildDuplicatedNpcPlacement(
+  source: DungeonNpcPlacement,
+  target: {
+    id: string;
+    col: number;
+    row: number;
+    rotationY: number;
+    scale?: number;
+    sectionId?: string;
+  }
+): DungeonNpcPlacement {
+  const { patrolWaypoints: _omitWaypoints, ...rest } = source;
+  const scale = clampNpcScale(target.scale ?? source.scale);
+  return {
+    ...rest,
+    barkLines: source.barkLines ? [...source.barkLines] : undefined,
+    id: target.id,
+    col: target.col,
+    row: target.row,
+    rotationY: target.rotationY,
+    scale,
+    sectionId: target.sectionId ?? source.sectionId,
+  };
 }
 
 /**

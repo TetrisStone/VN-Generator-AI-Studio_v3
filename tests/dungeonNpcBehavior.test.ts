@@ -3,7 +3,9 @@ import type { DungeonNpcPlacement } from '../types';
 import { buildBlockedEdges, tileKey } from '../utils/dungeonPathfinding';
 import {
   advancePatrolIndex,
+  buildDuplicatedNpcPlacement,
   buildPatrolStops,
+  clampNpcScale,
   computePatrolPreviewSegments,
   createNpcRuntimeState,
   dampAngle,
@@ -258,5 +260,54 @@ describe('NPC runtime state machine', () => {
     const mid = dampAngle(nearPosPi, nearNegPi, 10, 0.05);
     // Should step slightly above +PI (crossing boundary) rather than spinning backward through 0
     expect(mid).toBeGreaterThan(nearPosPi);
+  });
+
+  it('clamps NPC/enemy placement scale cleanly into [0.2, 4.0] with 1.0 default', () => {
+    expect(clampNpcScale(undefined)).toBe(1.0);
+    expect(clampNpcScale(Number.NaN)).toBe(1.0);
+    expect(clampNpcScale(0.05)).toBe(0.2);
+    expect(clampNpcScale(9.5)).toBe(4.0);
+    expect(clampNpcScale(1.356)).toBe(1.36);
+  });
+
+  it('duplicates an NPC/enemy placement preserving scale, behavior, dialogue & offsets while resetting patrol waypoints', () => {
+    const src: DungeonNpcPlacement = makeNpc({
+      id: 'npc_orig',
+      kind: 'enemy',
+      enemyTemplateId: 'tpl_bandit',
+      col: 1,
+      row: 2,
+      rotationY: 135,
+      scale: 1.45,
+      behaviorMode: 'sit',
+      sitOffsetX: 0.1,
+      sitOffsetY: -0.2,
+      sitOffsetZ: 0.3,
+      npcName: 'Wache',
+      barkLines: ['Halt!', 'Weitergehen.'],
+      patrolWaypoints: [{ col: 3, row: 2 }],
+    });
+    const dup = buildDuplicatedNpcPlacement(src, {
+      id: 'npc_copy',
+      col: 5,
+      row: 6,
+      rotationY: 225,
+      scale: 1.6,
+      sectionId: 'tavern',
+    });
+    expect(dup.id).toBe('npc_copy');
+    expect(dup.col).toBe(5);
+    expect(dup.row).toBe(6);
+    expect(dup.rotationY).toBe(225);
+    expect(dup.scale).toBe(1.6);
+    expect(dup.sectionId).toBe('tavern');
+    expect(dup.kind).toBe('enemy');
+    expect(dup.enemyTemplateId).toBe('tpl_bandit');
+    expect(dup.behaviorMode).toBe('sit');
+    expect(dup.sitOffsetY).toBe(-0.2);
+    expect(dup.npcName).toBe('Wache');
+    expect(dup.barkLines).toEqual(['Halt!', 'Weitergehen.']);
+    expect(dup.barkLines).not.toBe(src.barkLines);
+    expect(dup.patrolWaypoints).toBeUndefined();
   });
 });

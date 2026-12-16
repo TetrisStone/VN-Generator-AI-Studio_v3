@@ -767,6 +767,8 @@ export interface DungeonNpcPlacement {
   col: number;
   row: number;
   rotationY: number;
+  /** Optional per-placement scale multiplier on top of the normalized character height (default: 1.0) */
+  scale?: number;
   sectionId?: string;
   /** Phase 2: project character bound to this figure (GLB + stats) */
   characterId?: string;
