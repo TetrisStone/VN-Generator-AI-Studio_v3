@@ -9850,8 +9850,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
                   {/* Stehen: optional custom GLB/global clip override (e.g. smithing / reading / sleeping) */}
                   {behaviorMode === 'idle' && npcClipNames.length > 0 && (() => {
-                    const embeddedClips = npcClipNames.filter((n) => !isGlobalAnimClipName(n));
-                    const globalClips = npcClipNames.filter((n) => isGlobalAnimClipName(n));
+                    const cmpClip = (a: string, b: string) =>
+                      getClipDisplayLabel(a).localeCompare(getClipDisplayLabel(b), undefined, { sensitivity: 'base', numeric: true });
+                    const embeddedClips = npcClipNames.filter((n) => !isGlobalAnimClipName(n)).sort(cmpClip);
+                    const globalClips = npcClipNames.filter((n) => isGlobalAnimClipName(n)).sort(cmpClip);
                     return (
                       <div className="flex items-center gap-1.5 ml-auto">
                         <span className="text-[10px] text-gray-400">Pose-Clip:</span>
@@ -9887,8 +9889,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
                   {/* Sitzen: Sitz-Clip selector (GLB + global Assets) + fallback hint */}
                   {behaviorMode === 'sit' && npcClipNames.length > 0 && (() => {
-                    const embeddedClips = npcClipNames.filter((n) => !isGlobalAnimClipName(n));
-                    const globalClips = npcClipNames.filter((n) => isGlobalAnimClipName(n));
+                    const cmpClip = (a: string, b: string) =>
+                      getClipDisplayLabel(a).localeCompare(getClipDisplayLabel(b), undefined, { sensitivity: 'base', numeric: true });
+                    const embeddedClips = npcClipNames.filter((n) => !isGlobalAnimClipName(n)).sort(cmpClip);
+                    const globalClips = npcClipNames.filter((n) => isGlobalAnimClipName(n)).sort(cmpClip);
                     return (
                       <div className="flex flex-wrap items-center gap-1.5 ml-auto">
                         <span className="text-[10px] text-gray-400">Sitz-Clip:</span>

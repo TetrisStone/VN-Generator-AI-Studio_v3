@@ -709,6 +709,12 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     return true;
   });
 
+  if (subTab === 'animation_3d') {
+    filteredAssets.sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+    );
+  }
+
   const updateDungeonChunkType = (assetId: string, nextType: DungeonChunkType) => {
     onUpdateAssets(assets.map(a => a.id === assetId ? { ...a, dungeonChunkType: nextType } : a));
   };

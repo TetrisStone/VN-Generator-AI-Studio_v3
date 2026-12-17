@@ -474,8 +474,20 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
     !!(abilityAnims && Object.keys(abilityAnims).length > 0) ||
     (animSpeed !== undefined && Math.abs(animSpeed - DEFAULT_COMBAT_TIME_SCALE) > 0.001);
 
-  const embeddedClips = useMemo(() => glbClips.filter((c) => !c.isGlobal), [glbClips]);
-  const globalClips = useMemo(() => glbClips.filter((c) => c.isGlobal), [glbClips]);
+  const embeddedClips = useMemo(
+    () =>
+      glbClips
+        .filter((c) => !c.isGlobal)
+        .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base', numeric: true })),
+    [glbClips]
+  );
+  const globalClips = useMemo(
+    () =>
+      glbClips
+        .filter((c) => c.isGlobal)
+        .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base', numeric: true })),
+    [glbClips]
+  );
 
   const renderClipOptions = () => (
     <>
