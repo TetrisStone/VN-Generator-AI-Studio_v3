@@ -1747,7 +1747,11 @@ const CharacterEditor: React.FC<CharacterEditorProps> = ({ character, assets, on
                 </div>
 
                 {character.model3dSrc && (
-                    <CharacterModel3dAnimations character={character} onChange={onChange} />
+                    <CharacterModel3dAnimations
+                        character={character}
+                        animationAssets={assets.filter(a => a.category === 'animation_3d')}
+                        onChange={onChange}
+                    />
                 )}
             </div>
 

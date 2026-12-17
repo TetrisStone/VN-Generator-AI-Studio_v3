@@ -3,8 +3,9 @@
 // the follower chain that walks behind the leader on its breadcrumb trail.
 import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
-import type { Character } from '../../types';
+import type { AssetItem, Character } from '../../types';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../../utils/gltfLoader';
+import { buildRetargetedClipsForModel, hasCompatibleHumanoidRig } from '../../utils/retargetAnimation';
 import { BattleAnimator, computeCharacterBounds, ensureUniqueMaterials, sanitizeCharacterMaterials, setBattleWeaponsVisible, stripRootMotion } from '../../battle/animation';
 import { buildRoster, type BuildRosterOptions, type RosterEntry } from '../../battle/roster';
 import type { Tile } from '../../battle/detection';
@@ -83,7 +84,8 @@ function buildFigure(
   entry: RosterEntry,
   glb: { scene: THREE.Group; animations: THREE.AnimationClip[] } | null,
   surfaceY: number,
-  character?: Character
+  character?: Character,
+  extraClips?: THREE.AnimationClip[]
 ): PartyFigure {
   const root = new THREE.Group();
   root.name = `Party_${entry.id}`;
@@ -119,7 +121,10 @@ function buildFigure(
     scaler.rotation.y = userRotY;
     inner.add(scaler);
 
-    const cleanClips = stripRootMotion(glb.animations, model);
+    const combinedClips = extraClips && extraClips.length > 0
+      ? [...glb.animations, ...extraClips]
+      : glb.animations;
+    const cleanClips = stripRootMotion(combinedClips, model);
     if (cleanClips.length > 0) {
       animator = new BattleAnimator(new THREE.AnimationMixer(model), cleanClips, {
         characterName: entry.name,
@@ -179,6 +184,7 @@ export class Party {
       canStep?: (from: Tile, to: Tile) => boolean;
       prebuiltRoster?: RosterEntry[];
       hidePlaceholdersWhileLoading?: boolean;
+      animationAssets?: AssetItem[];
     }
   ) {
     this.canStepFn = rosterOptions?.canStep ?? ((_from, to) => this.isWalkable(to.col, to.row));
@@ -198,14 +204,14 @@ export class Party {
       return fig;
     });
     this.followers.forEach(f => this.group.add(f.root));
-    this.ready = this.loadModels(characters);
+    this.ready = this.loadModels(characters, rosterOptions?.animationAssets ?? []);
   }
 
   get leaderEntry(): RosterEntry {
     return this.roster[0];
   }
 
-  private async loadModels(characters: Character[]) {
+  private async loadModels(characters: Character[], animationAssets: AssetItem[]) {
     for (let k = 0; k < this.followers.length; k++) {
       const f = this.followers[k];
       const char = characters.find(c => c.id === f.entry.characterId);
@@ -216,8 +222,17 @@ export class Party {
         f.root.visible = true;
         continue;
       }
+      let extraClips: THREE.AnimationClip[] = [];
+      if (animationAssets.length > 0 && hasCompatibleHumanoidRig(glb.scene)) {
+        try {
+          extraClips = await buildRetargetedClipsForModel(glb.scene, animationAssets);
+        } catch (err) {
+          console.warn('[Party] Failed to retarget global animations:', err);
+        }
+        if (this.disposed) return;
+      }
       f.animator.dispose();
-      const nf = buildFigure(f.entry, glb, this.surfaceY(), char);
+      const nf = buildFigure(f.entry, glb, this.surfaceY(), char, extraClips);
       nf.tile = f.tile;
       nf.target = f.target;
       nf.moving = f.moving;

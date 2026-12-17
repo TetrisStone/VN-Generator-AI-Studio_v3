@@ -185,8 +185,14 @@ export interface ClipMappingOptions {
   runClipName?: string;
 }
 
+function stripGlobalClipPrefix(clipName: string): string {
+  if (!clipName.startsWith('global:')) return clipName;
+  const sep = clipName.indexOf('|');
+  return sep !== -1 ? clipName.slice(sep + 1) : clipName.slice('global:'.length);
+}
+
 function splitClipTokens(clipName: string): string[] {
-  return clipName
+  return stripGlobalClipPrefix(clipName)
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
@@ -230,7 +236,7 @@ export function autoMapClipNames(
     out.run = opts.runClipName;
   }
 
-  const lowerNames = clipNames.map((name) => ({ name, lower: name.toLowerCase() }));
+  const lowerNames = clipNames.map((name) => ({ name, lower: stripGlobalClipPrefix(name).toLowerCase() }));
 
   // 3. Keyword search (case-insensitive, first match wins)
   for (const key of AUTO_DETECT_ORDER) {

@@ -117,7 +117,7 @@ export function buildDuplicatedNpcPlacement(
 export function resolveNpcExploreClips(
   clipNames: ReadonlyArray<string>,
   model3dClips?: Partial<Record<BattleClipKey, string>>,
-  placement?: Pick<DungeonNpcPlacement, 'idleClipOverride'>
+  placement?: Pick<DungeonNpcPlacement, 'idleClipOverride' | 'sitClipOverride'>
 ): ResolvedNpcExploreClips {
   const list = [...clipNames];
   if (list.length === 0) {
@@ -126,12 +126,16 @@ export function resolveNpcExploreClips(
   const available = new Set(list);
   const mapped = autoMapClipNames(list, { model3dClips });
   const baseIdle = mapped.idle || list[0];
-  const explicitOverride =
+  const explicitIdle =
     placement?.idleClipOverride && available.has(placement.idleClipOverride)
       ? placement.idleClipOverride
       : undefined;
-  const idle = explicitOverride || baseIdle;
-  const sit = mapped.sit && available.has(mapped.sit) ? mapped.sit : undefined;
+  const idle = explicitIdle || baseIdle;
+  const explicitSit =
+    placement?.sitClipOverride && available.has(placement.sitClipOverride)
+      ? placement.sitClipOverride
+      : undefined;
+  const sit = explicitSit || (mapped.sit && available.has(mapped.sit) ? mapped.sit : undefined);
   const move = mapped.walk || mapped.run || baseIdle;
   return {
     idle,

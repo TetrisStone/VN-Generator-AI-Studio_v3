@@ -11,6 +11,8 @@ import {
 } from './assetStore';
 import { mediaRefsOf, ProjectData } from './projects';
 import { invalidateRigbyCache, RIGBY_MIME } from './rigbyLoader';
+import { invalidateAnimationCache } from './retargetAnimation';
+import { FBX_MIME } from './assetStore';
 
 const IMPORT_BATCH_SIZE = 12;
 
@@ -34,6 +36,13 @@ const resolveExportExtension = (id: string, mime: string, kind?: 'image' | 'audi
       (!cleanMime || cleanMime === 'application/zip' || cleanMime === 'application/x-zip-compressed' || cleanMime === 'application/octet-stream'))
   ) {
     return 'rigby';
+  }
+  if (
+    cleanMime === FBX_MIME ||
+    cleanMime === 'application/x-fbx' ||
+    (id.startsWith('anim3d_') && (!cleanMime || cleanMime === 'application/octet-stream'))
+  ) {
+    return 'fbx';
   }
   return mimeToExtension(cleanMime, kind);
 };
@@ -201,8 +210,9 @@ export const importProjectArchive = async (
     );
   }
 
-  // Ensure any updated/replaced .rigby rigs are reloaded fresh instead of serving stale cache entries
+  // Ensure any updated/replaced .rigby rigs & 3D animations are reloaded fresh instead of serving stale cache entries
   invalidateRigbyCache();
+  invalidateAnimationCache();
 
   console.log(`Successfully imported ${importedMediaCount} media files into IndexedDB assets store.`);
   return { data, importedMediaCount, skippedMediaFiles };

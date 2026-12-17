@@ -3,6 +3,7 @@ import {
   AssetKind,
   AssetSummary,
   deleteAsset,
+  FBX_MIME,
   getAssetBlob,
   listAssets,
   saveAsset,
@@ -316,7 +317,13 @@ export const optimizeAllExistingAssets = async (
   const { imagePresets, glbTargets } = await scanAllProjectReferences(knownIds);
 
   const targets = assets.filter(
-    (a) => a.kind === 'image' || (a.kind === 'model' && a.mime !== 'application/x-rigby+zip')
+    (a) =>
+      a.kind === 'image' ||
+      (a.kind === 'model' &&
+        a.mime !== 'application/x-rigby+zip' &&
+        a.mime !== FBX_MIME &&
+        a.mime !== 'application/x-fbx' &&
+        !a.id.startsWith('anim3d_'))
   );
   let optimizedCount = 0;
   let skippedCount = 0;

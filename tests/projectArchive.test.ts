@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import { closeDB, getDB, IMAGES_STORE } from '../utils/db';
 import {
+  FBX_MIME,
   getAssetBlob,
   getAssetRecord,
   listAssetIds,
@@ -73,12 +74,14 @@ describe('Project ZIP Export & Import Round-Trip', () => {
     const introMkvId = 'video-mkv-1';
     const finisherM4vId = 'video-m4v-1';
     const zoneOgvId = 'video-ogv-1';
+    const animFbxId = 'anim3d_sit-idle-1';
     const otherProjectAssetId = 'other-project-unused-1';
 
     const rigbyBlob = await createMinimalRigbyBlob();
     const rigbyBytes = new Uint8Array(await rigbyBlob.arrayBuffer());
     const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00]);
     const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00]);
+    const fbxBytes = new TextEncoder().encode('Kaydara FBX Binary  \0\x1a\0');
     const audioBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
     const videoBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]);
 
@@ -96,6 +99,7 @@ describe('Project ZIP Export & Import Round-Trip', () => {
     await saveAsset(introMkvId, new Blob([videoBytes], { type: 'video/x-matroska' }), { kind: 'video', mime: 'video/x-matroska' });
     await saveAsset(finisherM4vId, new Blob([videoBytes], { type: 'video/x-m4v' }), { kind: 'video', mime: 'video/x-m4v' });
     await saveAsset(zoneOgvId, new Blob([videoBytes], { type: 'video/ogg' }), { kind: 'video', mime: 'video/ogg' });
+    await saveAsset(animFbxId, new Blob([fbxBytes], { type: FBX_MIME }), { kind: 'model', mime: FBX_MIME });
     await saveAsset(otherProjectAssetId, new Blob([webpBytes], { type: 'image/webp' }), { kind: 'image', mime: 'image/webp' });
 
     const projectData: ProjectData = {
@@ -205,6 +209,8 @@ describe('Project ZIP Export & Import Round-Trip', () => {
               npcName: 'Schmied',
               npcAiInstructions: 'Redet nur über Waffen und Preise.',
               npcPortraitSrc: npcPortraitId,
+              behaviorMode: 'sit',
+              sitClipOverride: `global:${animFbxId}|Sitting Idle`,
             },
           ],
           bgmUrl: bgmOpusId,
@@ -216,6 +222,15 @@ describe('Project ZIP Export & Import Round-Trip', () => {
       assets: [
         { id: bgmOpusId, name: 'Tor-Theme', category: 'audio', fileUrl: bgmOpusId, assetType: 'audio', createdAt: 1 },
         { id: introMkvId, name: 'Tor-Intro', category: 'video', fileUrl: introMkvId, assetType: 'video', videoMeta: { rating: 'normal' }, createdAt: 2 },
+        {
+          id: animFbxId,
+          name: 'Sitting Idle',
+          category: 'animation_3d',
+          fileUrl: animFbxId,
+          assetType: '3d_model',
+          animationMeta: { format: 'fbx', durationSec: 8.4, boneCount: 65, clipNames: ['mixamo.com'] },
+          createdAt: 3,
+        },
       ],
     };
 
@@ -230,6 +245,7 @@ describe('Project ZIP Export & Import Round-Trip', () => {
     expect(zip.file(`assets/${introMkvId}.mkv`)).not.toBeNull();
     expect(zip.file(`assets/${finisherM4vId}.m4v`)).not.toBeNull();
     expect(zip.file(`assets/${zoneOgvId}.ogv`)).not.toBeNull();
+    expect(zip.file(`assets/${animFbxId}.fbx`)).not.toBeNull();
 
     // Add macOS junk entries to make sure importer ignores them cleanly
     zip.file('__MACOSX/assets/._rig2d_elara-001.rigby', new Uint8Array([1, 2, 3]));
@@ -295,6 +311,12 @@ describe('Project ZIP Export & Import Round-Trip', () => {
     expect((await getAssetRecord(finisherM4vId))?.mime).toBe('video/x-m4v');
     expect((await getAssetRecord(zoneOgvId))?.kind).toBe('video');
     expect((await getAssetRecord(zoneOgvId))?.mime).toBe('video/ogg');
+    expect((await getAssetRecord(animFbxId))?.kind).toBe('model');
+    expect((await getAssetRecord(animFbxId))?.mime).toBe(FBX_MIME);
+    expect(imported.data.dungeonProjects?.[0]?.placedNpcs?.[0]?.sitClipOverride).toBe(
+      `global:${animFbxId}|Sitting Idle`
+    );
+    expect(imported.data.assets?.find((a) => a.id === animFbxId)?.animationMeta?.format).toBe('fbx');
 
     // 5. Verify storage maintenance scans enemy portraits/GLBs, NPC portraits, and protects .rigby from orphan deletion
     await saveRegistry({

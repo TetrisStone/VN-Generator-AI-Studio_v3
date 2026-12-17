@@ -113,6 +113,11 @@ export function isVideoAsset(asset: Pick<AssetItem, 'category' | 'assetType'> | 
   return asset.category === 'video' || asset.assetType === 'video';
 }
 
+export function isAnimation3dAsset(asset: Pick<AssetItem, 'category'> | null | undefined): boolean {
+  if (!asset) return false;
+  return asset.category === 'animation_3d';
+}
+
 export function getVideoAssetRating(
   videoRef: string | null | undefined,
   assets: ReadonlyArray<AssetItem> = []

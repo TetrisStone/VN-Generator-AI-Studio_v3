@@ -448,7 +448,14 @@ export interface GameSaveData {
 }
 
 // ==================== ASSET LIBRARY TYPES ====================
-export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d' | 'audio' | 'video';
+export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d' | 'animation_3d' | 'audio' | 'video';
+
+export interface Animation3dAssetMeta {
+  format?: 'fbx' | 'glb' | 'gltf';
+  durationSec?: number;
+  boneCount?: number;
+  clipNames?: string[];
+}
 
 export interface VideoAssetMeta {
   rating: VideoContentRating;
@@ -479,6 +486,7 @@ export interface AssetItem {
   characterMeta?: CharacterAssetMeta;
   locationMeta?: LocationAssetMeta;
   videoMeta?: VideoAssetMeta;
+  animationMeta?: Animation3dAssetMeta;
   assignedTo?: {
     type:
       | 'character_idle'
@@ -792,8 +800,10 @@ export interface DungeonNpcPlacement {
   groupId?: string;
   /** Exploration behavior mode (applies equally to enemies and neutral NPCs; default: 'idle') */
   behaviorMode?: DungeonNpcBehaviorMode;
-  /** Optional explicit GLB clip name used as resting/pose clip in 'idle' mode */
+  /** Optional explicit GLB/global clip name used as resting/pose clip in 'idle' mode */
   idleClipOverride?: string;
+  /** Optional explicit GLB/global clip name used in 'sit' mode (e.g. Sitting Idle vs Sitting Idle_female) */
+  sitClipOverride?: string;
   /** Optional fine-tuning world offset (meters) applied in 'sit' mode to align onto chairs/benches */
   sitOffsetX?: number;
   sitOffsetY?: number;

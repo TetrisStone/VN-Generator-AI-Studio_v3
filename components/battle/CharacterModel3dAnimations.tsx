@@ -4,8 +4,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Film, Play, RotateCcw, Loader2, Zap, X, Swords, Sparkles, Activity, Gauge } from 'lucide-react';
-import type { AbilityAnimConfig, BattleClipKey, Character } from '../../types';
+import type { AbilityAnimConfig, AssetItem, BattleClipKey, Character } from '../../types';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../../utils/gltfLoader';
+import {
+  buildRetargetedClipsForModel,
+  getClipDisplayLabel,
+  hasCompatibleHumanoidRig,
+  isGlobalAnimClipName,
+} from '../../utils/retargetAnimation';
 import { ABILITIES } from '../../battle/abilities';
 import {
   DEFAULT_COMBAT_TIME_SCALE,
@@ -40,6 +46,7 @@ export interface Model3dAnimationEditorProps {
   impactTimes?: Partial<Record<BattleClipKey, number>>;
   abilityAnims?: Record<string, AbilityAnimConfig>;
   animSpeed?: number;
+  animationAssets?: AssetItem[];
   onChange: (patch: AnimationConfigPatch) => void;
 }
 
@@ -84,9 +91,18 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
   impactTimes,
   abilityAnims,
   animSpeed,
+  animationAssets,
   onChange,
 }) => {
   const effectiveAnimSpeed = clampCombatTimeScale(animSpeed, DEFAULT_COMBAT_TIME_SCALE);
+  const globalAnimAssets = useMemo(
+    () => (animationAssets ?? []).filter((a) => a.category === 'animation_3d' && !!a.fileUrl),
+    [animationAssets]
+  );
+  const globalAnimSig = useMemo(
+    () => globalAnimAssets.map((a) => `${a.id}:${a.fileUrl}:${a.name}`).join('|'),
+    [globalAnimAssets]
+  );
   const mountRef = useRef<HTMLDivElement | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const loadedModelRef = useRef<THREE.Group | null>(null);
@@ -96,7 +112,8 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
   const flashOffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const finishCleanupRef = useRef<(() => void) | null>(null);
 
-  const [glbClips, setGlbClips] = useState<Array<{ name: string; duration: number }>>([]);
+  const [glbClips, setGlbClips] = useState<Array<{ name: string; label: string; duration: number; isGlobal: boolean }>>([]);
+  const [rigCompatible, setRigCompatible] = useState(true);
   const [hasBattleWeapon, setHasBattleWeapon] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -300,14 +317,27 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
       window.addEventListener('pointerup', onUp);
 
       const stripped = stripRootMotion(gltf.animations || [], model);
-      clipsByNameRef.current = new Map(stripped.map((c) => [c.name, c]));
-      const list = stripped.map((c) => ({ name: c.name, duration: c.duration }));
+      const canRetarget = hasCompatibleHumanoidRig(model);
+      setRigCompatible(canRetarget);
+      const globalRaw = canRetarget && globalAnimAssets.length > 0
+        ? await buildRetargetedClipsForModel(model, globalAnimAssets)
+        : [];
+      if (cancelled || !mountRef.current) return;
+      const globalStripped = globalRaw.length > 0 ? stripRootMotion(globalRaw, model) : [];
+      const combined = [...stripped, ...globalStripped];
+      clipsByNameRef.current = new Map(combined.map((c) => [c.name, c]));
+      const list = combined.map((c) => ({
+        name: c.name,
+        label: getClipDisplayLabel(c.name),
+        duration: c.duration,
+        isGlobal: isGlobalAnimClipName(c.name),
+      }));
       setGlbClips(list);
 
       const mixer = new THREE.AnimationMixer(model);
       mixerRef.current = mixer;
       const initialMap = autoMapClipNames(
-        stripped.map((c) => c.name),
+        combined.map((c) => c.name),
         { model3dClips: clipsOverride }
       );
       setHasBattleWeapon(setBattleWeaponsVisible(model, !!initialMap.combat_idle));
@@ -372,7 +402,7 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
       }
       if (container) container.innerHTML = '';
     };
-  }, [modelSrc]);
+  }, [modelSrc, globalAnimSig]);
 
   const emitPatch = (next: Partial<AnimationConfigPatch>) => {
     onChange({
@@ -444,10 +474,37 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
     !!(abilityAnims && Object.keys(abilityAnims).length > 0) ||
     (animSpeed !== undefined && Math.abs(animSpeed - DEFAULT_COMBAT_TIME_SCALE) > 0.001);
 
+  const embeddedClips = useMemo(() => glbClips.filter((c) => !c.isGlobal), [glbClips]);
+  const globalClips = useMemo(() => glbClips.filter((c) => c.isGlobal), [glbClips]);
+
+  const renderClipOptions = () => (
+    <>
+      {embeddedClips.length > 0 && (
+        <optgroup label="Im GLB eingebettet">
+          {embeddedClips.map((c) => (
+            <option key={c.name} value={c.name}>
+              {c.label} ({c.duration.toFixed(2)} s)
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {globalClips.length > 0 && (
+        <optgroup label="🌐 Globale Animationen (Assets)">
+          {globalClips.map((c) => (
+            <option key={c.name} value={c.name}>
+              🌐 {c.label} ({c.duration.toFixed(2)} s)
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </>
+  );
+
   const renderStandardKeyRow = (key: BattleClipKey, withImpactSlider: boolean) => {
     const explicit = clipsOverride?.[key] ?? '';
     const resolved = effectiveMap[key];
     const autoName = autoMap[key];
+    const autoLabel = autoName ? `${isGlobalAnimClipName(autoName) ? '🌐 ' : ''}${getClipDisplayLabel(autoName)}` : 'Ersatz-Animation';
     const impactRatio = resolveImpactTime(key, impactTimes);
     const clipDur = resolved ? clipDurations.get(resolved) ?? 0 : 0;
     const meta = SHORT_LABELS[key];
@@ -464,12 +521,8 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
             value={explicit}
             onChange={(e) => setClipOverride(key, e.target.value)}
           >
-            <option value="">Automatisch ({autoName || 'Ersatz-Animation'})</option>
-            {glbClips.map((c) => (
-              <option key={c.name} value={c.name}>
-                {c.name} ({c.duration.toFixed(2)} s)
-              </option>
-            ))}
+            <option value="">Automatisch ({autoLabel})</option>
+            {renderClipOptions()}
           </select>
           <button
             type="button"
@@ -618,7 +671,9 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
             <span className="truncate">Vorschau: <b className="text-cyan-200">{previewLabel}</b></span>
             <span className="shrink-0 flex items-center gap-2">
               {hasBattleWeapon && <span className="text-amber-300 font-semibold">⚔ Waffe im Kampf</span>}
-              <span>{glbClips.length} Clips</span>
+              <span>
+                {embeddedClips.length} GLB{globalClips.length > 0 ? ` + ${globalClips.length} 🌐` : ''}
+              </span>
             </span>
           </div>
         </div>
@@ -627,7 +682,10 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
         <div className="lg:col-span-8 space-y-4 max-h-[60vh] overflow-y-auto pr-1">
           {glbClips.length === 0 && !isLoading && !loadError && (
             <div className="text-xs text-amber-300/90 bg-amber-950/40 border border-amber-800/50 rounded-lg p-3">
-              Diese GLB-Datei enthält keine Animations-Clips. Im Kampf greifen automatisch die prozeduralen Ersatz-Animationen.
+              Diese GLB-Datei enthält keine Animations-Clips
+              {globalAnimAssets.length > 0 && !rigCompatible
+                ? ' und kein kompatibles Humanoid-Skelett (Mixamo/ActorCore) für globale Asset-Animationen.'
+                : '. Lade unter Assets → 3D-Animationen globale .fbx/.glb-Animationen hoch oder nutze die prozeduralen Ersatz-Animationen.'}
             </div>
           )}
 
@@ -679,13 +737,9 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
                       }}
                     >
                       <option value="">
-                        Standard ({fallbackClip ? fallbackClip : 'Ersatz-Animation'})
+                        Standard ({fallbackClip ? `${isGlobalAnimClipName(fallbackClip) ? '🌐 ' : ''}${getClipDisplayLabel(fallbackClip)}` : 'Ersatz-Animation'})
                       </option>
-                      {glbClips.map((c) => (
-                        <option key={c.name} value={c.name}>
-                          {c.name} ({c.duration.toFixed(2)} s)
-                        </option>
-                      ))}
+                      {renderClipOptions()}
                     </select>
                     <button
                       type="button"
@@ -768,8 +822,9 @@ export const Model3dAnimationEditor: React.FC<Model3dAnimationEditorProps> = ({
 
 export const CharacterModel3dAnimations: React.FC<{
   character: Character;
+  animationAssets?: AssetItem[];
   onChange: (u: Partial<Character>) => void;
-}> = ({ character, onChange }) => {
+}> = ({ character, animationAssets, onChange }) => {
   if (!character.model3dSrc) return null;
   return (
     <div className="bg-gray-900/75 border border-gray-700/80 rounded-xl p-4 mt-2">
@@ -781,6 +836,7 @@ export const CharacterModel3dAnimations: React.FC<{
         impactTimes={character.model3dImpactTimes}
         abilityAnims={character.model3dAbilityAnims}
         animSpeed={character.model3dAnimSpeed}
+        animationAssets={animationAssets}
         onChange={(patch) => onChange(patch)}
       />
     </div>

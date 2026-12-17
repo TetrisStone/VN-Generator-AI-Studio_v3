@@ -66,6 +66,19 @@ export const isGlbBytes = (buf: ArrayBuffer): boolean => {
   return view[0] === 0x67 && view[1] === 0x6c && view[2] === 0x54 && view[3] === 0x46; // "glTF"
 };
 
+export const isFbxBytes = (buf: ArrayBuffer): boolean => {
+  if (buf.byteLength < 18) return false;
+  const view = new Uint8Array(buf, 0, 18);
+  // "Kaydara FBX Binary"
+  const magic = 'Kaydara FBX Binary';
+  for (let i = 0; i < magic.length; i++) {
+    if (view[i] !== magic.charCodeAt(i)) return false;
+  }
+  return true;
+};
+
+export const FBX_MIME = 'model/vnd.fbx';
+
 export const isZipBytes = (buf: ArrayBuffer): boolean => {
   if (buf.byteLength < 4) return false;
   const view = new Uint8Array(buf, 0, 4);
@@ -110,6 +123,8 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/avif': 'avif',
   'model/gltf-binary': 'glb',
   'model/gltf+json': 'gltf',
+  'model/vnd.fbx': 'fbx',
+  'application/x-fbx': 'fbx',
   'application/x-rigby+zip': 'rigby',
   'audio/mpeg': 'mp3',
   'audio/mp3': 'mp3',
@@ -143,6 +158,7 @@ const EXT_TO_MIME: Record<string, string> = {
   avif: 'image/avif',
   glb: 'model/gltf-binary',
   gltf: 'model/gltf+json',
+  fbx: 'model/vnd.fbx',
   rigby: 'application/x-rigby+zip',
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
@@ -202,8 +218,9 @@ export const saveAsset = async (id: string, blob: Blob, meta?: AssetMeta): Promi
   let mime = meta?.mime || blob.type || 'application/octet-stream';
   if (mime === 'application/octet-stream' && !meta?.kind && blob.size >= 4) {
     try {
-      const head = await blob.slice(0, 4).arrayBuffer();
+      const head = await blob.slice(0, 20).arrayBuffer();
       if (isGlbBytes(head)) mime = 'model/gltf-binary';
+      else if (isFbxBytes(head)) mime = FBX_MIME;
       else if (id.startsWith('rig2d_') && isZipBytes(head)) mime = 'application/x-rigby+zip';
     } catch {
       // keep fallback mime

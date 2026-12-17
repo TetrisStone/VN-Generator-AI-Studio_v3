@@ -6,9 +6,10 @@ import { useI18n } from '../utils/i18n';
 import { AsyncImage } from './ui/AsyncImage';
 import { AsyncVideo } from './ui/AsyncVideo';
 import { AudioPreviewButton } from './ui/AudioPreviewButton';
-import { saveAsset, deleteAsset, inferMimeFromFileName } from '../utils/assetStore';
+import { saveAsset, deleteAsset, inferMimeFromFileName, FBX_MIME } from '../utils/assetStore';
 import { compressImage } from '../utils/compressImage';
 import { optimizeGlbBlob, formatBytes } from '../utils/optimizeGlb';
+import { inspectAnimationAssetBuffer, invalidateAnimationCache } from '../utils/retargetAnimation';
 import { generateComfyImageBlob, prepareComfyWorkflow } from '../services/comfyService';
 import { TagSelector } from './TagSelector';
 import {
@@ -17,6 +18,7 @@ import {
   getVideoAssetUsages,
   isAudioAsset,
   isVideoAsset,
+  isAnimation3dAsset,
   PRESET_ARCHETYPES,
   getArchetypeLabel,
   inferDungeonAssetType,
@@ -50,7 +52,8 @@ import {
   Square,
   DoorClosed,
   Home,
-  Package
+  Package,
+  Activity
 } from 'lucide-react';
 
 interface AssetManagerProps {
@@ -206,7 +209,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
   onUpdateMaps,
 }) => {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d' | 'audio' | 'video'>('all');
+  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d' | 'animation_3d' | 'audio' | 'video'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unassigned' | 'assigned'>('all');
   const [dungeonChunkFilter, setDungeonChunkFilter] = useState<'all' | DungeonChunkType>('all');
@@ -316,11 +319,38 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         const file = files[i];
         try {
           const isGlb = /\.(glb|gltf)$/i.test(file.name) || file.type === 'model/gltf-binary' || file.type === 'model/gltf+json';
+          const isFbx = /\.fbx$/i.test(file.name) || file.type === FBX_MIME || file.type === 'application/x-fbx';
+          const isAnim3dFile = isFbx || (subTab === 'animation_3d' && isGlb);
           const isAudioFile = file.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(file.name);
           const isVideoFile = file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|ogv)$/i.test(file.name);
           const nameClean = file.name.replace(/\.[^/.]+$/, "");
 
-          if (isVideoFile || subTab === 'video') {
+          if (isAnim3dFile || subTab === 'animation_3d') {
+            if (!isFbx && !isGlb) {
+              failedFiles.push(`${file.name} (kein .fbx/.glb)`);
+              continue;
+            }
+            const buf = await file.arrayBuffer();
+            const meta = await inspectAnimationAssetBuffer(buf, file.name);
+            if (!meta) {
+              failedFiles.push(`${file.name} (keine gültige Skelett-Animation gefunden)`);
+              continue;
+            }
+            const assetId = `anim3d_${crypto.randomUUID()}`;
+            const mime = isFbx ? FBX_MIME : (file.name.toLowerCase().endsWith('.gltf') ? 'model/gltf+json' : 'model/gltf-binary');
+            await saveAsset(assetId, file, { kind: 'model', mime });
+            invalidateAnimationCache(assetId);
+            createdAssets.push({
+              id: assetId,
+              name: nameClean || 'Animation',
+              category: 'animation_3d',
+              fileUrl: assetId,
+              assetType: 'model',
+              fileSize: file.size,
+              animationMeta: meta,
+              createdAt: Date.now() + i,
+            });
+          } else if (isVideoFile || subTab === 'video') {
             if (!isVideoFile) {
               failedFiles.push(`${file.name} (keine Video-Datei)`);
               continue;
@@ -517,6 +547,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
     if (asset.fileUrl) {
       try {
         await deleteAsset(asset.fileUrl);
+        if (isAnimation3dAsset(asset)) invalidateAnimationCache(asset.fileUrl);
       } catch (e) {
         console.error("Fehler beim Löschen aus dem Asset-Speicher:", e);
       }
@@ -698,13 +729,15 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               multiple
               onChange={handleUploadFile}
               accept={
-                subTab === 'dungeon_3d'
-                  ? '.glb,.gltf'
-                  : subTab === 'audio'
-                    ? 'audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus'
-                    : subTab === 'video'
-                      ? 'video/*,.mp4,.webm,.mov,.m4v'
-                      : 'image/*,audio/*,video/*,.glb,.gltf'
+                subTab === 'animation_3d'
+                  ? '.fbx,.glb,.gltf'
+                  : subTab === 'dungeon_3d'
+                    ? '.glb,.gltf'
+                    : subTab === 'audio'
+                      ? 'audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus'
+                      : subTab === 'video'
+                        ? 'video/*,.mp4,.webm,.mov,.m4v'
+                        : 'image/*,audio/*,video/*,.glb,.gltf,.fbx'
               }
               className="hidden"
             />
@@ -745,16 +778,18 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               <span>
                 {uploadProgress
                   ? `Hochladen (${uploadProgress.done}/${uploadProgress.total})…`
-                  : subTab === 'dungeon_3d'
-                    ? '3D-GLB hochladen'
-                    : subTab === 'audio'
-                      ? 'Musik hochladen'
-                      : subTab === 'video'
-                        ? 'Videos hochladen'
-                        : t('assets.upload')}
+                  : subTab === 'animation_3d'
+                    ? 'Animationen (.fbx/.glb) hochladen'
+                    : subTab === 'dungeon_3d'
+                      ? '3D-GLB hochladen'
+                      : subTab === 'audio'
+                        ? 'Musik hochladen'
+                        : subTab === 'video'
+                          ? 'Videos hochladen'
+                          : t('assets.upload')}
               </span>
             </Button>
-            {subTab !== 'dungeon_3d' && subTab !== 'audio' && subTab !== 'video' && (
+            {subTab !== 'dungeon_3d' && subTab !== 'animation_3d' && subTab !== 'audio' && subTab !== 'video' && (
               <Button
                 onClick={() => setShowAiModal(true)}
                 className="text-xs py-2 px-3 flex items-center gap-2"
@@ -802,6 +837,12 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'dungeon_3d' ? 'vn-item--on text-emerald-200' : 'text-gray-400 hover:text-white'}`}
             >
               <Box size={14} /> 3D-Dungeon ({assets.filter(a => a.category === 'dungeon_3d').length})
+            </button>
+            <button
+              onClick={() => setSubTab('animation_3d')}
+              className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'animation_3d' ? 'vn-item--on text-purple-200' : 'text-gray-400 hover:text-white'}`}
+            >
+              <Activity size={14} /> 3D-Animationen ({assets.filter(a => isAnimation3dAsset(a)).length})
             </button>
             <button
               onClick={() => setSubTab('audio')}
@@ -1008,15 +1049,27 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         {filteredAssets.length === 0 ? (
           <EmptyState
             className="mt-6"
-            icon={subTab === 'dungeon_3d' ? <Box size={40} /> : <ImageIcon size={40} />}
-            title={subTab === 'dungeon_3d' ? 'Noch keine 3D-Dungeon-Teile' : 'Keine Assets in dieser Ansicht'}
+            icon={subTab === 'animation_3d' ? <Activity size={40} /> : subTab === 'dungeon_3d' ? <Box size={40} /> : <ImageIcon size={40} />}
+            title={
+              subTab === 'animation_3d'
+                ? 'Noch keine globalen 3D-Animationen'
+                : subTab === 'dungeon_3d'
+                  ? 'Noch keine 3D-Dungeon-Teile'
+                  : 'Keine Assets in dieser Ansicht'
+            }
             text={
-              subTab === 'dungeon_3d'
-                ? 'Lade hier deine Boden- (8×8m), Wand- (8m), Tür-, Gebäude- (Buildings) und Sonstige 3D-Assets (.glb) hoch. Sie stehen danach automatisch in allen Dungeons im Bau-Menü zur Verfügung.'
-                : 'Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann.'
+              subTab === 'animation_3d'
+                ? 'Lade hier Mixamo-.fbx oder .glb-Animationen hoch (z. B. Sitting Idle, Walking, Angriffe). Sie stehen danach automatisch für alle Charaktere, Gegner und Dorf-NPCs per Live-Retargeting zur Verfügung.'
+                : subTab === 'dungeon_3d'
+                  ? 'Lade hier deine Boden- (8×8m), Wand- (8m), Tür-, Gebäude- (Buildings) und Sonstige 3D-Assets (.glb) hoch. Sie stehen danach automatisch in allen Dungeons im Bau-Menü zur Verfügung.'
+                  : 'Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann.'
             }
             action={
-              subTab === 'dungeon_3d' ? (
+              subTab === 'animation_3d' ? (
+                <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
+                  <Upload size={14} className="mr-1.5" /> Erste 3D-Animation (.fbx / .glb) hochladen
+                </Button>
+              ) : subTab === 'dungeon_3d' ? (
                 <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
                   <Upload size={14} className="mr-1.5" /> Erstes 3D-GLB hochladen
                 </Button>
@@ -1038,7 +1091,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
             {filteredAssets.map(asset => {
-              const isModel3d = asset.category === 'dungeon_3d' || asset.assetType === 'model';
+              const isAnim3d = isAnimation3dAsset(asset);
+              const isModel3d = !isAnim3d && (asset.category === 'dungeon_3d' || asset.assetType === 'model');
               const isAudio = isAudioAsset(asset);
               const isVideo = isVideoAsset(asset);
               const chunkType: DungeonChunkType = asset.dungeonChunkType || 'floor';
@@ -1086,6 +1140,22 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                           ? ` · ${formatBytes(asset.fileSize)}`
                           : ''}
                       </span>
+                    </div>
+                  ) : isAnim3d ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-purple-950/75 via-indigo-950/55 to-gray-950 text-purple-200 px-3">
+                      <Activity size={28} className="text-purple-400" />
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-purple-200/90">
+                        {(asset.animationMeta?.format || 'fbx').toUpperCase()}
+                        {typeof asset.animationMeta?.durationSec === 'number'
+                          ? ` · ${asset.animationMeta.durationSec.toFixed(1)}s`
+                          : ''}
+                        {typeof asset.animationMeta?.boneCount === 'number' && asset.animationMeta.boneCount > 0
+                          ? ` · ${asset.animationMeta.boneCount} Bones`
+                          : ''}
+                      </span>
+                      {typeof asset.fileSize === 'number' && asset.fileSize > 0 && (
+                        <span className="text-[10px] font-mono text-gray-400">{formatBytes(asset.fileSize)}</span>
+                      )}
                     </div>
                   ) : isModel3d ? (
                     <div className={`w-full h-full flex flex-col items-center justify-center gap-1.5 ${
@@ -1146,6 +1216,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       ? 'Scene BG'
                       : asset.category === 'characters'
                       ? 'Charakter'
+                      : isAnim3d
+                      ? '3D-Anim'
                       : asset.category === 'dungeon_3d'
                       ? '3D-Dungeon'
                       : 'Karte'}
@@ -1423,7 +1495,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">Kategorie</label>
                 <select
                   value={editingAsset.category}
-                  disabled={editingAsset.assetType === 'model' || editingAsset.category === 'dungeon_3d' || isAudioAsset(editingAsset) || isVideoAsset(editingAsset)}
+                  disabled={editingAsset.assetType === 'model' || editingAsset.category === 'dungeon_3d' || isAnimation3dAsset(editingAsset) || isAudioAsset(editingAsset) || isVideoAsset(editingAsset)}
                   onChange={e => setEditingAsset({ ...editingAsset, category: e.target.value as AssetCategory })}
                   className="w-full bg-gray-950 border border-gray-700 rounded p-2 text-white outline-none focus:border-emerald-500 disabled:opacity-60"
                 >
@@ -1431,6 +1503,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   <option value="characters">Charakter</option>
                   <option value="maps">Weltkarte</option>
                   <option value="dungeon_3d">3D-Dungeon-Teil (GLB)</option>
+                  <option value="animation_3d">3D-Animation (FBX / GLB)</option>
                   <option value="audio">Musik / Audio</option>
                   <option value="video">Video</option>
                 </select>
@@ -1458,7 +1531,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               )}
 
               {/* 3D Dungeon Chunk Type */}
-              {(editingAsset.category === 'dungeon_3d' || editingAsset.assetType === 'model') && (
+              {!isAnimation3dAsset(editingAsset) && (editingAsset.category === 'dungeon_3d' || editingAsset.assetType === 'model') && (
                 <div className="p-3 bg-gray-950 border border-gray-800 rounded-lg">
                   <label className="text-gray-400 uppercase font-bold text-[10px] block mb-1">3D-Dungeon-Typ</label>
                   <select

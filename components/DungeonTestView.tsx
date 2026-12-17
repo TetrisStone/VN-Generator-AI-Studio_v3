@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -46,6 +46,12 @@ import { AsyncVideo } from './ui/AsyncVideo';
 import { isVideoAssetPlayable } from '../utils/contentSettings';
 import { saveAsset } from '../utils/assetStore';
 import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
+import {
+  buildRetargetedClipsForModel,
+  getClipDisplayLabel,
+  hasCompatibleHumanoidRig,
+  isGlobalAnimClipName,
+} from '../utils/retargetAnimation';
 import { optimizeGlbBlob, GlbOptimizationReport, formatBytes } from '../utils/optimizeGlb';
 import {
   buildBlockedEdges,
@@ -964,6 +970,15 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   useEffect(() => {
     assetsRef.current = assets;
   }, [assets]);
+  const globalAnimAssets = useMemo(
+    () => assets.filter((a) => a.category === 'animation_3d' && !!a.fileUrl),
+    [assets]
+  );
+  const globalAnimAssetsRef = useRef<AssetItem[]>(globalAnimAssets);
+  useEffect(() => {
+    globalAnimAssetsRef.current = globalAnimAssets;
+  }, [globalAnimAssets]);
+  const [, setNpcClipsRevision] = useState(0);
   const onUpdateAssetsRef = useRef(onUpdateAssets);
   useEffect(() => {
     onUpdateAssetsRef.current = onUpdateAssets;
@@ -2233,6 +2248,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     sceneRef.current.add(root);
     characterRootRef.current = root;
 
+    // Capture clean bind-pose reference before mixer starts playing embedded clips
+    const animAssets = globalAnimAssetsRef.current;
+    const bindPoseClone =
+      animAssets.length > 0 && hasCompatibleHumanoidRig(model)
+        ? (cloneSkeleton(model) as THREE.Group)
+        : null;
+
     // Process Animations (strip X/Z root motion so characters stay on their tile)
     const clips = stripRootMotion(gltf.animations || [], model);
     gltfClipsMapRef.current.clear();
@@ -2250,8 +2272,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       animationMixerRef.current = mixer;
 
       // Auto-detect Idle & Run clips or use config
-      let idleName = config?.idleClipName || clipNames.find(n => /idle|stand|wait|pose/i.test(n)) || clipNames[0];
-      let runName = config?.runClipName || clipNames.find(n => /run|walk|move|jog/i.test(n)) || clipNames[1] || clipNames[0];
+      let idleName = (config?.idleClipName && gltfClipsMapRef.current.has(config.idleClipName) ? config.idleClipName : '')
+        || clipNames.find(n => /idle|stand|wait|pose/i.test(n))
+        || clipNames[0];
+      let runName = (config?.runClipName && gltfClipsMapRef.current.has(config.runClipName) ? config.runClipName : '')
+        || clipNames.find(n => /run|walk|move|jog/i.test(n))
+        || clipNames[1]
+        || clipNames[0];
 
       setSelectedIdleClip(idleName);
       setSelectedRunClip(runName);
@@ -2272,6 +2299,65 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       setSelectedRunClip('');
       selectedIdleClipRef.current = '';
       selectedRunClipRef.current = '';
+    }
+
+    // Async retargeting of global 3D Animation Library assets (non-blocking)
+    if (bindPoseClone && animAssets.length > 0) {
+      void buildRetargetedClipsForModel(bindPoseClone, animAssets)
+        .then((rawGlobalClips) => {
+          if (characterRootRef.current !== root || rawGlobalClips.length === 0) return;
+          const cleanGlobal = stripRootMotion(rawGlobalClips, model);
+          const mergedNames = [...gltfClipsMapRef.current.keys()];
+          let added = false;
+          for (const clip of cleanGlobal) {
+            if (!gltfClipsMapRef.current.has(clip.name)) {
+              gltfClipsMapRef.current.set(clip.name, clip);
+              mergedNames.push(clip.name);
+              added = true;
+            }
+          }
+          if (!added) return;
+          setAvailableClips(mergedNames);
+
+          let mixer = animationMixerRef.current;
+          if (!mixer) {
+            mixer = new THREE.AnimationMixer(model);
+            animationMixerRef.current = mixer;
+          }
+
+          const mapped = autoMapClipNames(mergedNames, {
+            idleClipName: config?.idleClipName,
+            runClipName: config?.runClipName,
+          });
+          const nextIdle =
+            config?.idleClipName && gltfClipsMapRef.current.has(config.idleClipName)
+              ? config.idleClipName
+              : (selectedIdleClipRef.current || mapped.idle || mergedNames[0] || '');
+          const nextRun =
+            config?.runClipName && gltfClipsMapRef.current.has(config.runClipName)
+              ? config.runClipName
+              : (selectedRunClipRef.current || mapped.run || mergedNames[1] || mergedNames[0] || '');
+
+          if (nextIdle !== selectedIdleClipRef.current) {
+            setSelectedIdleClip(nextIdle);
+            selectedIdleClipRef.current = nextIdle;
+            if (!activeActionRef.current || activeActionNameRef.current === 'idle') {
+              const nextIdleClip = gltfClipsMapRef.current.get(nextIdle);
+              if (nextIdleClip) {
+                activeActionRef.current?.stop();
+                const action = mixer.clipAction(nextIdleClip);
+                action.play();
+                activeActionRef.current = action;
+                activeActionNameRef.current = 'idle';
+              }
+            }
+          }
+          if (nextRun !== selectedRunClipRef.current) {
+            setSelectedRunClip(nextRun);
+            selectedRunClipRef.current = nextRun;
+          }
+        })
+        .catch((err) => console.warn('[Leader] Global animation retargeting failed:', err));
     }
 
     setCustomModelLoaded(true);
@@ -5633,6 +5719,35 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
       // Initialize behavior pose (idle / sit / custom clip), sit offset, and Play Mode runtime state
       applyNpcBehaviorVisual(inst, { instant: true });
+
+      // Async retargeting of global 3D Animation Library assets using the clean un-animated gltf.scene
+      const animAssets = globalAnimAssetsRef.current;
+      if (animAssets.length > 0 && hasCompatibleHumanoidRig(gltf.scene)) {
+        void buildRetargetedClipsForModel(gltf.scene, animAssets)
+          .then((rawGlobalClips) => {
+            if (rawGlobalClips.length === 0) return;
+            if (!placedNpcsGroup.children.includes(holder)) return;
+            const cleanGlobal = stripRootMotion(rawGlobalClips, model);
+            const existingClips = (holder.userData.clips as THREE.AnimationClip[] | undefined) ?? [];
+            const existingNames = new Set(existingClips.map((c) => c.name));
+            const appended = cleanGlobal.filter((c) => !existingNames.has(c.name));
+            if (appended.length === 0) return;
+            holder.userData.clips = [...existingClips, ...appended];
+            if (!holder.userData.mixer) {
+              const nextMixer = new THREE.AnimationMixer(model);
+              holder.userData.mixer = nextMixer;
+              npcMixersRef.current = [
+                ...npcMixersRef.current.filter((x) => x.id !== inst.id),
+                { id: inst.id, mixer: nextMixer },
+              ];
+            }
+            const latestInst = placedNpcsRef.current.find((p) => p.id === inst.id) ?? inst;
+            applyNpcBehaviorVisual(latestInst, { instant: true });
+            setNpcClipsRevision((r) => r + 1);
+          })
+          .catch((err) => console.warn('[NPC] Global animation retargeting failed:', err));
+      }
+
       return holder;
     };
 
@@ -7999,6 +8114,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           canStep: canPartyStep,
           prebuiltRoster,
           hidePlaceholdersWhileLoading: true,
+          animationAssets: globalAnimAssetsRef.current,
         }
       );
       partyRef.current = party;
@@ -8690,6 +8806,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             },
             prebuiltRoster,
             hidePlaceholdersWhileLoading: true,
+            animationAssets: globalAnimAssetsRef.current,
           }
         );
         partyRef.current = party;
@@ -9731,41 +9848,93 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
                     })}
                   </div>
 
-                  {/* Stehen: optional custom GLB clip override (e.g. smithing / reading / sleeping) */}
-                  {behaviorMode === 'idle' && npcClipNames.length > 0 && (
-                    <div className="flex items-center gap-1.5 ml-auto">
-                      <span className="text-[10px] text-gray-400">Pose-Clip:</span>
-                      <select
-                        value={selectedNpc.idleClipOverride ?? ''}
-                        onChange={(e) =>
-                          updateSelectedNpc(selectedNpc.id, { idleClipOverride: e.target.value || undefined })
-                        }
-                        className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[200px]"
-                        title="Optionaler GLB-Clip statt Standard-Idle (z. B. Schmieden, Lesen, Schlafen)"
-                      >
-                        <option value="">Automatisch ({exploreClips?.baseIdle ?? 'idle'})</option>
-                        {npcClipNames.map(name => (
-                          <option key={name} value={name}>{name}</option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  {/* Sitzen: clip availability hint */}
-                  {behaviorMode === 'sit' && npcClipNames.length > 0 && !exploreClips?.hasSitClip && (
-                    <div className="flex items-center gap-1.5 ml-auto text-[10px] text-amber-300 bg-amber-950/60 border border-amber-700/60 rounded-lg px-2 py-1">
-                      <span>Kein Sitz-Clip im GLB erkannt</span>
-                      {hasNpcLibAnimModal && (
-                        <button
-                          type="button"
-                          onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: selectedNpc.libraryId })}
-                          className="underline font-bold text-amber-200 hover:text-white"
+                  {/* Stehen: optional custom GLB/global clip override (e.g. smithing / reading / sleeping) */}
+                  {behaviorMode === 'idle' && npcClipNames.length > 0 && (() => {
+                    const embeddedClips = npcClipNames.filter((n) => !isGlobalAnimClipName(n));
+                    const globalClips = npcClipNames.filter((n) => isGlobalAnimClipName(n));
+                    return (
+                      <div className="flex items-center gap-1.5 ml-auto">
+                        <span className="text-[10px] text-gray-400">Pose-Clip:</span>
+                        <select
+                          value={selectedNpc.idleClipOverride ?? ''}
+                          onChange={(e) =>
+                            updateSelectedNpc(selectedNpc.id, { idleClipOverride: e.target.value || undefined })
+                          }
+                          className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[220px]"
+                          title="Optionaler GLB- oder globaler Clip statt Standard-Idle (z. B. Schmieden, Lesen, Schlafen)"
                         >
-                          Zuordnen
-                        </button>
-                      )}
-                    </div>
-                  )}
+                          <option value="">
+                            Automatisch ({exploreClips?.baseIdle ? getClipDisplayLabel(exploreClips.baseIdle) : 'idle'})
+                          </option>
+                          {embeddedClips.length > 0 && (
+                            <optgroup label="Im GLB eingebettet">
+                              {embeddedClips.map((name) => (
+                                <option key={name} value={name}>{name}</option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {globalClips.length > 0 && (
+                            <optgroup label="🌐 Globale Animationen (Assets)">
+                              {globalClips.map((name) => (
+                                <option key={name} value={name}>{getClipDisplayLabel(name)}</option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Sitzen: Sitz-Clip selector (GLB + global Assets) + fallback hint */}
+                  {behaviorMode === 'sit' && npcClipNames.length > 0 && (() => {
+                    const embeddedClips = npcClipNames.filter((n) => !isGlobalAnimClipName(n));
+                    const globalClips = npcClipNames.filter((n) => isGlobalAnimClipName(n));
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                        <span className="text-[10px] text-gray-400">Sitz-Clip:</span>
+                        <select
+                          value={selectedNpc.sitClipOverride ?? ''}
+                          onChange={(e) =>
+                            updateSelectedNpc(selectedNpc.id, { sitClipOverride: e.target.value || undefined })
+                          }
+                          className="px-2 py-1 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 text-[11px] max-w-[220px]"
+                          title="Sitz-Animation für diese Figur wählen (eingebettet im GLB oder global aus Assets)"
+                        >
+                          <option value="">
+                            Automatisch ({exploreClips?.hasSitClip && exploreClips?.sit ? getClipDisplayLabel(exploreClips.sit) : 'kein Sitz-Clip'})
+                          </option>
+                          {embeddedClips.length > 0 && (
+                            <optgroup label="Im GLB eingebettet">
+                              {embeddedClips.map((name) => (
+                                <option key={name} value={name}>{name}</option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {globalClips.length > 0 && (
+                            <optgroup label="🌐 Globale Animationen (Assets)">
+                              {globalClips.map((name) => (
+                                <option key={name} value={name}>{getClipDisplayLabel(name)}</option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+                        {!exploreClips?.hasSitClip && !selectedNpc.sitClipOverride && (
+                          <div className="flex items-center gap-1.5 text-[10px] text-amber-300 bg-amber-950/60 border border-amber-700/60 rounded-lg px-2 py-1">
+                            <span>Kein Sitz-Clip erkannt</span>
+                            {hasNpcLibAnimModal && (
+                              <button
+                                type="button"
+                                onClick={() => setAnimModalTarget({ kind: 'npcLib', entryId: selectedNpc.libraryId })}
+                                className="underline font-bold text-amber-200 hover:text-white"
+                              >
+                                Zuordnen
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Sitzen: live X / Y / Z fine-tuning controls */}
@@ -11132,6 +11301,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
               impactTimes={base.model3dImpactTimes}
               abilityAnims={base.model3dAbilityAnims}
               animSpeed={base.model3dAnimSpeed}
+              animationAssets={globalAnimAssets}
               onChange={updateBaseCharAnims}
               onClose={() => setAnimModalTarget(null)}
             />
@@ -11148,6 +11318,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             impactTimes={entry.model3dImpactTimes}
             abilityAnims={entry.model3dAbilityAnims}
             animSpeed={entry.model3dAnimSpeed}
+            animationAssets={globalAnimAssets}
             onChange={(patch) => updateNpcLibAnims(entry.id, patch)}
             onClose={() => setAnimModalTarget(null)}
           />
