@@ -976,9 +976,11 @@ export class BattleVfxManager {
       weaken: 0xa855f7,
       expose: 0xf43f5e,
       empower_next: 0xfbbf24,
+      pinned: 0x22d3ee,
+      crit_mark: 0xfacc15,
     };
     const color = colorMap[kind];
-    if (kind === 'weaken' || kind === 'expose') {
+    if (kind === 'weaken' || kind === 'expose' || kind === 'pinned') {
       const group = new THREE.Group();
       group.position.set(at.x, surfaceY + 1.4, at.z);
       const ringMat = new THREE.MeshBasicMaterial({

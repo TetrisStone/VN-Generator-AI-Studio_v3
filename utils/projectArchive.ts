@@ -12,6 +12,7 @@ import {
 import { mediaRefsOf, ProjectData } from './projects';
 import { invalidateRigbyCache, RIGBY_MIME } from './rigbyLoader';
 import { invalidateAnimationCache } from './retargetAnimation';
+import { invalidateGlbBufferCache } from './gltfLoader';
 import { FBX_MIME } from './assetStore';
 
 const IMPORT_BATCH_SIZE = 12;
@@ -210,9 +211,10 @@ export const importProjectArchive = async (
     );
   }
 
-  // Ensure any updated/replaced .rigby rigs & 3D animations are reloaded fresh instead of serving stale cache entries
+  // Ensure any updated/replaced .rigby rigs, GLB buffers & 3D animations are reloaded fresh instead of serving stale cache entries
   invalidateRigbyCache();
   invalidateAnimationCache();
+  invalidateGlbBufferCache();
 
   console.log(`Successfully imported ${importedMediaCount} media files into IndexedDB assets store.`);
   return { data, importedMediaCount, skippedMediaFiles };

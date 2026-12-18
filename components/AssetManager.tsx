@@ -19,6 +19,7 @@ import {
   isAudioAsset,
   isVideoAsset,
   isAnimation3dAsset,
+  isLoadingScreenAsset,
   PRESET_ARCHETYPES,
   getArchetypeLabel,
   inferDungeonAssetType,
@@ -209,7 +210,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
   onUpdateMaps,
 }) => {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d' | 'animation_3d' | 'audio' | 'video'>('all');
+  const [subTab, setSubTab] = useState<'all' | 'scene_bg' | 'characters' | 'maps' | 'dungeon_3d' | 'animation_3d' | 'loading_screen' | 'audio' | 'video'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unassigned' | 'assigned'>('all');
   const [dungeonChunkFilter, setDungeonChunkFilter] = useState<'all' | DungeonChunkType>('all');
@@ -437,7 +438,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               category,
               fileUrl: newId,
               assetType: assetKind,
-              locationMeta: category !== 'characters' ? {
+              locationMeta: (category === 'scene_bg' || category === 'maps') ? {
                 environment: (envFilter !== 'all' ? envFilter : 'indoor') as 'indoor' | 'outdoor' | 'dungeon',
                 tags: tagFilter !== 'all' ? [tagFilter] : []
               } : undefined,
@@ -739,11 +740,13 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   ? '.fbx,.glb,.gltf'
                   : subTab === 'dungeon_3d'
                     ? '.glb,.gltf'
-                    : subTab === 'audio'
-                      ? 'audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus'
-                      : subTab === 'video'
-                        ? 'video/*,.mp4,.webm,.mov,.m4v'
-                        : 'image/*,audio/*,video/*,.glb,.gltf,.fbx'
+                    : subTab === 'loading_screen'
+                      ? 'image/*'
+                      : subTab === 'audio'
+                        ? 'audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus'
+                        : subTab === 'video'
+                          ? 'video/*,.mp4,.webm,.mov,.m4v'
+                          : 'image/*,audio/*,video/*,.glb,.gltf,.fbx'
               }
               className="hidden"
             />
@@ -788,11 +791,13 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                     ? 'Animationen (.fbx/.glb) hochladen'
                     : subTab === 'dungeon_3d'
                       ? '3D-GLB hochladen'
-                      : subTab === 'audio'
-                        ? 'Musik hochladen'
-                        : subTab === 'video'
-                          ? 'Videos hochladen'
-                          : t('assets.upload')}
+                      : subTab === 'loading_screen'
+                        ? 'Ladebilder hochladen'
+                        : subTab === 'audio'
+                          ? 'Musik hochladen'
+                          : subTab === 'video'
+                            ? 'Videos hochladen'
+                            : t('assets.upload')}
               </span>
             </Button>
             {subTab !== 'dungeon_3d' && subTab !== 'animation_3d' && subTab !== 'audio' && subTab !== 'video' && (
@@ -849,6 +854,12 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'animation_3d' ? 'vn-item--on text-purple-200' : 'text-gray-400 hover:text-white'}`}
             >
               <Activity size={14} /> 3D-Animationen ({assets.filter(a => isAnimation3dAsset(a)).length})
+            </button>
+            <button
+              onClick={() => setSubTab('loading_screen')}
+              className={`vn-item px-3 py-1.5 text-xs font-semibold transition-colors flex items-center gap-1.5 ${subTab === 'loading_screen' ? 'vn-item--on text-amber-200' : 'text-gray-400 hover:text-white'}`}
+            >
+              <ImageIcon size={14} /> Ladebildschirme ({assets.filter(a => isLoadingScreenAsset(a)).length})
             </button>
             <button
               onClick={() => setSubTab('audio')}
@@ -1061,14 +1072,18 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                 ? 'Noch keine globalen 3D-Animationen'
                 : subTab === 'dungeon_3d'
                   ? 'Noch keine 3D-Dungeon-Teile'
-                  : 'Keine Assets in dieser Ansicht'
+                  : subTab === 'loading_screen'
+                    ? 'Noch keine Ladebildschirme'
+                    : 'Keine Assets in dieser Ansicht'
             }
             text={
               subTab === 'animation_3d'
                 ? 'Lade hier Mixamo-.fbx oder .glb-Animationen hoch (z. B. Sitting Idle, Walking, Angriffe). Sie stehen danach automatisch für alle Charaktere, Gegner und Dorf-NPCs per Live-Retargeting zur Verfügung.'
                 : subTab === 'dungeon_3d'
                   ? 'Lade hier deine Boden- (8×8m), Wand- (8m), Tür-, Gebäude- (Buildings) und Sonstige 3D-Assets (.glb) hoch. Sie stehen danach automatisch in allen Dungeons im Bau-Menü zur Verfügung.'
-                  : 'Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann.'
+                  : subTab === 'loading_screen'
+                    ? 'Lade hier stimmungsvolle Bilder (16:9 empfohlen) hoch. Beim Laden eines Dungeons oder einer 3D-Location wird immer zufällig eines davon als Ladebildschirm angezeigt.'
+                    : 'Lade ein neues Asset hoch oder erstelle ein KI-Asset mit vordefinierten Tags, damit die KI es bei der automatischen Szenenerstellung zuordnen kann.'
             }
             action={
               subTab === 'animation_3d' ? (
@@ -1078,6 +1093,10 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               ) : subTab === 'dungeon_3d' ? (
                 <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
                   <Upload size={14} className="mr-1.5" /> Erstes 3D-GLB hochladen
+                </Button>
+              ) : subTab === 'loading_screen' ? (
+                <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
+                  <Upload size={14} className="mr-1.5" /> Erstes Ladebild hochladen
                 </Button>
               ) : subTab === 'audio' ? (
                 <Button onClick={() => fileInputRef.current?.click()} className="text-xs py-2 px-4">
@@ -1224,6 +1243,8 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                       ? 'Charakter'
                       : isAnim3d
                       ? '3D-Anim'
+                      : asset.category === 'loading_screen'
+                      ? 'Ladebild'
                       : asset.category === 'dungeon_3d'
                       ? '3D-Dungeon'
                       : 'Karte'}
@@ -1510,6 +1531,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   <option value="maps">Weltkarte</option>
                   <option value="dungeon_3d">3D-Dungeon-Teil (GLB)</option>
                   <option value="animation_3d">3D-Animation (FBX / GLB)</option>
+                  <option value="loading_screen">Ladebildschirm</option>
                   <option value="audio">Musik / Audio</option>
                   <option value="video">Video</option>
                 </select>

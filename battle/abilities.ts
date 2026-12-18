@@ -9,6 +9,7 @@ import type {
   CustomAbilityTargetScope,
 } from '../types';
 import type { StatusKind } from './types';
+import { PIN_DOWN_CRIT_CHANCE } from './config';
 
 export type AbilityTarget =
   | 'enemy'
@@ -40,6 +41,8 @@ export interface AbilityDef {
   element?: AbilityElement;
   /** Optional explicit GLB clip name override from the Modular Ability Builder */
   animClip?: string;
+  /** Ability cooldown in own turns (applies to heroes & enemies) */
+  cooldown?: number;
   enemyCooldown?: number;
 }
 
@@ -50,42 +53,66 @@ export const ABILITIES: AbilityDef[] = [
   {
     id: 'whirl',
     name: 'Wirbelschlag',
-    description: 'Trifft die gesamte vordere Gegnerreihe (Schaden ×1,2).',
+    description: 'Trifft die gesamte vordere Gegnerreihe (Schaden ×1,2 · 4 Rd. Abklingzeit).',
     apCost: 3,
     target: 'all_enemies_front_row',
     effects: [{ type: 'damage', multiplier: 1.2 }],
     animation: 'cast',
     approach: 'melee',
+    cooldown: 4,
+    enemyCooldown: 4,
+  },
+  {
+    id: 'pin_down',
+    name: 'Festnageln',
+    description: 'Präziser Schuss (×1,0 Schaden, ignoriert Deckung als Späher): Ziel darf im nächsten Zug nur Standard-Angriff nutzen; nächster Treffer in derselben Runde hat 35 % Crit-Chance (3 Rd. Abklingzeit).',
+    apCost: 3,
+    target: 'enemy',
+    effects: [
+      { type: 'damage', multiplier: 1.0 },
+      { type: 'status', kind: 'pinned', turns: 1, value: 1 },
+      { type: 'status', kind: 'crit_mark', turns: 1, value: PIN_DOWN_CRIT_CHANCE },
+    ],
+    animation: 'cast',
+    approach: 'ranged',
+    cooldown: 3,
+    enemyCooldown: 3,
   },
   {
     id: 'mend',
     name: 'Heilende Hand',
-    description: 'Heilt einen aktiven Verbündeten um 35 % seiner max. LP.',
+    description: 'Heilt einen aktiven Verbündeten um 35 % seiner max. LP (2 Rd. Abklingzeit).',
     apCost: 2,
     target: 'ally',
     effects: [{ type: 'heal', percentMaxHp: 35 }],
     animation: 'cast',
     approach: 'ranged',
+    cooldown: 2,
+    enemyCooldown: 2,
   },
   {
     id: 'shieldwall',
     name: 'Schildwall',
-    description: 'Schützt einen gewählten Verbündeten vor dem nächsten Treffer (inkl. Finisher). Tank kassiert Block-Schaden; Abfangchance je nach Abstand.',
+    description: 'Schützt einen gewählten Verbündeten vor dem nächsten Treffer (inkl. Finisher). Tank kassiert Block-Schaden; Abfangchance je nach Abstand (2 Rd. Abklingzeit).',
     apCost: 2,
     target: 'ally_any_living',
     effects: [{ type: 'intercept_guard' }],
     animation: 'block',
     approach: 'ranged',
+    cooldown: 2,
+    enemyCooldown: 2,
   },
   {
     id: 'warcry',
     name: 'Kriegsruf',
-    description: 'Alle Verbündeten erhalten +30 % ATK bis Zugende.',
+    description: 'Alle Verbündeten erhalten +30 % ATK bis Zugende (2 Rd. Abklingzeit).',
     apCost: 2,
     target: 'all_allies',
     effects: [{ type: 'atk_buff', percent: 30 }],
     animation: 'cast',
     approach: 'ranged',
+    cooldown: 2,
+    enemyCooldown: 2,
   },
 ];
 
@@ -419,6 +446,7 @@ export function compileCustomAbility(raw: CustomAbility, opts?: { isEnemy?: bool
     approach: ev.approach,
     element: ev.sanitized.element,
     animClip: ev.sanitized.animClip,
+    cooldown: ev.enemyCooldown,
     enemyCooldown: ev.enemyCooldown,
   };
 }

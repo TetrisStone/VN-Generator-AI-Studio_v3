@@ -12,7 +12,7 @@ import {
   Trash2, Sliders, Film, HelpCircle, Layers, Box, Grid, Square, DoorClosed, Layers as LayersIcon, Move, X,
   Users, Swords, Eye, Skull, Zap, PanelLeftClose, PanelLeftOpen, Plus,
   Home, Package, Copy, Magnet, Scan, Link2, Unlink, MessageSquare, UserRound, Sun, Heart, SkipForward,
-  Armchair, MapPin, Route
+  Armchair, MapPin, Route, Volume2, VolumeX
 } from 'lucide-react';
 import {
   AbilityAnimConfig, AssetItem, BattleClipKey, Chapter, Character, ChatMessage,
@@ -43,9 +43,10 @@ import { DungeonLightInspector } from './DungeonLightInspector';
 import { VillageDialogueOverlay, type VillageDialogueSession } from './VillageDialogueOverlay';
 import { AssetSelectorModal } from './AssetSelectorModal';
 import { AsyncVideo } from './ui/AsyncVideo';
+import { DungeonLoadingScreen } from './DungeonLoadingScreen';
 import { isVideoAssetPlayable } from '../utils/contentSettings';
 import { saveAsset } from '../utils/assetStore';
-import { createGLTFLoader, loadGlbArrayBuffer } from '../utils/gltfLoader';
+import { createGLTFLoader, createGlbParseCache, loadGlbArrayBuffer, type GlbParseCache } from '../utils/gltfLoader';
 import {
   buildRetargetedClipsForModel,
   getClipDisplayLabel,
@@ -172,6 +173,11 @@ interface DungeonTestViewProps {
   onInWorldSceneComplete?: (sceneId: string, history: ChatMessage[]) => void;
   /** Fired whenever a dungeon battle starts or ends (e.g., to switch BGM) */
   onBattleActiveChange?: (active: boolean) => void;
+  /** Fired when the initial 3D dungeon scene starts or finishes loading (delays BGM during loading screen) */
+  onLoadingChange?: (loading: boolean) => void;
+  /** Builder-only: whether background music is currently muted while building */
+  builderBgmMuted?: boolean;
+  onToggleBuilderBgmMuted?: () => void;
 }
 
 interface TileCoord {
@@ -931,6 +937,9 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   onCompanionStateChange,
   onInWorldSceneComplete,
   onBattleActiveChange,
+  onLoadingChange,
+  builderBgmMuted = false,
+  onToggleBuilderBgmMuted,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const charFileInputRef = useRef<HTMLInputElement>(null);
@@ -1363,7 +1372,21 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
   const [facingDir, setFacingDir] = useState<Direction>('SOUTH');
   const [animState, setAnimState] = useState<'IDLE' | 'RUN'>('IDLE');
   const [moveSpeed, setMoveSpeed] = useState<number>(4.8);
-  const [isPlayLoading, setIsPlayLoading] = useState<boolean>(!!playMode);
+  const [isInitialLoading, setIsInitialLoading] = useState<boolean>(true);
+  const [initLoadProgress, setInitLoadProgress] = useState<{ done: number; total: number } | null>(null);
+  const glbCacheRef = useRef<GlbParseCache | null>(null);
+  const onLoadingChangeRef = useRef(onLoadingChange);
+  useEffect(() => {
+    onLoadingChangeRef.current = onLoadingChange;
+  }, [onLoadingChange]);
+  useEffect(() => {
+    onLoadingChangeRef.current?.(isInitialLoading);
+  }, [isInitialLoading]);
+  useEffect(() => {
+    return () => {
+      onLoadingChangeRef.current?.(false);
+    };
+  }, []);
   const [isDockCollapsed, setIsDockCollapsed] = useState<boolean>(false);
 
   // GLB Custom Model state
@@ -2893,45 +2916,50 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     const assetRef = opts?.assetRef ?? entry.assetId ?? entry.dataBase64;
     try {
       const requestToken = ++placementRequestSeqRef.current;
-      const buffer = await loadGlbArrayBuffer(assetRef);
-      if (!buffer) {
+      let parsed = glbCacheRef.current ? await glbCacheRef.current.get(assetRef) : null;
+      if (!parsed) {
+        const buffer = await loadGlbArrayBuffer(assetRef);
+        if (!buffer) {
+          if (requestToken === placementRequestSeqRef.current) setIsLoadingModel(false);
+          return;
+        }
+        parsed = await new Promise((resolve) => {
+          createGLTFLoader().parse(
+            buffer,
+            '',
+            (gltf) => resolve({ scene: gltf.scene, animations: gltf.animations || [] }),
+            () => resolve(null)
+          );
+        });
+      }
+      if (requestToken !== placementRequestSeqRef.current || !parsed) {
         if (requestToken === placementRequestSeqRef.current) setIsLoadingModel(false);
         return;
       }
-      createGLTFLoader().parse(buffer, '', (gltf) => {
-        // User may have cancelled while the file was still parsing
-        if (requestToken !== placementRequestSeqRef.current) {
-          setIsLoadingModel(false);
-          return;
-        }
-        const initRot = opts?.initialRotationY ?? 0;
-        const initScale = opts?.initialScale ?? 1.0;
-        const initOffsetY = opts?.initialOffsetY ?? 0.0;
-        ghostRotationRef.current = initRot;
-        ghostScaleRef.current = initScale;
-        ghostOffsetYRef.current = initOffsetY;
-        placementSceneRef.current = {
-          type,
-          libId: entry.id,
-          gltfScene: gltf.scene,
-          animations: gltf.animations || [],
-          characterId: opts?.characterId,
-          enemyTemplateId: opts?.enemyTemplateId,
-        };
-        setPlacementMode({
-          type,
-          libId: entry.id,
-          fileName: labelName,
-          rotationY: initRot,
-          scale: (isPropKind(type) || isCharKind(type)) ? initScale : undefined,
-        });
-        setIsLoadingModel(false);
-        applyGhostRef.current?.();
-        playTactileSfx('success');
-      }, (err) => {
-        console.error('Placement GLTF parse error:', err);
-        setIsLoadingModel(false);
+      const initRot = opts?.initialRotationY ?? 0;
+      const initScale = opts?.initialScale ?? 1.0;
+      const initOffsetY = opts?.initialOffsetY ?? 0.0;
+      ghostRotationRef.current = initRot;
+      ghostScaleRef.current = initScale;
+      ghostOffsetYRef.current = initOffsetY;
+      placementSceneRef.current = {
+        type,
+        libId: entry.id,
+        gltfScene: parsed.scene,
+        animations: parsed.animations || [],
+        characterId: opts?.characterId,
+        enemyTemplateId: opts?.enemyTemplateId,
+      };
+      setPlacementMode({
+        type,
+        libId: entry.id,
+        fileName: labelName,
+        rotationY: initRot,
+        scale: (isPropKind(type) || isCharKind(type)) ? initScale : undefined,
       });
+      setIsLoadingModel(false);
+      applyGhostRef.current?.();
+      playTactileSfx('success');
     } catch (err: any) {
       console.error('Placement file read error:', err);
       setIsLoadingModel(false);
@@ -4439,6 +4467,10 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
     scene.add(hoverGroup);
 
 
+    // Shared per-session parsed-GLB cache (deduplicates identical floor/wall/prop/NPC GLBs!)
+    const glbCache = createGlbParseCache();
+    glbCacheRef.current = glbCache;
+
     // Check IndexedDB / bound project / live project character for the playable leader GLB
     const initCharacter = async () => {
       try {
@@ -4450,13 +4482,13 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         });
         if (resolved) {
           let activeModel = resolved;
-          let buffer = await loadGlbArrayBuffer(activeModel.assetRef);
+          let parsed = await glbCache.get(activeModel.assetRef);
           if (disposed) return;
           const fallbackRef = storedGLB?.assetId || storedGLB?.dataBase64;
-          if (!buffer && storedGLB && fallbackRef && fallbackRef !== activeModel.assetRef) {
-            buffer = await loadGlbArrayBuffer(fallbackRef);
+          if (!parsed && storedGLB && fallbackRef && fallbackRef !== activeModel.assetRef) {
+            parsed = await glbCache.get(fallbackRef);
             if (disposed) return;
-            if (buffer) {
+            if (parsed) {
               activeModel = {
                 assetRef: fallbackRef,
                 fileName: storedGLB.fileName || 'custom_model.glb',
@@ -4476,55 +4508,50 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
               };
             }
           }
-          if (buffer) {
-            const loader = createGLTFLoader();
-            await new Promise<void>((resolve) => {
-              loader.parse(buffer!, '', (gltf) => {
-                if (!disposed) {
-                  setCustomModelName(activeModel.fileName || 'custom_model.glb');
-                  setCustomModelSize(activeModel.fileSize || 0);
-                  if (activeModel.scale !== undefined) setModelScale(activeModel.scale);
-                  if (activeModel.useRawScale !== undefined) setUseRawCharacterScale(activeModel.useRawScale);
-                  if (activeModel.offsetY !== undefined) setModelOffsetY(activeModel.offsetY);
-                  if (activeModel.rotationY !== undefined) setModelRotationY(activeModel.rotationY);
+          if (parsed && !disposed) {
+            setCustomModelName(activeModel.fileName || 'custom_model.glb');
+            setCustomModelSize(activeModel.fileSize || 0);
+            if (activeModel.scale !== undefined) setModelScale(activeModel.scale);
+            if (activeModel.useRawScale !== undefined) setUseRawCharacterScale(activeModel.useRawScale);
+            if (activeModel.offsetY !== undefined) setModelOffsetY(activeModel.offsetY);
+            if (activeModel.rotationY !== undefined) setModelRotationY(activeModel.rotationY);
 
-                  const liveConfig: DungeonBaseGLB = {
-                    fileName: activeModel.fileName,
-                    fileSize: activeModel.fileSize,
-                    characterId: activeModel.characterId,
-                    ...(activeModel.assetRef.startsWith('data:')
-                      ? { dataBase64: activeModel.assetRef }
-                      : { assetId: activeModel.assetRef }),
-                    scale: activeModel.scale,
-                    useRawScale: activeModel.useRawScale,
-                    offsetY: activeModel.offsetY,
-                    rotationY: activeModel.rotationY,
-                    idleClipName: activeModel.idleClipName,
-                    runClipName: activeModel.runClipName,
-                    model3dClips: activeModel.model3dClips,
-                    model3dImpactTimes: activeModel.model3dImpactTimes,
-                    model3dAbilityAnims: activeModel.model3dAbilityAnims,
-                    model3dAnimSpeed: activeModel.model3dAnimSpeed,
-                  };
-                  if (activeModel.fromProjectCharacter) {
-                    baseDataCharRef.current = liveConfig;
-                    baseDataStateRef.current = { ...baseDataStateRef.current, char: liveConfig };
-                    setBaseDataState(prev => ({ ...prev, char: liveConfig }));
-                  } else if (!isProjectModeRef.current) {
-                    baseDataCharRef.current = liveConfig;
-                    baseDataStateRef.current = { ...baseDataStateRef.current, char: liveConfig };
-                    setBaseDataState(prev => ({ ...prev, char: liveConfig }));
-                  }
+            const liveConfig: DungeonBaseGLB = {
+              fileName: activeModel.fileName,
+              fileSize: activeModel.fileSize,
+              characterId: activeModel.characterId,
+              ...(activeModel.assetRef.startsWith('data:')
+                ? { dataBase64: activeModel.assetRef }
+                : { assetId: activeModel.assetRef }),
+              scale: activeModel.scale,
+              useRawScale: activeModel.useRawScale,
+              offsetY: activeModel.offsetY,
+              rotationY: activeModel.rotationY,
+              idleClipName: activeModel.idleClipName,
+              runClipName: activeModel.runClipName,
+              model3dClips: activeModel.model3dClips,
+              model3dImpactTimes: activeModel.model3dImpactTimes,
+              model3dAbilityAnims: activeModel.model3dAbilityAnims,
+              model3dAnimSpeed: activeModel.model3dAnimSpeed,
+            };
+            if (activeModel.fromProjectCharacter) {
+              baseDataCharRef.current = liveConfig;
+              baseDataStateRef.current = { ...baseDataStateRef.current, char: liveConfig };
+              setBaseDataState(prev => ({ ...prev, char: liveConfig }));
+            } else if (!isProjectModeRef.current) {
+              baseDataCharRef.current = liveConfig;
+              baseDataStateRef.current = { ...baseDataStateRef.current, char: liveConfig };
+              setBaseDataState(prev => ({ ...prev, char: liveConfig }));
+            }
 
-                  mountGLBModelRef.current(gltf, {
-                    ...activeModel,
-                    idleClipName: activeModel.model3dClips?.idle || activeModel.idleClipName,
-                    runClipName: activeModel.model3dClips?.run || activeModel.runClipName,
-                  });
-                }
-                resolve();
-              }, () => resolve());
-            });
+            mountGLBModelRef.current(
+              { scene: cloneSkeleton(parsed.scene) as THREE.Group, animations: parsed.animations },
+              {
+                ...activeModel,
+                idleClipName: activeModel.model3dClips?.idle || activeModel.idleClipName,
+                runClipName: activeModel.model3dClips?.run || activeModel.runClipName,
+              }
+            );
             return;
           }
         }
@@ -4595,158 +4622,172 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       }
     };
 
-    // Check IndexedDB for previously stored Floor and Wall GLB
+    // Load all dungeon metadata in parallel, decode each unique GLB ONCE via glbCache, then mount all instances
     const initEnvironment = async () => {
-      // 1. Restore Custom Floor (8m x 8m)
-      try {
-        const storedFloor = await loadDungeonData<StoredEnvironmentGLBConfig>(STORAGE_KEY_FLOOR_GLB, 'baseFloor');
-        if (disposed) return;
-        const floorRef = storedFloor?.assetId || storedFloor?.dataBase64;
-        if (storedFloor && floorRef) {
-          const buffer = await loadGlbArrayBuffer(floorRef);
-          if (disposed) return;
-          if (buffer) {
-            await new Promise<void>((resolve) => {
-              createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (!disposed) {
-                  setCustomFloorName(storedFloor.fileName || 'custom_floor.glb');
-                  setCustomFloorSize(storedFloor.fileSize || 0);
-                  if (storedFloor.offsetX !== undefined) setFloorOffsetX(storedFloor.offsetX);
-                  if (storedFloor.offsetY !== undefined) setFloorOffsetY(storedFloor.offsetY);
-                  if (storedFloor.offsetZ !== undefined) setFloorOffsetZ(storedFloor.offsetZ);
-                  if (storedFloor.rotationY !== undefined) setFloorRotationY(storedFloor.rotationY);
-                  if (storedFloor.scale !== undefined) setFloorScale(storedFloor.scale);
-                  mountFloorGLBRef.current(gltf, storedFloor);
-                }
-                resolve();
-              }, () => resolve());
-            });
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to restore custom floor:", err);
-      }
-      if (disposed) return;
-
-      // 2. Restore Custom Wall (8m, North & East)
-      try {
-        const storedWall = await loadDungeonData<StoredEnvironmentGLBConfig>(STORAGE_KEY_WALL_GLB, 'baseWall');
-        if (disposed) return;
-        const wallRef = storedWall?.assetId || storedWall?.dataBase64;
-        if (storedWall && wallRef) {
-          const buffer = await loadGlbArrayBuffer(wallRef);
-          if (disposed) return;
-          if (buffer) {
-            await new Promise<void>((resolve) => {
-              createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (!disposed) {
-                  setCustomWallName(storedWall.fileName || 'custom_wall.glb');
-                  setCustomWallSize(storedWall.fileSize || 0);
-                  if (storedWall.offsetX !== undefined) setWallOffsetX(storedWall.offsetX);
-                  if (storedWall.offsetY !== undefined) setWallOffsetY(storedWall.offsetY);
-                  if (storedWall.offsetZ !== undefined) setWallOffsetZ(storedWall.offsetZ);
-                  if (storedWall.rotationY !== undefined) setWallRotationY(storedWall.rotationY);
-                  if (storedWall.scale !== undefined) setWallScale(storedWall.scale);
-                  if (storedWall.showLeftWall !== undefined) setShowLeftWall(storedWall.showLeftWall);
-                  if (storedWall.showUpperWall !== undefined) setShowUpperWall(storedWall.showUpperWall);
-                  mountWallGLBRef.current(gltf, storedWall);
-                }
-                resolve();
-              }, () => resolve());
-            });
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to restore custom wall:", err);
-      }
-      if (disposed) return;
-
-      // 3. Restore Custom Door (center of left wall, upper wall)
-      try {
-        const storedDoor = await loadDungeonData<StoredEnvironmentGLBConfig>(STORAGE_KEY_DOOR_GLB, 'baseDoor');
-        if (disposed) return;
-        const doorRef = storedDoor?.assetId || storedDoor?.dataBase64;
-        if (storedDoor && doorRef) {
-          const buffer = await loadGlbArrayBuffer(doorRef);
-          if (disposed) return;
-          if (buffer) {
-            await new Promise<void>((resolve) => {
-              createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (!disposed) {
-                  setCustomDoorName(storedDoor.fileName || 'custom_door.glb');
-                  setCustomDoorSize(storedDoor.fileSize || 0);
-                  if (storedDoor.offsetX !== undefined) setDoorOffsetX(storedDoor.offsetX);
-                  if (storedDoor.offsetY !== undefined) setDoorOffsetY(storedDoor.offsetY);
-                  if (storedDoor.offsetZ !== undefined) setDoorOffsetZ(storedDoor.offsetZ);
-                  if (storedDoor.rotationY !== undefined) setDoorRotationY(storedDoor.rotationY);
-                  if (storedDoor.scale !== undefined) setDoorScale(storedDoor.scale);
-                  if (storedDoor.showLeftDoor !== undefined) setShowLeftDoor(storedDoor.showLeftDoor);
-                  if (storedDoor.showUpperDoor !== undefined) setShowUpperDoor(storedDoor.showUpperDoor);
-                  mountDoorGLBRef.current(gltf, storedDoor);
-                }
-                resolve();
-              }, () => resolve());
-            });
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to restore custom door:", err);
-      }
-      if (disposed) return;
-
-      // 4. Restore chunk library and all previously placed grid copies
       let prunedOrphans = false;
       const droppedChunkIds = new Set<string>();
+
       try {
-        const [storedLibrary, storedPlaced, storedSections] = await Promise.all([
+        const [
+          storedFloor,
+          storedWall,
+          storedDoor,
+          storedLibrary,
+          storedPlaced,
+          storedSections,
+          storedProps,
+          storedZones,
+          storedLights,
+          storedNpcLibrary,
+          storedNpcPlaced,
+        ] = await Promise.all([
+          loadDungeonData<StoredEnvironmentGLBConfig>(STORAGE_KEY_FLOOR_GLB, 'baseFloor'),
+          loadDungeonData<StoredEnvironmentGLBConfig>(STORAGE_KEY_WALL_GLB, 'baseWall'),
+          loadDungeonData<StoredEnvironmentGLBConfig>(STORAGE_KEY_DOOR_GLB, 'baseDoor'),
           loadDungeonData<ChunkLibraryEntry[]>(CHUNK_LIBRARY_KEY, 'chunkLibrary'),
           loadDungeonData<PlacedChunkInstance[]>(CHUNK_PLACEMENTS_KEY, 'placedChunks'),
-          loadDungeonData<SectionInfo[]>(CHUNK_SECTIONS_KEY, 'sections')
+          loadDungeonData<SectionInfo[]>(CHUNK_SECTIONS_KEY, 'sections'),
+          loadDungeonData<PlacedPropInstance[]>(PROP_PLACEMENTS_KEY, 'placedProps'),
+          loadDungeonData<PlacedZoneInstance[]>(ZONE_PLACEMENTS_KEY, 'placedZones'),
+          loadDungeonData<PlacedLightInstance[]>(LIGHT_PLACEMENTS_KEY, 'placedLights'),
+          loadDungeonData<NpcLibraryEntry[]>(NPC_LIBRARY_KEY, 'npcLibrary'),
+          loadDungeonData<PlacedNpcInstance[]>(NPC_PLACEMENTS_KEY, 'placedNpcs'),
         ]);
         if (disposed) return;
 
-        // Custom sections (the root section always exists; preserve saved atmosphere on all sections)
+        // Restore section atmosphere & libraries before mounting
         if (Array.isArray(storedSections)) {
           const merged = mergeStoredSections(storedSections);
           setSections(merged);
           sectionsRef.current = merged;
           applySectionAtmosphere(activeSectionRef.current);
         }
-
         if (Array.isArray(storedLibrary) && storedLibrary.length > 0) {
           chunkLibraryRef.current = storedLibrary;
           setChunkLibrary(storedLibrary);
         }
+        if (Array.isArray(storedNpcLibrary) && storedNpcLibrary.length > 0) {
+          npcLibraryRef.current = storedNpcLibrary;
+          setNpcLibrary(storedNpcLibrary);
+        }
 
+        // Resolve all NPC source refs in parallel
+        const npcSources = Array.isArray(storedNpcPlaced) && storedNpcPlaced.length > 0
+          ? await Promise.all(
+              storedNpcPlaced.map((inst) =>
+                resolveNpcSourceData(inst.libraryId, inst.characterId, inst.enemyTemplateId)
+              )
+            )
+          : [];
+        if (disposed) return;
+
+        // Collect ALL unique GLB asset references across base chunks, placed chunks, props & NPCs
+        const floorRef = storedFloor?.assetId || storedFloor?.dataBase64;
+        const wallRef = storedWall?.assetId || storedWall?.dataBase64;
+        const doorRef = storedDoor?.assetId || storedDoor?.dataBase64;
+
+        const allRefs: Array<string | null | undefined> = [floorRef, wallRef, doorRef];
+        const placedChunkRefs: Array<string | undefined> = [];
+        if (Array.isArray(storedPlaced)) {
+          for (const inst of storedPlaced) {
+            const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
+            const ref = entry?.assetId || entry?.dataBase64;
+            placedChunkRefs.push(ref);
+            if (ref) allRefs.push(ref);
+          }
+        }
+        const placedPropRefs: Array<string | undefined> = [];
+        if (Array.isArray(storedProps)) {
+          for (const inst of storedProps) {
+            const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
+            const ref = entry?.assetId || entry?.dataBase64;
+            placedPropRefs.push(ref);
+            if (ref) allRefs.push(ref);
+          }
+        }
+        for (const src of npcSources) {
+          if (src?.assetRef) allRefs.push(src.assetRef);
+        }
+
+        // Preload & parse every unique GLB ONCE in parallel (massive speedup on repeated tiles/props/NPCs!)
+        await glbCache.preloadMany(allRefs, {
+          concurrency: 4,
+          onProgress: (done, total) => {
+            if (!disposed) setInitLoadProgress({ done, total });
+          },
+        });
+        if (disposed) return;
+
+        // 1. Mount Base Floor
+        if (storedFloor && floorRef) {
+          const parsed = await glbCache.get(floorRef);
+          if (parsed && !disposed) {
+            setCustomFloorName(storedFloor.fileName || 'custom_floor.glb');
+            setCustomFloorSize(storedFloor.fileSize || 0);
+            if (storedFloor.offsetX !== undefined) setFloorOffsetX(storedFloor.offsetX);
+            if (storedFloor.offsetY !== undefined) setFloorOffsetY(storedFloor.offsetY);
+            if (storedFloor.offsetZ !== undefined) setFloorOffsetZ(storedFloor.offsetZ);
+            if (storedFloor.rotationY !== undefined) setFloorRotationY(storedFloor.rotationY);
+            if (storedFloor.scale !== undefined) setFloorScale(storedFloor.scale);
+            mountFloorGLBRef.current({ scene: parsed.scene.clone(true), animations: parsed.animations }, storedFloor);
+          }
+        }
+
+        // 2. Mount Base Wall
+        if (storedWall && wallRef) {
+          const parsed = await glbCache.get(wallRef);
+          if (parsed && !disposed) {
+            setCustomWallName(storedWall.fileName || 'custom_wall.glb');
+            setCustomWallSize(storedWall.fileSize || 0);
+            if (storedWall.offsetX !== undefined) setWallOffsetX(storedWall.offsetX);
+            if (storedWall.offsetY !== undefined) setWallOffsetY(storedWall.offsetY);
+            if (storedWall.offsetZ !== undefined) setWallOffsetZ(storedWall.offsetZ);
+            if (storedWall.rotationY !== undefined) setWallRotationY(storedWall.rotationY);
+            if (storedWall.scale !== undefined) setWallScale(storedWall.scale);
+            if (storedWall.showLeftWall !== undefined) setShowLeftWall(storedWall.showLeftWall);
+            if (storedWall.showUpperWall !== undefined) setShowUpperWall(storedWall.showUpperWall);
+            mountWallGLBRef.current({ scene: parsed.scene.clone(true), animations: parsed.animations }, storedWall);
+          }
+        }
+
+        // 3. Mount Base Door
+        if (storedDoor && doorRef) {
+          const parsed = await glbCache.get(doorRef);
+          if (parsed && !disposed) {
+            setCustomDoorName(storedDoor.fileName || 'custom_door.glb');
+            setCustomDoorSize(storedDoor.fileSize || 0);
+            if (storedDoor.offsetX !== undefined) setDoorOffsetX(storedDoor.offsetX);
+            if (storedDoor.offsetY !== undefined) setDoorOffsetY(storedDoor.offsetY);
+            if (storedDoor.offsetZ !== undefined) setDoorOffsetZ(storedDoor.offsetZ);
+            if (storedDoor.rotationY !== undefined) setDoorRotationY(storedDoor.rotationY);
+            if (storedDoor.scale !== undefined) setDoorScale(storedDoor.scale);
+            if (storedDoor.showLeftDoor !== undefined) setShowLeftDoor(storedDoor.showLeftDoor);
+            if (storedDoor.showUpperDoor !== undefined) setShowUpperDoor(storedDoor.showUpperDoor);
+            mountDoorGLBRef.current({ scene: parsed.scene.clone(true), animations: parsed.animations }, storedDoor);
+          }
+        }
+
+        // 4a. Mount all placed chunks from cached GLBs
         if (Array.isArray(storedPlaced) && storedPlaced.length > 0) {
           const mountedChunkIds = new Set<string>();
-          for (const inst of storedPlaced) {
-            if (disposed) return;
-            const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
-            const entryRef = entry?.assetId || entry?.dataBase64;
-            if (!entry || !entryRef) continue;
-            const buffer = await loadGlbArrayBuffer(entryRef);
-            if (disposed) return;
-            if (!buffer) continue;
-            const mounted = await new Promise<boolean>((resolve) => {
-              createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (disposed) {
-                  resolve(false);
-                  return;
-                }
-                let hasMesh = false;
-                gltf.scene.traverse((child: any) => {
-                  if (child.isMesh) hasMesh = true;
-                });
-                if (!hasMesh) {
-                  resolve(false);
-                  return;
-                }
-                placeChunkInstance(inst, gltf.scene);
-                resolve(true);
-              }, () => resolve(false));
-            });
-            if (mounted) mountedChunkIds.add(inst.id);
+          const meshCheckCache = new Map<string, boolean>();
+          for (let i = 0; i < storedPlaced.length; i++) {
+            const inst = storedPlaced[i];
+            const entryRef = placedChunkRefs[i];
+            if (!entryRef) continue;
+            const parsed = await glbCache.get(entryRef);
+            if (!parsed || disposed) continue;
+            let hasMesh = meshCheckCache.get(entryRef);
+            if (hasMesh === undefined) {
+              hasMesh = false;
+              parsed.scene.traverse((child: any) => {
+                if (child.isMesh) hasMesh = true;
+              });
+              meshCheckCache.set(entryRef, hasMesh);
+            }
+            if (!hasMesh) continue;
+            placeChunkInstance(inst, parsed.scene);
+            mountedChunkIds.add(inst.id);
           }
           if (disposed) return;
           const { kept, dropped } = pruneUnmountedChunks(storedPlaced, mountedChunkIds);
@@ -4761,34 +4802,20 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           }
           placedChunksRef.current = kept;
           setPlacedChunks(kept);
-          // Rebuild the walkable grid including all restored floor copies
           refreshWalkableTilesRef.current?.({ section: 'root' });
         }
 
-        // 4b. Restore freely placed 3D buildings & props
-        const storedProps = await loadDungeonData<PlacedPropInstance[]>(PROP_PLACEMENTS_KEY, 'placedProps');
-        if (disposed) return;
+        // 4b. Mount all freely placed 3D buildings & props from cached GLBs
         if (Array.isArray(storedProps) && storedProps.length > 0) {
           const mountedPropIds = new Set<string>();
-          for (const inst of storedProps) {
-            if (disposed) return;
-            const entry = findChunkEntry(inst.libraryId, storedLibrary ?? []);
-            const entryRef = entry?.assetId || entry?.dataBase64;
-            if (!entry || !entryRef) continue;
-            const buffer = await loadGlbArrayBuffer(entryRef);
-            if (disposed) return;
-            if (!buffer) continue;
-            const mounted = await new Promise<boolean>((resolve) => {
-              createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (disposed) {
-                  resolve(false);
-                  return;
-                }
-                mountPropInstance(inst, gltf.scene);
-                resolve(true);
-              }, () => resolve(false));
-            });
-            if (mounted) mountedPropIds.add(inst.id);
+          for (let i = 0; i < storedProps.length; i++) {
+            const inst = storedProps[i];
+            const entryRef = placedPropRefs[i];
+            if (!entryRef) continue;
+            const parsed = await glbCache.get(entryRef);
+            if (!parsed || disposed) continue;
+            mountPropInstance(inst, parsed.scene);
+            mountedPropIds.add(inst.id);
           }
           if (disposed) return;
           const keptProps = storedProps.filter(p => mountedPropIds.has(p.id));
@@ -4800,9 +4827,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           setPlacedProps(keptProps);
         }
 
-        // 4c. Restore freely placed invisible portal & event zones
-        const storedZones = await loadDungeonData<PlacedZoneInstance[]>(ZONE_PLACEMENTS_KEY, 'placedZones');
-        if (disposed) return;
+        // 4c. Mount invisible portal & event zones
         if (Array.isArray(storedZones) && storedZones.length > 0) {
           const cleanedZones = droppedChunkIds.size > 0
             ? storedZones.map(z =>
@@ -4821,9 +4846,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           }
         }
 
-        // 4d. Restore freely placed 3D light sources (lanterns, torches, campfires, arcane, crystals)
-        const storedLights = await loadDungeonData<PlacedLightInstance[]>(LIGHT_PLACEMENTS_KEY, 'placedLights');
-        if (disposed) return;
+        // 4d. Mount 3D light sources
         if (Array.isArray(storedLights) && storedLights.length > 0) {
           placedLightsRef.current = storedLights;
           setPlacedLights(storedLights);
@@ -4831,47 +4854,23 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             updateLightLiveVisualRef.current(l);
           }
         }
-      } catch (err) {
-        console.warn('Failed to restore placed chunks:', err);
-      }
-      if (disposed) return;
 
-      // 5. Restore the NPC/enemy library and all placed characters
-      try {
-        const storedNpcLibrary = await loadDungeonData<NpcLibraryEntry[]>(NPC_LIBRARY_KEY, 'npcLibrary');
-        const storedNpcPlaced = await loadDungeonData<PlacedNpcInstance[]>(NPC_PLACEMENTS_KEY, 'placedNpcs');
-        if (disposed) return;
-
-        if (Array.isArray(storedNpcLibrary) && storedNpcLibrary.length > 0) {
-          npcLibraryRef.current = storedNpcLibrary;
-          setNpcLibrary(storedNpcLibrary);
-        }
-
+        // 5. Mount all placed NPCs & enemies from cached GLBs
         if (Array.isArray(storedNpcPlaced) && storedNpcPlaced.length > 0) {
-          for (const inst of storedNpcPlaced) {
-            if (disposed) return;
-            // Bestiary / project character first; fallback to sandbox library snapshot
-            const source = await resolveNpcSourceData(inst.libraryId, inst.characterId, inst.enemyTemplateId);
-            if (disposed) return;
-            if (!source) continue;
-            const buffer = await loadGlbArrayBuffer(source.assetRef);
-            if (disposed) return;
-            if (!buffer) continue;
-            await new Promise<void>((resolve) => {
-              createGLTFLoader().parse(buffer, '', (gltf) => {
-                if (!disposed) {
-                  mountNpcInstance(inst, { scene: gltf.scene, animations: gltf.animations || [] });
-                }
-                resolve();
-              }, () => resolve());
-            });
+          for (let i = 0; i < storedNpcPlaced.length; i++) {
+            const inst = storedNpcPlaced[i];
+            const source = npcSources[i];
+            if (!source?.assetRef) continue;
+            const parsed = await glbCache.get(source.assetRef);
+            if (!parsed || disposed) continue;
+            mountNpcInstance(inst, { scene: parsed.scene, animations: parsed.animations || [] });
           }
           if (disposed) return;
           placedNpcsRef.current = storedNpcPlaced;
           setPlacedNpcs(storedNpcPlaced);
         }
       } catch (err) {
-        console.warn('Failed to restore placed characters:', err);
+        console.warn('Failed to restore dungeon environment:', err);
       }
       if (disposed) return;
 
@@ -8115,6 +8114,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           prebuiltRoster,
           hidePlaceholdersWhileLoading: true,
           animationAssets: globalAnimAssetsRef.current,
+          glbCache,
         }
       );
       partyRef.current = party;
@@ -8142,7 +8142,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
       void Promise.all([charReady, envReady, party.ready]).finally(() => {
         if (disposed) return;
         party.resetAround(currentTileRef.current);
-        setIsPlayLoading(false);
+        setIsInitialLoading(false);
       });
       const bridge: BattleBridge = {
         scene,
@@ -8278,6 +8278,11 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         },
       };
       attachBattle(bridge);
+    } else {
+      void Promise.all([charReady, envReady]).finally(() => {
+        if (disposed) return;
+        setIsInitialLoading(false);
+      });
     }
 
     // -----------------------------------------------------------------------
@@ -8617,6 +8622,8 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
 
     return () => {
       disposed = true;
+      glbCache.clear();
+      if (glbCacheRef.current === glbCache) glbCacheRef.current = null;
       npcMixersRef.current = [];
       npcRuntimeMapRef.current.clear();
       cancelAnimationFrame(animationFrameId);
@@ -8807,6 +8814,7 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
             prebuiltRoster,
             hidePlaceholdersWhileLoading: true,
             animationAssets: globalAnimAssetsRef.current,
+            glbCache: glbCacheRef.current ?? undefined,
           }
         );
         partyRef.current = party;
@@ -9035,12 +9043,14 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
         </div>
       )}
 
-      {/* PLAY MODE LOADING SCREEN (hides placeholders until GLBs + floor are mounted) */}
-      {playMode && isPlayLoading && (
-        <div className="absolute inset-0 z-50 bg-[#0b0d14] flex flex-col items-center justify-center pointer-events-auto">
-          <div className="w-12 h-12 border-4 border-emerald-400 border-t-transparent rounded-full animate-spin mb-4" />
-          <h3 className="text-base font-bold text-gray-100">Dungeon wird geladen…</h3>
-        </div>
+      {/* INITIAL DUNGEON / LOCATION LOADING SCREEN (random image from Assets -> Ladebildschirme) */}
+      {isInitialLoading && (
+        <DungeonLoadingScreen
+          assets={assets}
+          locationName={dungeonProject?.name}
+          progress={initLoadProgress}
+          showUploadHint={!playMode}
+        />
       )}
 
       {/* LOADING OVERLAY */}
@@ -9127,8 +9137,27 @@ export const DungeonTestView: React.FC<DungeonTestViewProps> = ({
           </div>
         )}
 
-        {/* Right Status Pill */}
+        {/* Right Status Pill + Builder BGM Mute Toggle */}
         <div className="pointer-events-auto flex items-center gap-2">
+          {!playMode && onToggleBuilderBgmMuted && (
+            <button
+              type="button"
+              onClick={onToggleBuilderBgmMuted}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border shadow-xl transition-all cursor-pointer active:scale-95 ${
+                builderBgmMuted
+                  ? 'bg-gray-900/95 border-rose-700/60 text-rose-300 hover:bg-gray-800'
+                  : 'bg-gray-900/95 border-emerald-700/60 text-emerald-300 hover:bg-gray-800'
+              }`}
+              title={
+                builderBgmMuted
+                  ? 'Hintergrundmusik im Dungeon-Builder einschalten'
+                  : 'Hintergrundmusik beim Bauen stummschalten'
+              }
+            >
+              {builderBgmMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              <span className="hidden sm:inline">{builderBgmMuted ? 'Musik aus' : 'Musik an'}</span>
+            </button>
+          )}
           <div className="flex items-center gap-2.5 px-3 py-1.5 bg-gray-900/90 border border-gray-800 rounded-xl text-xs shadow-xl">
             <div className="flex items-center gap-1.5">
               <span className="text-gray-400">Kachel:</span>

@@ -3,12 +3,13 @@
 // The input state is never modified (structuredClone).
 import {
   ACTION_AP, AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, CRIT_MULT, DEF_CONSTANT,
-  DEFAULT_ENEMY_COOLDOWN, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET, HARD_HIT_DIZZY_RATIO,
-  HEAVY_MULT, MAX_AP_WITH_CARRYOVER, MELEE_FALLOFF_PER_TILE, MELEE_MIN_FACTOR, NORMAL_MULT,
-  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE_RATIO,
-  SPARK_HEAL_ACTIVE_MAX, SPARK_HEAL_ACTIVE_MIN, SPARK_HEAL_COST, SPARK_HEAL_DIZZY_MAX,
-  SPARK_HEAL_DIZZY_MIN, SPARK_POST_BATTLE_REVIVE_COST, STRATEGIST_MAX_CARRYOVER, VARIANCE,
-  WIPE_MIN_KRAFT_FLAT, WIPE_MIN_KRAFT_RATIO,
+  DEFAULT_ABILITY_COOLDOWN, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET, FATIGUE_AP_SURCHARGE,
+  HARD_HIT_DIZZY_RATIO, HEAVY_MULT, MAX_AP_WITH_CARRYOVER, MELEE_FALLOFF_PER_TILE,
+  MELEE_MIN_FACTOR, NORMAL_MULT, PIN_DOWN_CRIT_CAP, PIN_DOWN_CRIT_CHANCE, PIN_DOWN_PITY_STEP,
+  SHIELDWALL_CHANCE_BY_DIST, SPARK_DRAIN, SPARK_DRAIN_COST,
+  SPARK_FINISHER_RECHARGE_RATIO, SPARK_HEAL_ACTIVE_MAX, SPARK_HEAL_ACTIVE_MIN, SPARK_HEAL_COST,
+  SPARK_HEAL_DIZZY_MAX, SPARK_HEAL_DIZZY_MIN, SPARK_POST_BATTLE_REVIVE_COST,
+  STRATEGIST_MAX_CARRYOVER, VARIANCE, WIPE_MIN_KRAFT_FLAT, WIPE_MIN_KRAFT_RATIO,
 } from './config';
 import { resolveAbility, type AbilityDef } from './abilities';
 import { Rng } from './rng';
@@ -48,6 +49,11 @@ export function distanceDamageFactor(
   if ((rangeOverride ?? attacker.stats.attackRange) === 'ranged') return 1;
   const dist = crossGridDistance(attacker.pos, target.pos);
   return Math.max(MELEE_MIN_FACTOR, 1 - dist * MELEE_FALLOFF_PER_TILE);
+}
+
+/** Scouts ignore symmetric body-blocking cover (Präzision passive). */
+export function ignoresCover(attacker: Pick<Combatant, 'stats'>): boolean {
+  return attacker.stats.combatClass === 'scout';
 }
 
 /**
@@ -141,6 +147,7 @@ export function createCombatant(init: CombatantInit): Combatant {
     status: preDefeated ? 'defeated' : (init.side === 'enemy' && maxKraft > 0 && kraft <= 0 ? 'dizzy' : 'active'),
     pos: { ...init.pos },
     damageFactor: 1,
+    taunting: false,
     guardingTargetId: null,
     atkBuff: 0,
     statuses: [],
@@ -173,7 +180,14 @@ export function createBattle(
     outcome: 'ongoing',
     rngState: seed >>> 0,
     dizzyCounter: 0,
+    pinDownMisses: 0,
   };
+}
+
+/** Effective Festnageln (crit_mark) crit chance including bad-luck protection (35% -> 50% -> 65% -> 80%). */
+export function currentPinDownCritChance(s: Pick<BattleState, 'pinDownMisses'>): number {
+  const misses = Math.max(0, s.pinDownMisses ?? 0);
+  return Math.min(PIN_DOWN_CRIT_CAP, Math.round((PIN_DOWN_CRIT_CHANCE + misses * PIN_DOWN_PITY_STEP) * 100) / 100);
 }
 
 // ---------------------------------------------------------------------------
@@ -185,9 +199,30 @@ export const heroesOf = (s: BattleState) => s.combatants.filter(c => c.side === 
 export const sparkOf = (s: BattleState) => s.combatants.find(c => c.side === 'hero' && c.isSpark);
 export const enemiesOf = (s: BattleState) => s.combatants.filter(c => c.side === 'enemy');
 
-export function actionApCost(actor: Combatant, actionId: ActionId): number {
+/** Combat actions that trigger / suffer from per-hero fatigue (move & Spark actions are exempt). */
+export function isFatiguingAction(actionId: ActionId): boolean {
+  return actionId === 'normal_hit' || actionId === 'heavy_hit' || actionId === 'block' || actionId === 'ability';
+}
+
+/** True when a hero has already used at least one combat action this turn (+1 AP on further combat actions). */
+export function isHeroFatigued(actor: Pick<Combatant, 'side' | 'isSpark' | 'usedActions'>): boolean {
+  return actor.side === 'hero' && !actor.isSpark && actor.usedActions.some(isFatiguingAction);
+}
+
+/** Base AP cost of an action before any per-hero fatigue surcharge. */
+export function baseActionApCost(actor: Combatant, actionId: ActionId): number {
   if (actionId === 'ability') return abilityOf(actor)?.apCost ?? Infinity;
   return ACTION_AP[actionId];
+}
+
+/** Effective AP cost including the +1 AP fatigue surcharge from the 2nd combat action of the same hero. */
+export function actionApCost(actor: Combatant, actionId: ActionId): number {
+  const base = baseActionApCost(actor, actionId);
+  if (!Number.isFinite(base)) return base;
+  if (isFatiguingAction(actionId) && isHeroFatigued(actor)) {
+    return base + FATIGUE_AP_SURCHARGE;
+  }
+  return base;
 }
 
 export function canAct(c: Combatant, state?: BattleState): boolean {
@@ -358,6 +393,9 @@ export function validateAction(s: BattleState, action: BattleAction): string | n
   if (actor.usedActions.includes(action.actionId)) return 'Diese Aktion wurde in diesem Zug schon eingesetzt.';
   if (actor.side === 'enemy' && actor.usedActions.length > 0) return 'Gegner führen nur eine Aktion pro Zug aus.';
   if (action.actionId === 'ability' && !abilityOf(actor)) return 'Keine Fähigkeit vorhanden.';
+  if (action.actionId === 'ability' && actor.abilityCooldown > 0) {
+    return `Abklingzeit: noch ${actor.abilityCooldown} ${actor.abilityCooldown === 1 ? 'Runde' : 'Runden'}.`;
+  }
   if (actor.side === 'hero' && actionApCost(actor, action.actionId) > s.ap) return 'Nicht genug AP.';
 
   if (action.actionId === 'move') {
@@ -405,6 +443,9 @@ export function actionUnavailableReason(s: BattleState, actorId: string, actionI
 
   if (isSparkAction) return 'Nur für Spark.';
   if (actionId === 'ability' && !abilityOf(actor)) return 'Keine Fähigkeit.';
+  if (actionId === 'ability' && actor.abilityCooldown > 0) {
+    return `Abklingzeit: noch ${actor.abilityCooldown} ${actor.abilityCooldown === 1 ? 'Rd.' : 'Rd.'}`;
+  }
   if (actor.usedActions.includes(actionId)) return 'In diesem Zug schon eingesetzt.';
   if (actor.side === 'hero' && actionApCost(actor, actionId) > s.ap) return 'Nicht genug AP.';
   if (actionId === 'move') {
@@ -470,6 +511,8 @@ export interface DamagePreview {
   distFactor: number;
   covered: boolean;
   hardHitRisk: boolean;
+  critChance: number;
+  critMarked: boolean;
 }
 
 export function previewDamage(
@@ -484,16 +527,19 @@ export function previewDamage(
   if (!a || !t) return null;
   const distance = crossGridDistance(a.pos, t.pos);
   const distFactor = distanceDamageFactor(a, t, rangeOverride);
-  const covered = hasCover(s, t);
+  const covered = !ignoresCover(a) && hasCover(s, t);
+  const critMarkVal = statusValue(t, 'crit_mark');
+  const critMarked = critMarkVal > 0;
+  const critChance = critMarked ? Math.max(a.stats.critChance, critMarkVal) : a.stats.critChance;
   if (t.status === 'dizzy') {
-    return { min: 0, max: 0, coupDeGrace: true, distance, distFactor, covered, hardHitRisk: false };
+    return { min: 0, max: 0, coupDeGrace: true, distance, distFactor, covered, hardHitRisk: false, critChance: 0, critMarked: false };
   }
   const coverFactor = covered ? COVER_FACTOR : 1;
   const base = baseDamage(a, t, multiplier) * distFactor * coverFactor * t.damageFactor;
   const min = Math.max(1, Math.round(base * (1 - VARIANCE)));
   const max = Math.max(1, Math.round(base * (1 + VARIANCE)));
   const hardHitRisk = !t.isSpark && max >= t.stats.maxHp * HARD_HIT_DIZZY_RATIO;
-  return { min, max, coupDeGrace: false, distance, distFactor, covered, hardHitRisk };
+  return { min, max, coupDeGrace: false, distance, distFactor, covered, hardHitRisk, critChance, critMarked };
 }
 
 /** Damage multiplier of an action (null = no damage) */
@@ -517,6 +563,7 @@ function setDizzy(s: BattleState, c: Combatant, reason: DizzyReason, ev: BattleE
   c.dizzySince = s.dizzyCounter++;
   c.recovery = 0;
   c.damageFactor = 1;
+  c.taunting = false;
   c.guardingTargetId = null;
   ev.push({ type: 'dizzy', id: c.id, reason });
 }
@@ -525,6 +572,7 @@ function setDefeated(c: Combatant, ev: BattleEvent[]) {
   c.status = 'defeated';
   c.hp = 0;
   c.damageFactor = 1;
+  c.taunting = false;
   c.guardingTargetId = null;
   c.atkBuff = 0;
   c.statuses = [];
@@ -600,12 +648,23 @@ function dealDamage(
     return;
   }
 
-  // 3. Normal / Crit damage with Manhattan distance & symmetric cover
+  // 3. Normal / Crit damage with Manhattan distance, symmetric cover (ignored by Scouts) & crit_mark
   const distance = crossGridDistance(src.pos, target.pos);
   const distFactor = distanceDamageFactor(src, target, rangeOverride);
-  const covered = !intercepted && hasCover(s, target);
+  const covered = !intercepted && !ignoresCover(src) && hasCover(s, target);
   const coverFactor = covered ? COVER_FACTOR : 1;
-  const crit = src.stats.critChance > 0 && rng.chance(src.stats.critChance);
+  const critMark = target.statuses?.find(st => st.kind === 'crit_mark');
+  const effectiveCritChance = critMark
+    ? Math.max(src.stats.critChance, Math.max(0, Math.min(1, critMark.value)))
+    : src.stats.critChance;
+  if (critMark) {
+    // Consumed immediately on the next damaging strike, whether or not the crit procs
+    target.statuses = target.statuses.filter(st => st.kind !== 'crit_mark');
+  }
+  const crit = effectiveCritChance > 0 && rng.chance(effectiveCritChance);
+  if (critMark) {
+    s.pinDownMisses = crit ? 0 : (s.pinDownMisses ?? 0) + 1;
+  }
   const critFactor = crit ? CRIT_MULT : 1;
   const roll = rng.range(1 - VARIANCE, 1 + VARIANCE);
   const effectiveBlockFactor = intercepted ? Math.min(target.damageFactor, BLOCK_FACTOR) : target.damageFactor;
@@ -675,9 +734,11 @@ function applyAbility(s: BattleState, rng: Rng, actor: Combatant, ab: AbilityDef
             ev.push({ type: 'buff', targetId: t.id, percent: eff.percent });
           }
           break;
-        case 'status':
-          applyStatus(t, eff.kind, eff.turns, eff.value, ev);
+        case 'status': {
+          const val = eff.kind === 'crit_mark' ? Math.max(eff.value, currentPinDownCritChance(s)) : eff.value;
+          applyStatus(t, eff.kind, eff.turns, val, ev);
           break;
+        }
         case 'gain_ap':
           if (!apGained && actor.side === 'hero') {
             apGained = true;
@@ -746,9 +807,10 @@ export function startTurn(input: BattleState): ActionResult {
   for (const c of s.combatants) {
     if (c.side !== s.turn) continue;
     c.damageFactor = 1;
+    c.taunting = false;
     c.guardingTargetId = null;
     c.usedActions = [];
-    if (c.side === 'enemy' && c.abilityCooldown > 0) c.abilityCooldown -= 1;
+    if (c.abilityCooldown > 0) c.abilityCooldown -= 1;
 
     // Damage-over-time ticks (poison / burn) for active combatants
     if (c.status === 'active' && c.statuses.length > 0) {
@@ -775,7 +837,13 @@ export function endTurn(input: BattleState): ActionResult {
   const s = structuredClone(input);
   const ev: BattleEvent[] = [{ type: 'turn_end', side: s.turn }];
   for (const c of s.combatants) {
-    if (c.side !== s.turn) continue;
+    if (c.side !== s.turn) {
+      // Single-round crit windows (Festnageln) expire at the end of the attacking side's turn
+      if (c.statuses.length > 0 && c.statuses.some(st => st.kind === 'crit_mark')) {
+        c.statuses = c.statuses.filter(st => st.kind !== 'crit_mark');
+      }
+      continue;
+    }
     c.atkBuff = 0;
     if (c.statuses.length > 0) {
       c.statuses = c.statuses
@@ -963,10 +1031,14 @@ export function applyAction(input: BattleState, action: BattleAction): ActionRes
     consumeEmpower(actor);
   } else if (action.actionId === 'block') {
     actor.damageFactor = Math.min(actor.damageFactor, BLOCK_FACTOR);
-    ev.push({ type: 'block', targetId: actor.id, factor: actor.damageFactor });
+    const isTankTaunt = actor.stats.combatClass === 'tank';
+    if (isTankTaunt) {
+      actor.taunting = true;
+    }
+    ev.push({ type: 'block', targetId: actor.id, factor: actor.damageFactor, taunting: isTankTaunt || undefined });
   } else if (ab) {
     applyAbility(s, rng, actor, ab, targets, ev);
-    if (actor.side === 'enemy') actor.abilityCooldown = ab.enemyCooldown ?? DEFAULT_ENEMY_COOLDOWN;
+    actor.abilityCooldown = ab.cooldown ?? ab.enemyCooldown ?? DEFAULT_ABILITY_COOLDOWN;
   }
 
   s.rngState = rng.state;

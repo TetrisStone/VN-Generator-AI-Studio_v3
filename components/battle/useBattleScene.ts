@@ -108,7 +108,7 @@ export interface BattleFloater {
   x: number;
   y: number;
   text: string;
-  kind: 'damage' | 'heal' | 'coup' | 'kraft' | 'info' | 'block';
+  kind: 'damage' | 'crit' | 'heal' | 'coup' | 'kraft' | 'info' | 'block';
 }
 
 export interface BattleUi {
@@ -220,6 +220,7 @@ export class BattleDirector {
   private arenaCamPos: THREE.Vector3 | null = null;
   private hoverKey: string | null = null;
   private floaterSeq = 1;
+  private floaterStack = new Map<string, { time: number; count: number }>();
   private elapsed = 0;
   private disposed = false;
   private raycaster = new THREE.Raycaster();
@@ -1564,10 +1565,11 @@ export class BattleDirector {
 
     // 1. Block (section 13.3 + 13.5): stay in blocking loop until block ends
     if (ev.actionId === 'block') {
+      const hasTaunt = effects.some(e => e.type === 'block' && e.taunting);
       anim.play('block');
-      this.vfx.spawnShieldFlash(actor.root.position, this.surfaceY(), actor.root.rotation.y, 0x38bdf8);
+      this.vfx.spawnShieldFlash(actor.root.position, this.surfaceY(), actor.root.rotation.y, hasTaunt ? 0xfbbf24 : 0x38bdf8);
       playBattleSfx('block');
-      this.floater(actor, 'Block', 'block');
+      this.floater(actor, hasTaunt ? 'Block + Spott!' : 'Block', 'block');
       await this.wait(0.42);
       await this.applyEffects(effects, actor);
       this.playRest(actor);
@@ -1786,10 +1788,13 @@ export class BattleDirector {
           const t = this.fighters.get(e.targetId);
           if (t) {
             const tags: string[] = [];
-            if (e.crit) tags.push('KRIT');
             if (e.blocked) tags.push('Block');
             else if (e.covered) tags.push('Deckung');
-            const label = tags.length ? `${e.amount} (${tags.join(' · ')})` : String(e.amount);
+            const label = e.crit
+              ? `★ ${e.amount} KRIT!${tags.length ? ` (${tags.join(' · ')})` : ''}`
+              : tags.length
+                ? `${e.amount} (${tags.join(' · ')})`
+                : String(e.amount);
             if (e.blocked) {
               playBattleSfx('hit_blocked');
               this.vfx.spawnShieldFlash(t.root.position, this.surfaceY(), t.root.rotation.y, 0x7dd3fc);
@@ -1809,7 +1814,7 @@ export class BattleDirector {
               void this.shakeCamera(0.2, 0.2);
               this.flash(t.root.position, 0xfde047);
             }
-            this.floater(t, label, 'damage');
+            this.floater(t, label, e.crit ? 'crit' : 'damage');
             this.hitReaction(t);
             reacted = true;
           }
@@ -1910,6 +1915,8 @@ export class BattleDirector {
               weaken: `−${Math.round(e.value * 100)} % ATK`,
               expose: `−${Math.round(e.value * 100)} % DEF`,
               empower_next: `Aufgeladen +${Math.round(e.value * 100)} %`,
+              pinned: 'Festgenagelt!',
+              crit_mark: `${Math.round(e.value * 100)} % Crit!`,
             };
             this.vfx.spawnStatusBurst(t.root.position, this.surfaceY(), e.kind);
             if (e.kind === 'empower_next') playBattleSfx('buff');
@@ -2020,12 +2027,17 @@ export class BattleDirector {
   private floater(f: Fighter, text: string, kind: BattleFloater['kind']) {
     const p = this.project(new THREE.Vector3(f.root.position.x, this.surfaceY() + 2.0, f.root.position.z));
     const id = this.floaterSeq++;
-    const jitter = ((id % 3) - 1) * 14;
-    this.emit({ floaters: [...this.ui.floaters, { id, x: p.x + jitter, y: p.y, text, kind }] });
+    const now = performance.now();
+    const prev = this.floaterStack.get(f.id);
+    const stackIdx = prev && now - prev.time < 650 ? (prev.count + 1) % 4 : 0;
+    this.floaterStack.set(f.id, { time: now, count: stackIdx });
+    const jitter = stackIdx === 0 ? 0 : ((stackIdx % 2 === 1 ? -1 : 1) * 10);
+    const yOffset = stackIdx * 28;
+    this.emit({ floaters: [...this.ui.floaters, { id, x: p.x + jitter, y: p.y - yOffset, text, kind }] });
     window.setTimeout(() => {
       if (this.disposed) return;
       this.emit({ floaters: this.ui.floaters.filter(x => x.id !== id) });
-    }, 1300);
+    }, kind === 'crit' ? 1650 : 1350);
   }
 
   // ------------------------------------------------------------- end

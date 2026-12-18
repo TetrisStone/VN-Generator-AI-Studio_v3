@@ -3,6 +3,8 @@
 export const AP_PER_TURN = 5;
 export const STRATEGIST_MAX_CARRYOVER = 2;
 export const MAX_AP_WITH_CARRYOVER = AP_PER_TURN + STRATEGIST_MAX_CARRYOVER;
+/** Extra AP cost starting from a hero's 2nd combat action in the same turn (move is exempt). */
+export const FATIGUE_AP_SURCHARGE = 1;
 
 export const NORMAL_MULT = 1.0;
 export const HEAVY_MULT = 2.0;
@@ -19,6 +21,13 @@ export const MELEE_MIN_FACTOR = 0.25;
 export const CRIT_BASE_CHANCE = 0.1;
 export const CRIT_MULT = 1.5;
 export const HARD_HIT_DIZZY_RATIO = 0.6;
+/** Base total crit chance granted to the next damaging strike on a `crit_mark` (Festnageln) target */
+export const PIN_DOWN_CRIT_CHANCE = 0.35;
+/** Bad-luck protection: +15 % crit chance per missed Festnageln crit window in the same battle (capped at 80 %, resets on crit) */
+export const PIN_DOWN_PITY_STEP = 0.15;
+export const PIN_DOWN_CRIT_CAP = 0.8;
+/** Target-weight multiplier for a blocking Tank with active Taunt (Wächter-Präsenz) */
+export const TAUNT_TARGET_WEIGHT_MULT = 5;
 
 /** Active Shieldwall intercept probability by Manhattan distance on own 3x3 grid (1..4) */
 export const SHIELDWALL_CHANCE_BY_DIST: Record<number, number> = {
@@ -50,8 +59,9 @@ export const WIPE_MIN_KRAFT_FLAT = 15;
 export const MAX_ENEMIES = 6;
 export const ENEMY_GROUP_RADIUS = 4;
 
-/** Default ability cooldown (enemy AI only), in enemy turns */
-export const DEFAULT_ENEMY_COOLDOWN = 3;
+/** Default ability cooldown (in own turns) when an ability does not specify one */
+export const DEFAULT_ABILITY_COOLDOWN = 3;
+export const DEFAULT_ENEMY_COOLDOWN = DEFAULT_ABILITY_COOLDOWN;
 
 /** Enemy AI positional targeting weights (row 0=front..2=back; lane relative to attacker) */
 export const AI_ROW_WEIGHTS: readonly [number, number, number] = [0.55, 0.3, 0.15];

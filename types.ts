@@ -448,7 +448,7 @@ export interface GameSaveData {
 }
 
 // ==================== ASSET LIBRARY TYPES ====================
-export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d' | 'animation_3d' | 'audio' | 'video';
+export type AssetCategory = 'maps' | 'scene_bg' | 'characters' | 'dungeon_3d' | 'animation_3d' | 'loading_screen' | 'audio' | 'video';
 
 export interface Animation3dAssetMeta {
   format?: 'fbx' | 'glb' | 'gltf';

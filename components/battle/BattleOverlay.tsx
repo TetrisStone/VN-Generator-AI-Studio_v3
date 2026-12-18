@@ -6,8 +6,8 @@ import { AsyncImage } from '../ui/AsyncImage';
 import { AsyncVideo } from '../ui/AsyncVideo';
 import type { Character, EnemyTemplate } from '../../types';
 import {
-  abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant, needsSingleTarget,
-  previewDamage, shieldwallInterceptChance,
+  abilityOf, actionApCost, actionMultiplier, actionUnavailableReason, canAct, getCombatant,
+  isFatiguingAction, isHeroFatigued, needsSingleTarget, previewDamage, shieldwallInterceptChance,
 } from '../../battle/engine';
 import {
   AP_PER_TURN, DIZZY_RECOVERY_TARGET, SPARK_DRAIN, SPARK_DRAIN_COST, SPARK_FINISHER_RECHARGE,
@@ -32,6 +32,8 @@ const STATUS_BADGE: Record<StatusKind, { label: string; cls: string }> = {
   weaken: { label: '−ATK', cls: 'bg-purple-950/90 border-purple-500/70 text-purple-300' },
   expose: { label: '−DEF', cls: 'bg-rose-950/90 border-rose-500/70 text-rose-300' },
   empower_next: { label: '+35%', cls: 'bg-amber-950/90 border-amber-400/70 text-amber-200' },
+  pinned: { label: 'Festgenagelt', cls: 'bg-cyan-950/90 border-cyan-400/70 text-cyan-200' },
+  crit_mark: { label: '35% Crit', cls: 'bg-amber-950/90 border-amber-400/80 text-amber-200' },
 };
 
 function StatusBadges({ statuses }: { statuses?: ActiveStatus[] }) {
@@ -40,13 +42,21 @@ function StatusBadges({ statuses }: { statuses?: ActiveStatus[] }) {
     <div className="flex flex-wrap gap-0.5 mt-0.5">
       {statuses.map(st => {
         const b = STATUS_BADGE[st.kind];
+        const hideTurns = st.kind === 'crit_mark' || st.kind === 'pinned';
+        const dynLabel = st.kind === 'crit_mark' ? `${Math.round(st.value * 100)}% Crit` : b.label;
+        const tooltip =
+          st.kind === 'crit_mark'
+            ? `Nächster Angriff in dieser Runde hat ${Math.round(st.value * 100)} % Crit-Chance (verfällt danach sofort)`
+            : st.kind === 'pinned'
+              ? 'Festgenagelt: darf im nächsten Zug nur einen Standard-Angriff ausführen'
+              : `${b.label} (${st.turns} ${st.turns === 1 ? 'Zug' : 'Züge'})`;
         return (
           <span
             key={st.kind}
             className={`text-[8px] font-bold px-1 py-0 rounded border leading-tight ${b.cls}`}
-            title={`${b.label} (${st.turns} ${st.turns === 1 ? 'Zug' : 'Züge'})`}
+            title={tooltip}
           >
-            {b.label}·{st.turns}
+            {hideTurns ? dynLabel : `${dynLabel}·${st.turns}`}
           </span>
         );
       })}
@@ -82,7 +92,16 @@ function StatusTag({ c, s }: { c: Combatant; s: BattleState }) {
       </span>
     );
   }
-  if (c.damageFactor < 1) return <span className="text-[9px] font-bold text-sky-300 flex items-center gap-0.5"><Shield size={9} /> Block</span>;
+  if (c.damageFactor < 1) {
+    return (
+      <span
+        className={`text-[9px] font-bold flex items-center gap-0.5 ${c.taunting ? 'text-amber-300' : 'text-sky-300'}`}
+        title={c.taunting ? 'Block (−50 % Schaden) + Tank-Spott (zieht gegnerische Angriffe stark an)' : 'Block (−50 % Schaden)'}
+      >
+        <Shield size={9} /> {c.taunting ? 'Block + Spott' : 'Block'}
+      </span>
+    );
+  }
   if (c.atkBuff > 0) return <span className="text-[9px] font-bold text-orange-300">ATK +{Math.round(c.atkBuff * 100)} %</span>;
   return null;
 }
@@ -237,9 +256,10 @@ function EnemyMiniTag({
           )}
           {c.statuses?.map(st => {
             const b = STATUS_BADGE[st.kind];
+            const label = st.kind === 'crit_mark' ? `${Math.round(st.value * 100)}% Crit` : b.label;
             return (
               <span key={st.kind} className={`text-[7px] font-bold px-1 rounded border leading-tight ${b.cls}`}>
-                {b.label}
+                {label}
               </span>
             );
           })}
@@ -341,6 +361,7 @@ function previewText(s: BattleState, actorId: string | null, actionId: ActionId 
   const notes: string[] = [];
   if (effectiveRange === 'melee' && p.distance > 0) notes.push(`D${p.distance}`);
   if (p.covered) notes.push('Deckung');
+  if (p.critMarked) notes.push(`${Math.round(p.critChance * 100)}% Crit!`);
   if (p.hardHitRisk) notes.push('Wank!');
   for (const eff of ab?.effects ?? []) {
     if (eff.type === 'status') notes.push(STATUS_BADGE[eff.kind].label);
@@ -495,9 +516,10 @@ export function BattleOverlay({
               style={{
                 left: f.x,
                 top: f.y,
-                fontSize: f.kind === 'damage' ? 24 : f.kind === 'coup' ? 21 : 15,
-                color: f.kind === 'damage' ? '#fff1f2' : f.kind === 'heal' ? '#86efac' : f.kind === 'coup' ? '#fb7185' : f.kind === 'kraft' ? '#fcd34d' : f.kind === 'block' ? '#7dd3fc' : '#e5e7eb',
-                WebkitTextStroke: f.kind === 'damage' ? '1px #b91c1c' : undefined,
+                fontSize: f.kind === 'crit' ? 28 : f.kind === 'damage' ? 24 : f.kind === 'coup' ? 21 : 15,
+                color: f.kind === 'crit' ? '#fde047' : f.kind === 'damage' ? '#fff1f2' : f.kind === 'heal' ? '#86efac' : f.kind === 'coup' ? '#fb7185' : f.kind === 'kraft' ? '#fcd34d' : f.kind === 'block' ? '#7dd3fc' : '#e5e7eb',
+                WebkitTextStroke: f.kind === 'crit' ? '1.2px #92400e' : f.kind === 'damage' ? '1px #b91c1c' : undefined,
+                textShadow: f.kind === 'crit' ? '0 0 14px rgba(250, 204, 21, 0.85), 0 2px 4px rgba(0,0,0,0.95)' : undefined,
               }}
             >
               {f.text}
@@ -837,28 +859,39 @@ export function BattleOverlay({
                   {actionIds.map(id => {
                     const reason = actor ? actionUnavailableReason(s, actor.id, id) : 'Keine Figur gewählt.';
                     const disabled = !ui.inputEnabled || !!reason;
+                    const isTankBlock = id === 'block' && actor?.stats.combatClass === 'tank';
                     const meta = id === 'ability'
                       ? { label: ability?.name ?? 'Fähigkeit', icon: <Sparkles size={15} />, key: '5' }
-                      : ACTION_META[id];
+                      : isTankBlock
+                        ? { ...ACTION_META[id], label: 'Block + Spott' }
+                        : ACTION_META[id];
                     const cost = actor ? actionApCost(actor, id) : id === 'heavy_hit' ? 2 : 1;
+                    const cooldown = id === 'ability' ? (actor?.abilityCooldown ?? 0) : 0;
+                    const fatiguedCost = !!actor && isFatiguingAction(id) && isHeroFatigued(actor);
                     const chosen = ui.actionId === id;
                     const subLabel =
                       id === 'spark_heal'
                         ? `−${SPARK_HEAL_COST} Kraft · [${meta.key}]`
                         : id === 'spark_drain'
                           ? `−${SPARK_DRAIN_COST} Kraft / Finisher +${SPARK_FINISHER_RECHARGE} · [${meta.key}]`
-                          : `${cost} AP · [${meta.key}]${actor?.usedActions.includes(id) ? ' · benutzt' : ''}`;
+                          : cooldown > 0
+                            ? `⏳ ${cooldown} Rd. · [${meta.key}]`
+                            : `${cost} AP${fatiguedCost && !actor?.usedActions.includes(id) ? ' (+1 Ersch.)' : ''} · [${meta.key}]${actor?.usedActions.includes(id) ? ' · benutzt' : ''}`;
                     const title = reason
                       ? `${meta.label}: ${reason}`
                       : id === 'ability' && ability
                         ? `${ability.name}: ${ability.description}`
-                        : id === 'move'
-                          ? 'Bewegen (1 AP): 1 Feld auf dem 3×3-Grid bewegen oder Platz mit Verbündetem tauschen.'
-                          : id === 'spark_heal'
-                            ? `Heilen (0 AP, −${SPARK_HEAL_COST} Heil-Kraft): Heilt Verbündeten oder stabilisiert wankenden Gefährten.`
-                            : id === 'spark_drain'
-                              ? `Kraft entziehen (0 AP): Kostet ${SPARK_DRAIN_COST} Entzugs-Kraft bei aktivem Gegner. Gegen wankenden Gegner: kostenloser Gnadenstoß (Finish +${SPARK_FINISHER_RECHARGE} % Heil / Execute +${SPARK_FINISHER_RECHARGE} % Entzug).`
-                              : meta.label;
+                        : isTankBlock
+                          ? `Block + Spott (${cost} AP): Halbiert eingehenden Schaden bis zum nächsten Zug und zieht gegnerische Einzelangriffe stark auf den Tank.`
+                          : id === 'move'
+                            ? 'Bewegen (1 AP, ohne Erschöpfung): 1 Feld auf dem 3×3-Grid bewegen oder Platz mit Verbündetem tauschen.'
+                            : id === 'spark_heal'
+                              ? `Heilen (0 AP, −${SPARK_HEAL_COST} Heil-Kraft): Heilt Verbündeten oder stabilisiert wankenden Gefährten.`
+                              : id === 'spark_drain'
+                                ? `Kraft entziehen (0 AP): Kostet ${SPARK_DRAIN_COST} Entzugs-Kraft bei aktivem Gegner. Gegen wankenden Gegner: kostenloser Gnadenstoß (Finish +${SPARK_FINISHER_RECHARGE} % Heil / Execute +${SPARK_FINISHER_RECHARGE} % Entzug).`
+                                : fatiguedCost
+                                  ? `${meta.label} (${cost} AP inkl. +1 Erschöpfung für weitere Kampfaktion in diesem Zug)`
+                                  : meta.label;
                     return (
                       <button
                         key={id}

@@ -16,7 +16,9 @@ describe('combat classes & enemy archetype tier scaling', () => {
     expect(tank.abilityId).toBe('shieldwall');
 
     expect(scout.ini).toBeGreaterThanOrEqual(7);
-    expect(scout.critChance).toBeGreaterThan(0.15);
+    expect(scout.attackRange).toBe('ranged');
+    expect(scout.critChance).toBe(0.15);
+    expect(scout.abilityId).toBe('pin_down');
 
     expect(mage.attackRange).toBe('ranged');
     expect(strategist.strategist).toBe(true);

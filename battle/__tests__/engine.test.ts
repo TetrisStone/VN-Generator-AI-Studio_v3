@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  actionUnavailableReason, applyAction, applySparkFinisherChoice, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
-  distanceDamageFactor, endTurn, enemyPersistence, getCombatant, hasAnyValidAction, hasCover,
+  actionApCost, actionUnavailableReason, applyAction, applySparkFinisherChoice, attackableTargets, checkOutcome, computeDamage, createBattle, crossGridDistance,
+  currentPinDownCritChance, distanceDamageFactor, endTurn, enemyPersistence, getCombatant, hasAnyValidAction, hasCover, isHeroFatigued,
   previewDamage, resolvePostBattlePartyState, sameGridDistance, shieldwallInterceptChance, startTurn, validateAction, validMoveTiles,
 } from '../engine';
+import { resolveHeroStats } from '../stats';
 import { decideEnemyAction, laneWeightFor, targetWeights } from '../ai';
 import {
   AP_PER_TURN, BLOCK_FACTOR, COVER_FACTOR, DIZZY_RECOVERY_HP, DIZZY_RECOVERY_TARGET,
@@ -569,4 +570,268 @@ test('post-battle party state: Victory auto-revives fallen companions using Spar
   assert.deepEqual(postDefeat.revivedHeroIds, []);
   assert.equal(postDefeat.reviveCostTotal, 0);
 });
+
+// ---------------------------------------------------------------- tactical combat v3: cooldowns, fatigue, scout Festnageln & tank taunt
+test('hero special abilities enforce flexible per-ability cooldowns (Shieldwall 2, Festnageln 3, Wirbelschlag 4)', () => {
+  const s0 = startTurn(createBattle(
+    [
+      hero('tank', 0, resolveHeroStats({ combatClass: 'tank' }), 0),
+      hero('fighter', 1, resolveHeroStats({ combatClass: 'fighter' }), 0),
+      hero('scout', 2, resolveHeroStats({ combatClass: 'scout' }), 2),
+      enemy('e1', 0, { maxHp: 500, def: 20 }, 0),
+      enemy('e2', 1, { maxHp: 500, def: 20 }, 0),
+    ],
+    'hero',
+    101
+  )).state;
+
+  // Round 1: Tank uses Shieldwall (2 Rd. CD) and Fighter uses Wirbelschlag (4 Rd. CD)
+  let s = applyAction(s0, { actorId: 'tank', actionId: 'ability', targetId: 'scout' }).state;
+  assert.equal(getCombatant(s, 'tank')!.abilityCooldown, 2);
+  s = applyAction(s, { actorId: 'fighter', actionId: 'ability' }).state;
+  assert.equal(getCombatant(s, 'fighter')!.abilityCooldown, 4);
+
+  // Advance to Round 2 (hero turn): Tank CD -> 1 (blocked), Fighter CD -> 3 (blocked), Scout uses Festnageln (3 Rd. CD)
+  s = endTurn(endTurn(s).state).state;
+  assert.equal(getCombatant(s, 'tank')!.abilityCooldown, 1);
+  assert.ok(validateAction(s, { actorId: 'tank', actionId: 'ability', targetId: 'scout' })?.includes('Abklingzeit'));
+  assert.equal(getCombatant(s, 'fighter')!.abilityCooldown, 3);
+  assert.ok(actionUnavailableReason(s, 'fighter', 'ability')?.includes('Abklingzeit'));
+
+  s = applyAction(s, { actorId: 'scout', actionId: 'ability', targetId: 'e1' }).state;
+  assert.equal(getCombatant(s, 'scout')!.abilityCooldown, 3);
+
+  // Round 3: Tank ready (0), Scout CD -> 2, Fighter CD -> 2
+  s = endTurn(endTurn(s).state).state;
+  assert.equal(getCombatant(s, 'tank')!.abilityCooldown, 0);
+  assert.equal(validateAction(s, { actorId: 'tank', actionId: 'ability', targetId: 'scout' }), null);
+  assert.equal(getCombatant(s, 'scout')!.abilityCooldown, 2);
+  assert.equal(getCombatant(s, 'fighter')!.abilityCooldown, 2);
+
+  // Round 4: Fighter still CD -> 1, Scout CD -> 1
+  s = endTurn(endTurn(s).state).state;
+  assert.equal(getCombatant(s, 'fighter')!.abilityCooldown, 1);
+  assert.equal(getCombatant(s, 'scout')!.abilityCooldown, 1);
+
+  // Round 5: Fighter ready (0) after 4 rounds, Scout ready (0) after 3 rounds (used in R2 -> R5)
+  s = endTurn(endTurn(s).state).state;
+  assert.equal(getCombatant(s, 'fighter')!.abilityCooldown, 0);
+  assert.equal(getCombatant(s, 'scout')!.abilityCooldown, 0);
+  assert.equal(validateAction(s, { actorId: 'fighter', actionId: 'ability' }), null);
+  assert.equal(validateAction(s, { actorId: 'scout', actionId: 'ability', targetId: 'e1' }), null);
+});
+
+test('per-hero fatigue adds +1 AP starting from a hero second combat action while move stays exempt', () => {
+  let s = startTurn(createBattle(
+    [
+      hero('fighter', 1, resolveHeroStats({ combatClass: 'fighter' }), 0),
+      hero('scout', 2, resolveHeroStats({ combatClass: 'scout' }), 2),
+      enemy('e1', 1, { maxHp: 300 }, 0),
+    ],
+    'hero',
+    102
+  )).state;
+
+  const f0 = getCombatant(s, 'fighter')!;
+  assert.equal(isHeroFatigued(f0), false);
+  assert.equal(actionApCost(f0, 'ability'), 3);
+  assert.equal(actionApCost(f0, 'heavy_hit'), 2);
+  assert.equal(actionApCost(f0, 'move'), 1);
+
+  // Moving first does NOT trigger fatigue
+  s = applyAction(s, { actorId: 'fighter', actionId: 'move', targetPos: { row: 0, lane: 0 } }).state;
+  const fAfterMove = getCombatant(s, 'fighter')!;
+  assert.equal(isHeroFatigued(fAfterMove), false);
+  assert.equal(actionApCost(fAfterMove, 'ability'), 3);
+  assert.equal(s.ap, 4);
+
+  // Start fresh turn: Fighter uses Wirbelschlag (3 AP) -> remaining AP = 2 -> Fighter's heavy_hit now costs 2+1 = 3 AP (blocked!), Scout's heavy_hit still costs 2 AP (allowed!)
+  let s2 = startTurn(createBattle(
+    [
+      hero('fighter', 1, resolveHeroStats({ combatClass: 'fighter' }), 0),
+      hero('scout', 2, resolveHeroStats({ combatClass: 'scout' }), 2),
+      enemy('e1', 1, { maxHp: 300 }, 0),
+    ],
+    'hero',
+    103
+  )).state;
+  s2 = applyAction(s2, { actorId: 'fighter', actionId: 'ability' }).state;
+  assert.equal(s2.ap, 2);
+  assert.equal(isHeroFatigued(getCombatant(s2, 'fighter')!), true);
+  assert.equal(actionApCost(getCombatant(s2, 'fighter')!, 'heavy_hit'), 3);
+  assert.equal(actionApCost(getCombatant(s2, 'fighter')!, 'normal_hit'), 2);
+  assert.equal(actionApCost(getCombatant(s2, 'fighter')!, 'move'), 1); // move stays 1 AP even while fatigued
+  assert.equal(validateAction(s2, { actorId: 'fighter', actionId: 'heavy_hit', targetId: 'e1' }), 'Nicht genug AP.');
+  assert.equal(validateAction(s2, { actorId: 'scout', actionId: 'heavy_hit', targetId: 'e1' }), null);
+});
+
+test('Scout defaults to ranged + 15 % crit, ignores cover, and Festnageln pins enemy + grants one-shot 35 % total crit window', () => {
+  const scoutStats = resolveHeroStats({ combatClass: 'scout' });
+  assert.equal(scoutStats.attackRange, 'ranged');
+  assert.equal(scoutStats.critChance, 0.15);
+  assert.equal(scoutStats.abilityId, 'pin_down');
+
+  // Enemy front guard covers enemy backline mage on lane 1
+  const makeBase = (seed: number) => startTurn(createBattle(
+    [
+      hero('scout', 1, { ...scoutStats, critChance: 0 }, 2),
+      hero('fighter', 1, { ...resolveHeroStats({ combatClass: 'fighter' }), critChance: 0.12 }, 0),
+      enemy('guard', 1, { maxHp: 300, def: 20 }, 0),
+      enemy('back', 1, { maxHp: 400, def: 10, abilityId: 'whirl' }, 2),
+    ],
+    'hero',
+    seed
+  )).state;
+
+  const s0 = makeBase(200);
+  // Cover is ignored for Scout but applies to Fighter
+  assert.equal(hasCover(s0, getCombatant(s0, 'back')!), true);
+  assert.equal(previewDamage(s0, 'scout', 'back', 1.0)!.covered, false);
+  assert.equal(previewDamage(s0, 'fighter', 'back', 1.0)!.covered, true);
+
+  // Scout casts Festnageln (3 AP) on backline enemy -> deals x1.0 ranged damage without cover penalty + applies pinned & crit_mark
+  const rPin = applyAction(s0, { actorId: 'scout', actionId: 'ability', targetId: 'back' });
+  assert.equal(rPin.state.ap, AP_PER_TURN - 3);
+  const pinDmgEv = rPin.events.find(e => e.type === 'damage' && e.targetId === 'back');
+  assert.ok(pinDmgEv && pinDmgEv.type === 'damage');
+  assert.equal(pinDmgEv.covered, false);
+
+  const backAfterPin = getCombatant(rPin.state, 'back')!;
+  assert.ok(backAfterPin.statuses.some(st => st.kind === 'pinned'));
+  assert.ok(backAfterPin.statuses.some(st => st.kind === 'crit_mark' && Math.abs(st.value - 0.35) < 1e-6));
+
+  // Preview shows 35 % crit window for Fighter
+  const prev = previewDamage(rPin.state, 'fighter', 'back', 2.0)!;
+  assert.equal(prev.critMarked, true);
+  assert.ok(Math.abs(prev.critChance - 0.35) < 1e-6);
+
+  // Next damaging attack consumes crit_mark immediately (whether crit or not) and empirically crits ~35 % (not 47 %)
+  let crits = 0;
+  const trials = 400;
+  for (let i = 0; i < trials; i++) {
+    const sPin = applyAction(makeBase(1000 + i), { actorId: 'scout', actionId: 'ability', targetId: 'back' }).state;
+    const rHit = applyAction(sPin, { actorId: 'fighter', actionId: 'heavy_hit', targetId: 'back' });
+    const dEv = rHit.events.find(e => e.type === 'damage' && e.targetId === 'back');
+    if (dEv && dEv.type === 'damage' && dEv.crit) crits++;
+    // crit_mark MUST be gone immediately after the 1st follow-up hit
+    assert.equal(getCombatant(rHit.state, 'back')!.statuses.some(st => st.kind === 'crit_mark'), false);
+  }
+  const critRate = crits / trials;
+  assert.ok(critRate > 0.27 && critRate < 0.43, `Expected ~35 % total crit rate, got ${(critRate * 100).toFixed(1)} %`);
+
+  // Unused crit_mark expires at end of hero turn; pinned stays for enemy turn and forces enemy AI to normal_hit only
+  const sEnemyTurn = endTurn(rPin.state).state;
+  const backOnEnemyTurn = getCombatant(sEnemyTurn, 'back')!;
+  assert.equal(backOnEnemyTurn.statuses.some(st => st.kind === 'crit_mark'), false);
+  assert.equal(backOnEnemyTurn.statuses.some(st => st.kind === 'pinned'), true);
+  for (let seed = 1; seed <= 40; seed++) {
+    const { action } = decideEnemyAction({ ...sEnemyTurn, rngState: seed }, 'back');
+    assert.ok(action);
+    assert.equal(action.actionId, 'normal_hit');
+  }
+  // After enemy turn ends, pinned expires
+  const sNextHero = endTurn(sEnemyTurn).state;
+  assert.equal(getCombatant(sNextHero, 'back')!.statuses.some(st => st.kind === 'pinned'), false);
+});
+
+test('Tank passive Wächter-Präsenz: blocking sets taunting and strongly shifts enemy targeting weight onto Tank', () => {
+  const s0 = startTurn(createBattle(
+    [
+      hero('tank', 0, resolveHeroStats({ combatClass: 'tank' }), 0),
+      hero('fighter', 1, resolveHeroStats({ combatClass: 'fighter' }), 0),
+      hero('scout', 2, resolveHeroStats({ combatClass: 'scout' }), 2),
+      enemy('e1', 1, {}, 0),
+    ],
+    'hero',
+    300
+  )).state;
+
+  const baseWeights = targetWeights(getCombatant(s0, 'e1')!, [
+    getCombatant(s0, 'tank')!,
+    getCombatant(s0, 'fighter')!,
+    getCombatant(s0, 'scout')!,
+  ]);
+  const tankProbBefore = baseWeights.find(w => w.target.id === 'tank')!.probability;
+
+  // Tank blocks -> gets damageFactor 0.5 AND taunting = true
+  const rBlock = applyAction(s0, { actorId: 'tank', actionId: 'block' });
+  assert.ok(rBlock.events.some(e => e.type === 'block' && e.targetId === 'tank' && e.taunting === true));
+  assert.equal(getCombatant(rBlock.state, 'tank')!.taunting, true);
+
+  // Non-tank blocking does NOT trigger taunt
+  const rFighterBlock = applyAction(rBlock.state, { actorId: 'fighter', actionId: 'block' });
+  assert.equal(getCombatant(rFighterBlock.state, 'fighter')!.taunting, false);
+
+  const tauntWeights = targetWeights(getCombatant(rBlock.state, 'e1')!, [
+    getCombatant(rBlock.state, 'tank')!,
+    getCombatant(rBlock.state, 'fighter')!,
+    getCombatant(rBlock.state, 'scout')!,
+  ]);
+  const tankProbAfter = tauntWeights.find(w => w.target.id === 'tank')!.probability;
+  assert.ok(
+    tankProbAfter > tankProbBefore + 0.35 && tankProbAfter > 0.65,
+    `Expected strong tank taunt focus, got before=${(tankProbBefore * 100).toFixed(1)}% after=${(tankProbAfter * 100).toFixed(1)}%`
+  );
+
+  // Taunt expires cleanly at Tank's next turn start
+  const sNext = endTurn(endTurn(rBlock.state).state).state;
+  assert.equal(getCombatant(sNext, 'tank')!.taunting, false);
+});
+
+test('Festnageln bad-luck protection ramps 35 % -> 50 % -> 65 % -> 80 % on misses and resets to 35 % on crit', () => {
+  assert.equal(currentPinDownCritChance({ pinDownMisses: 0 }), 0.35);
+  assert.equal(currentPinDownCritChance({ pinDownMisses: 1 }), 0.5);
+  assert.equal(currentPinDownCritChance({ pinDownMisses: 2 }), 0.65);
+  assert.equal(currentPinDownCritChance({ pinDownMisses: 3 }), 0.8);
+  assert.equal(currentPinDownCritChance({ pinDownMisses: 10 }), 0.8); // capped
+
+  // Build a state and find a deterministic seed where the 1st follow-up misses crit, then verify next Festnageln sets 50 %
+  const build = (seed: number, misses = 0) => ({
+    ...startTurn(createBattle(
+      [
+        hero('scout', 1, { ...resolveHeroStats({ combatClass: 'scout' }), critChance: 0 }, 2),
+        hero('fighter', 1, { ...resolveHeroStats({ combatClass: 'fighter' }), critChance: 0.12 }, 0),
+        enemy('e1', 1, { maxHp: 600, def: 15 }, 0),
+      ],
+      'hero',
+      seed
+    )).state,
+    pinDownMisses: misses,
+  });
+
+  // Find a seed that misses crit on 1st Festnageln (35 %)
+  let missState = build(1);
+  for (let seed = 1; seed <= 50; seed++) {
+    const sPin = applyAction(build(seed, 0), { actorId: 'scout', actionId: 'ability', targetId: 'e1' }).state;
+    const rHit = applyAction(sPin, { actorId: 'fighter', actionId: 'normal_hit', targetId: 'e1' });
+    const dEv = rHit.events.find(e => e.type === 'damage' && e.targetId === 'e1');
+    if (dEv && dEv.type === 'damage' && !dEv.crit) {
+      missState = rHit.state;
+      break;
+    }
+  }
+  assert.equal(missState.pinDownMisses, 1);
+
+  // Next Festnageln in the same battle gets 50 % crit_mark automatically
+  const sNextPin = applyAction(
+    { ...build(42, missState.pinDownMisses), pinDownMisses: 1 },
+    { actorId: 'scout', actionId: 'ability', targetId: 'e1' }
+  ).state;
+  const cm = getCombatant(sNextPin, 'e1')!.statuses.find(st => st.kind === 'crit_mark');
+  assert.ok(cm && Math.abs(cm.value - 0.5) < 1e-6);
+
+  // Find a seed where follow-up crits on pinDownMisses = 2 (65 %) -> resets pinDownMisses back to 0!
+  let critResetState = build(1, 2);
+  for (let seed = 1; seed <= 50; seed++) {
+    const sPin = applyAction(build(seed, 2), { actorId: 'scout', actionId: 'ability', targetId: 'e1' }).state;
+    const rHit = applyAction(sPin, { actorId: 'fighter', actionId: 'normal_hit', targetId: 'e1' });
+    const dEv = rHit.events.find(e => e.type === 'damage' && e.targetId === 'e1');
+    if (dEv && dEv.type === 'damage' && dEv.crit) {
+      critResetState = rHit.state;
+      break;
+    }
+  }
+  assert.equal(critResetState.pinDownMisses, 0);
+});
+
 

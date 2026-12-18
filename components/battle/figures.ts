@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { AssetItem, Character } from '../../types';
-import { createGLTFLoader, loadGlbArrayBuffer } from '../../utils/gltfLoader';
+import { createGLTFLoader, loadGlbArrayBuffer, type GlbParseCache } from '../../utils/gltfLoader';
 import { buildRetargetedClipsForModel, hasCompatibleHumanoidRig } from '../../utils/retargetAnimation';
 import { BattleAnimator, computeCharacterBounds, ensureUniqueMaterials, sanitizeCharacterMaterials, setBattleWeaponsVisible, stripRootMotion } from '../../battle/animation';
 import { buildRoster, type BuildRosterOptions, type RosterEntry } from '../../battle/roster';
@@ -185,6 +185,7 @@ export class Party {
       prebuiltRoster?: RosterEntry[];
       hidePlaceholdersWhileLoading?: boolean;
       animationAssets?: AssetItem[];
+      glbCache?: GlbParseCache;
     }
   ) {
     this.canStepFn = rosterOptions?.canStep ?? ((_from, to) => this.isWalkable(to.col, to.row));
@@ -204,50 +205,57 @@ export class Party {
       return fig;
     });
     this.followers.forEach(f => this.group.add(f.root));
-    this.ready = this.loadModels(characters, rosterOptions?.animationAssets ?? []);
+    this.ready = this.loadModels(characters, rosterOptions?.animationAssets ?? [], rosterOptions?.glbCache);
   }
 
   get leaderEntry(): RosterEntry {
     return this.roster[0];
   }
 
-  private async loadModels(characters: Character[], animationAssets: AssetItem[]) {
-    for (let k = 0; k < this.followers.length; k++) {
-      const f = this.followers[k];
-      const char = characters.find(c => c.id === f.entry.characterId);
-      const glb = await loadCharacterGlb(char);
-      if (this.disposed) return;
-      if (!glb) {
-        f.pendingModel = false;
-        f.root.visible = true;
-        continue;
-      }
-      let extraClips: THREE.AnimationClip[] = [];
-      if (animationAssets.length > 0 && hasCompatibleHumanoidRig(glb.scene)) {
-        try {
-          extraClips = await buildRetargetedClipsForModel(glb.scene, animationAssets);
-        } catch (err) {
-          console.warn('[Party] Failed to retarget global animations:', err);
-        }
+  private async loadModels(characters: Character[], animationAssets: AssetItem[], glbCache?: GlbParseCache) {
+    await Promise.all(
+      this.followers.map(async (initialFig, k) => {
+        const char = characters.find(c => c.id === initialFig.entry.characterId);
+        const glb = char?.model3dSrc && glbCache
+          ? await glbCache.get(char.model3dSrc)
+          : await loadCharacterGlb(char);
         if (this.disposed) return;
-      }
-      f.animator.dispose();
-      const nf = buildFigure(f.entry, glb, this.surfaceY(), char, extraClips);
-      nf.tile = f.tile;
-      nf.target = f.target;
-      nf.moving = f.moving;
-      nf.idleDelay = f.idleDelay;
-      nf.pendingModel = false;
-      nf.root.position.copy(f.root.position);
-      nf.root.rotation.y = f.root.rotation.y;
-      nf.root.visible = true;
-      if (nf.moving) {
-        nf.animator.play('run');
-      }
-      this.group.remove(f.root);
-      this.group.add(nf.root);
-      this.followers[k] = nf;
-    }
+        const f = this.followers[k];
+        if (!f || f.entry.id !== initialFig.entry.id) return;
+        if (!glb) {
+          f.pendingModel = false;
+          f.root.visible = true;
+          return;
+        }
+        let extraClips: THREE.AnimationClip[] = [];
+        if (animationAssets.length > 0 && hasCompatibleHumanoidRig(glb.scene)) {
+          try {
+            extraClips = await buildRetargetedClipsForModel(glb.scene, animationAssets);
+          } catch (err) {
+            console.warn('[Party] Failed to retarget global animations:', err);
+          }
+          if (this.disposed) return;
+        }
+        const latest = this.followers[k];
+        if (!latest || latest.entry.id !== initialFig.entry.id) return;
+        latest.animator.dispose();
+        const nf = buildFigure(latest.entry, glb, this.surfaceY(), char, extraClips);
+        nf.tile = latest.tile;
+        nf.target = latest.target;
+        nf.moving = latest.moving;
+        nf.idleDelay = latest.idleDelay;
+        nf.pendingModel = false;
+        nf.root.position.copy(latest.root.position);
+        nf.root.rotation.y = latest.root.rotation.y;
+        nf.root.visible = true;
+        if (nf.moving) {
+          nf.animator.play('run');
+        }
+        this.group.remove(latest.root);
+        this.group.add(nf.root);
+        this.followers[k] = nf;
+      })
+    );
   }
 
   dispose() {

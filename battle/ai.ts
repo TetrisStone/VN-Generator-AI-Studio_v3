@@ -3,7 +3,7 @@
 // and dizzy does NOT alter targeting probabilities (pure positional risk).
 import {
   AI_HEAVY_CHANCE, AI_LANE_WEIGHTS_CENTER, AI_LANE_WEIGHTS_EDGE,
-  AI_LOW_HP_BLOCK_CHANCE, AI_LOW_HP_RATIO, AI_ROW_WEIGHTS,
+  AI_LOW_HP_BLOCK_CHANCE, AI_LOW_HP_RATIO, AI_ROW_WEIGHTS, TAUNT_TARGET_WEIGHT_MULT,
 } from './config';
 import { Rng } from './rng';
 import { abilityOf, attackableTargets, enemyTurnOrder, getCombatant, needsSingleTarget, resolveTargets, validTargets } from './engine';
@@ -37,7 +37,8 @@ export function targetWeights(attacker: Pick<Combatant, 'pos'>, pool: ReadonlyAr
   const raw = pool.map(target => {
     const rowW = AI_ROW_WEIGHTS[Math.max(0, Math.min(2, target.pos.row))];
     const laneW = laneWeightFor(attacker.pos.lane, target.pos.lane);
-    return { target, weight: rowW * laneW };
+    const tauntMult = target.status === 'active' && target.taunting ? TAUNT_TARGET_WEIGHT_MULT : 1;
+    return { target, weight: rowW * laneW * tauntMult };
   });
   const total = raw.reduce((acc, x) => acc + x.weight, 0);
   if (total <= 0) {
@@ -68,6 +69,13 @@ export function decideEnemyAction(input: BattleState, enemyId: string): { action
   if (!me || me.status !== 'active' || me.side !== 'enemy') return { action: null, state: input };
   const rng = new Rng(input.rngState);
   const done = (action: BattleAction | null) => ({ action, state: { ...input, rngState: rng.state } });
+
+  // 0. Pinned (Festgenagelt): restricted to a standard normal_hit this turn
+  if (me.statuses?.some(st => st.kind === 'pinned')) {
+    const t = pickWeightedTarget(rng, me, attackableTargets(input, 'enemy'));
+    if (!t) return done(null);
+    return done({ actorId: me.id, actionId: 'normal_hit', targetId: t.id });
+  }
 
   // 1. Low HP, no block active -> chance to block
   if (me.hp < me.stats.maxHp * AI_LOW_HP_RATIO && me.damageFactor >= 1 && rng.chance(AI_LOW_HP_BLOCK_CHANCE)) {

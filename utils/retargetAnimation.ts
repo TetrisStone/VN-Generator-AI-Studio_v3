@@ -586,7 +586,7 @@ export function retargetClipToTarget(
 // ---------------------------------------------------------------------------
 
 const sourceCache = new Map<string, Promise<ParsedAnimationSource | null>>();
-const retargetedClipCache = new Map<string, THREE.AnimationClip[]>();
+const retargetedClipCache = new Map<string, Promise<THREE.AnimationClip[]>>();
 
 export function invalidateAnimationCache(assetRef?: string): void {
   if (!assetRef) {
@@ -723,32 +723,34 @@ export async function buildRetargetedClipsForModel(
   for (const asset of animationAssets) {
     if (asset.category !== 'animation_3d' || !asset.fileUrl) continue;
     const cacheKey = `${rigSig}::${asset.fileUrl}::${asset.name}`;
-    const cached = retargetedClipCache.get(cacheKey);
-    if (cached) {
-      out.push(...cached.map((c) => c.clone()));
-      continue;
+    let clipPromise = retargetedClipCache.get(cacheKey);
+    if (!clipPromise) {
+      clipPromise = (async () => {
+        const fmtHint = asset.animationMeta?.format ? `.${asset.animationMeta.format}` : '.fbx';
+        const src = await loadParsedAnimationSource(asset.fileUrl!, `${asset.name}${fmtHint}`);
+        if (!src || src.clips.length === 0) return [];
+
+        const generated: THREE.AnimationClip[] = [];
+        if (src.clips.length === 1) {
+          const clipName = makeGlobalAnimClipName(asset.id, asset.name);
+          const retargeted = retargetClipToTarget(src.root, src.clips[0], targetRoot, clipName);
+          if (retargeted) generated.push(retargeted);
+        } else {
+          for (let i = 0; i < src.clips.length; i++) {
+            const sc = src.clips[i];
+            const subLabel =
+              sc.name && sc.name !== 'mixamo.com' ? `${asset.name} · ${sc.name}` : `${asset.name} #${i + 1}`;
+            const clipName = makeGlobalAnimClipName(`${asset.id}_${i}`, subLabel);
+            const retargeted = retargetClipToTarget(src.root, sc, targetRoot, clipName);
+            if (retargeted) generated.push(retargeted);
+          }
+        }
+        return generated;
+      })();
+      retargetedClipCache.set(cacheKey, clipPromise);
     }
 
-    const fmtHint = asset.animationMeta?.format ? `.${asset.animationMeta.format}` : '.fbx';
-    const src = await loadParsedAnimationSource(asset.fileUrl, `${asset.name}${fmtHint}`);
-    if (!src || src.clips.length === 0) continue;
-
-    const generated: THREE.AnimationClip[] = [];
-    if (src.clips.length === 1) {
-      const clipName = makeGlobalAnimClipName(asset.id, asset.name);
-      const retargeted = retargetClipToTarget(src.root, src.clips[0], targetRoot, clipName);
-      if (retargeted) generated.push(retargeted);
-    } else {
-      for (let i = 0; i < src.clips.length; i++) {
-        const sc = src.clips[i];
-        const subLabel = sc.name && sc.name !== 'mixamo.com' ? `${asset.name} · ${sc.name}` : `${asset.name} #${i + 1}`;
-        const clipName = makeGlobalAnimClipName(`${asset.id}_${i}`, subLabel);
-        const retargeted = retargetClipToTarget(src.root, sc, targetRoot, clipName);
-        if (retargeted) generated.push(retargeted);
-      }
-    }
-
-    retargetedClipCache.set(cacheKey, generated);
+    const generated = await clipPromise;
     out.push(...generated.map((c) => c.clone()));
   }
 

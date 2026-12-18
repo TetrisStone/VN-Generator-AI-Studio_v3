@@ -118,6 +118,27 @@ export function isAnimation3dAsset(asset: Pick<AssetItem, 'category'> | null | u
   return asset.category === 'animation_3d';
 }
 
+export function isLoadingScreenAsset(asset: Pick<AssetItem, 'category'> | null | undefined): boolean {
+  if (!asset) return false;
+  return asset.category === 'loading_screen';
+}
+
+/** Picks a random loading screen asset from `assets` (avoiding `excludeId` when >1 exist). */
+export function pickRandomLoadingScreen(
+  assets: ReadonlyArray<AssetItem> | null | undefined,
+  rng: () => number = Math.random,
+  excludeId?: string | null
+): AssetItem | null {
+  if (!assets || assets.length === 0) return null;
+  const pool = assets.filter((a) => isLoadingScreenAsset(a) && !!a.fileUrl);
+  if (pool.length === 0) return null;
+  if (pool.length === 1) return pool[0];
+  const filtered = excludeId ? pool.filter((a) => a.id !== excludeId) : pool;
+  const list = filtered.length > 0 ? filtered : pool;
+  const idx = Math.min(list.length - 1, Math.max(0, Math.floor(rng() * list.length)));
+  return list[idx];
+}
+
 export function getVideoAssetRating(
   videoRef: string | null | undefined,
   assets: ReadonlyArray<AssetItem> = []

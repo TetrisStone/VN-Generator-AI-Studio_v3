@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Editor, EditorTab } from './components/Editor';
 import { Player } from './components/Player';
@@ -174,6 +174,25 @@ const App: React.FC = () => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [currentBgmUrl, setCurrentBgmUrl] = useState<string | undefined>(undefined);
   const [isDungeonBattleActive, setIsDungeonBattleActive] = useState(false);
+  const [loadedDungeonKey, setLoadedDungeonKey] = useState<string | null>(null);
+  const [isBuilderBgmMuted, setIsBuilderBgmMuted] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('vn_builder_bgm_muted') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleBuilderBgmMuted = useCallback(() => {
+    setIsBuilderBgmMuted(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('vn_builder_bgm_muted', next ? '1' : '0');
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  }, []);
 
   // Always-current snapshot for async persistence code
   stateRef.current = { worldInfo, chapters, characters, enemies, scenes, maps, assets, dungeonProjects };
@@ -994,6 +1013,14 @@ const App: React.FC = () => {
   }, [mode, isDungeonBattleActive]);
 
   // Background Music Logic
+  const currentDungeonBgmKey =
+    mode === 'dungeon_play'
+      ? `dungeon_play:${playingDungeonId ?? 'sandbox'}`
+      : mode === 'dungeon_test'
+        ? `dungeon_test:${activeDungeonBuildId ?? 'sandbox'}`
+        : null;
+  const isDungeonStillLoading = currentDungeonBgmKey !== null && loadedDungeonKey !== currentDungeonBgmKey;
+
   useEffect(() => {
     let targetBgm: string | undefined = undefined;
 
@@ -1002,13 +1029,17 @@ const App: React.FC = () => {
     } else if (mode === 'vn' && activeSceneIndex >= 0) {
         targetBgm = scenes[activeSceneIndex]?.bgmUrl || activeMap?.bgmUrl;
     } else if (mode === 'dungeon_play') {
-        targetBgm = isDungeonBattleActive
-          ? (activeDungeon?.battleBgmUrl || activeDungeon?.bgmUrl || activeMap?.bgmUrl)
-          : (activeDungeon?.bgmUrl || activeMap?.bgmUrl);
+        if (!isDungeonStillLoading) {
+          targetBgm = isDungeonBattleActive
+            ? (activeDungeon?.battleBgmUrl || activeDungeon?.bgmUrl || activeMap?.bgmUrl)
+            : (activeDungeon?.bgmUrl || activeMap?.bgmUrl);
+        }
     } else if (mode === 'dungeon_test') {
-        targetBgm = isDungeonBattleActive
-          ? (activeDungeon?.battleBgmUrl || activeDungeon?.bgmUrl)
-          : activeDungeon?.bgmUrl;
+        if (!isDungeonStillLoading && !isBuilderBgmMuted) {
+          targetBgm = isDungeonBattleActive
+            ? (activeDungeon?.battleBgmUrl || activeDungeon?.bgmUrl)
+            : activeDungeon?.bgmUrl;
+        }
     }
 
     console.log(`BGM Logic - mode: ${mode}, currentBgmUrl: ${currentBgmUrl}, targetBgm: ${targetBgm}`);
@@ -1020,7 +1051,7 @@ const App: React.FC = () => {
     } else if (mode === 'edit' && currentBgmUrl) {
         setCurrentBgmUrl(undefined);
     }
-  }, [mode, activeMap, activeSceneIndex, scenes, activeDungeon, isDungeonBattleActive, currentBgmUrl]);
+  }, [mode, activeMap, activeSceneIndex, scenes, activeDungeon, isDungeonBattleActive, isDungeonStillLoading, isBuilderBgmMuted, currentBgmUrl]);
 
   const currentResolvedBgm = useRef<string | null>(null);
 
@@ -1301,6 +1332,12 @@ const App: React.FC = () => {
                 onUpdateAssets={handleUpdateAssets}
                 dungeonProject={dungeonProjects.find(d => d.id === activeDungeonBuildId) || undefined}
                 onBattleActiveChange={setIsDungeonBattleActive}
+                onLoadingChange={(loading) => {
+                  const key = `dungeon_test:${activeDungeonBuildId ?? 'sandbox'}`;
+                  setLoadedDungeonKey(loading ? null : key);
+                }}
+                builderBgmMuted={isBuilderBgmMuted}
+                onToggleBuilderBgmMuted={toggleBuilderBgmMuted}
                 onSaveProject={(patch) => {
                   setDungeonProjects(prev => prev.map(d => d.id === activeDungeonBuildId ? { ...d, ...patch } : d));
                 }}
@@ -1342,6 +1379,10 @@ const App: React.FC = () => {
                 }
                 enemyState={rpgState.dungeonEnemyState || {}}
                 onBattleActiveChange={setIsDungeonBattleActive}
+                onLoadingChange={(loading) => {
+                  const key = `dungeon_play:${playingDungeonId ?? 'sandbox'}`;
+                  setLoadedDungeonKey(loading ? null : key);
+                }}
                 onCharacterUpdate={(updatedChar) => {
                   setCharacters(prev => prev.map(c => c.id === updatedChar.id ? updatedChar : c));
                 }}

@@ -112,7 +112,9 @@ export const AbilityBuilder: React.FC<AbilityBuilderProps> = ({
         <div className="flex items-center gap-2">
           {evaluated && (
             <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-purple-950/80 border border-purple-500/60 text-purple-200">
-              {isEnemy ? `Cooldown ${evaluated.enemyCooldown} Züge` : `${evaluated.apCost} AP`}
+              {isEnemy
+                ? `Cooldown ${evaluated.enemyCooldown} Züge`
+                : `${evaluated.apCost} AP · ${evaluated.enemyCooldown} Rd. Cooldown`}
             </span>
           )}
           {customAbility && (

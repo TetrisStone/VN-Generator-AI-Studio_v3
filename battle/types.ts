@@ -9,7 +9,7 @@ export type ActionId = StandardActionId | 'ability' | SparkActionId;
 export type Outcome = 'ongoing' | 'victory' | 'defeat';
 export type SparkDrainShape = 'single' | 'row2' | 'row3' | 'cross';
 export type DizzyReason = 'hp' | 'kraft' | 'hard_hit';
-export type StatusKind = 'poison' | 'burn' | 'weaken' | 'expose' | 'empower_next';
+export type StatusKind = 'poison' | 'burn' | 'weaken' | 'expose' | 'empower_next' | 'pinned' | 'crit_mark';
 
 export interface ActiveStatus {
   kind: StatusKind;
@@ -55,19 +55,21 @@ export interface Combatant {
   pos: GridPos;
   /** Incoming damage factor from own block (1 = none). Expires at own turn start */
   damageFactor: number;
+  /** Tank passive: when blocking, draws heavy enemy aggro until own turn start */
+  taunting: boolean;
   /** Active Shieldwall target id: intercepts the next attack on this ally, then expires */
   guardingTargetId: string | null;
   /** Additive ATK bonus (0.3 = +30 %). Expires at the end of the own turn */
   atkBuff: number;
-  /** Active modular status effects (poison, burn, weaken, expose, empower_next) */
+  /** Active modular & tactical status effects (poison, burn, weaken, expose, empower_next, pinned, crit_mark) */
   statuses: ActiveStatus[];
   /** Monotonic order stamp when the combatant started to be dizzy */
   dizzySince: number | null;
   /** Spark heal recovery progress (0..100) while dizzy */
   recovery: number;
-  /** No-duplicate rule: action ids used in the current turn */
+  /** No-duplicate rule & fatigue tracking: action ids used in the current turn */
   usedActions: ActionId[];
-  /** Enemy AI only: turns until the ability may be used again */
+  /** Turns until the special ability may be used again (heroes & enemies) */
   abilityCooldown: number;
   /** Back reference to the dungeon placement (enemies) / character / enemy template */
   placementId?: string;
@@ -94,6 +96,8 @@ export interface BattleState {
   rngState: number;
   /** Counter used for dizzySince stamps */
   dizzyCounter: number;
+  /** Consecutive missed Festnageln (crit_mark) crit rolls in this battle for bad-luck protection (resets to 0 on crit) */
+  pinDownMisses: number;
 }
 
 export type FinisherChoice = 'finish' | 'execute' | 'none';
@@ -125,7 +129,7 @@ export type BattleEvent =
   | { type: 'damage'; targetId: string; sourceId: string; amount: number; hp: number; blocked: boolean; crit?: boolean; covered?: boolean; distance?: number }
   | { type: 'coup_de_grace'; targetId: string; sourceId: string }
   | { type: 'heal'; targetId: string; amount: number; hp: number }
-  | { type: 'block'; targetId: string; factor: number }
+  | { type: 'block'; targetId: string; factor: number; taunting?: boolean }
   | { type: 'buff'; targetId: string; percent: number }
   | { type: 'status_applied'; targetId: string; kind: StatusKind; turns: number; value: number }
   | { type: 'status_tick'; targetId: string; kind: 'poison' | 'burn'; amount: number; hp: number }
